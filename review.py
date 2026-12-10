@@ -483,7 +483,8 @@ def hold_skip_worktree(wt):
 
 def restore_skip_worktree(wt, held, profile, warnings, before):
     """Put the held patches back. `before` is HEAD before the merge: a file the merge did not change gets its patch back
-    as it was; PMS's tenant test helper is patched again by the profile; anything else is a warning."""
+    as it was; PMS's tenant test helper is patched again by the profile; anything else is a warning. On resume `before`
+    is taken before the reset to the author's branch, so an author change to the file counts as a change too."""
     for rel, text in held.items():
         path = os.path.join(wt, rel)
         if git(wt, "diff", "--quiet", before, "HEAD", "--", rel).returncode == 0 or not os.path.isfile(path):
@@ -491,7 +492,10 @@ def restore_skip_worktree(wt, held, profile, warnings, before):
                 f.write(text)
             git(wt, "update-index", "--skip-worktree", rel)
         elif hasattr(profile, "ensure_tenant_test_db_support") and rel == getattr(profile, "TENANT_TEST_SUPPORT_FILE", None):
-            profile.ensure_tenant_test_db_support(fm, wt)
+            # the author or the merge changed it: patch the new version, never put the old patched text back
+            if profile.ensure_tenant_test_db_support(fm, wt) is False:
+                warnings.append(f"{rel} changed and the worktree's patch no longer applies to the new version; "
+                                "tests share the common tenant test database")
         else:
             warnings.append(f"{rel} was patched for this worktree and changed in the merge; the patch was not put back")
 
@@ -590,16 +594,28 @@ def extract_resolved(answer, original):
 
 
 def call_model(prompt, model, effort, step_dir, cwd):
-    """One prompt to a model through workboy's Claude CLI code, no tools that write. Returns {"text", "cost", "error"}.
+    """One prompt to a model through workboy's Claude CLI code, with no tools. Returns {"text", "cost", "error"}.
     The tests replace this function."""
     import claude_adapter
     os.makedirs(step_dir, exist_ok=True)
     spec = {"budget_usd": CONFLICT_BUDGET_USD, "slim_start": True, "worker_hooks": False, "step_dir": step_dir,
             "worktree": cwd}
-    cmd = claude_adapter.build_cmd(spec, model, effort, ["Read"], ["Bash", "Edit", "Write", "Agent", "Task"], [],
-                                   permission_mode="default")
-    res = claude_adapter.ClaudeAdapter().invoke(spec, cmd, prompt, CONFLICT_TIMEOUT_S)
+    res = claude_adapter.ClaudeAdapter().invoke(spec, conflict_cmd(spec, model, effort), prompt, CONFLICT_TIMEOUT_S)
     return {"text": res.get("text") or "", "cost": res.get("cost") or 0.0, "error": bool(res.get("error"))}
+
+
+def conflict_cmd(spec, model, effort):
+    """The Claude command for one conflicted file: no tools at all (`--tools ""`, as worktrees.ask_model). The file's
+    text is in the prompt; a Read tool could open the worktree's .env, and the model's log is kept on disk."""
+    import claude_adapter
+    cmd = claude_adapter.build_cmd(spec, model, effort, [], ["Bash", "Edit", "Write", "Agent", "Task"], [],
+                                   permission_mode="default")
+    if "--tools" in cmd:   # slim start lists the always-on tools (Read, Grep, ...): drop them
+        i = cmd.index("--tools")
+        j = cmd.index("--disallowedTools", i)
+        cmd[i:j] = []
+    cmd = cmd[:cmd.index("--allowedTools")] if "--allowedTools" in cmd else cmd
+    return cmd + ["--tools", ""]
 
 
 def conflict_model():
@@ -968,12 +984,20 @@ def _read(path):
         return ""
 
 
+def main_env_text(main_dir):
+    """The main clone's .env and .env.testing joined, or "" when .env itself is missing, unreadable or empty (for example
+    owned by root after a Sail run): .env.testing alone must not hide that .env's database could not be ruled out."""
+    if not _read(os.path.join(main_dir, ".env")).strip():
+        return ""
+    return "\n".join(_read(os.path.join(main_dir, n)) for n in (".env", ".env.testing")).strip()
+
+
 def environment(profile, rec):
     """Confirm the per-worktree environment. Profiles without containers skip; PMS must prove its own test database."""
     if not rec.get("container") and not rec.get("databases"):
         return {"status": "skipped", "note": f"profile {rec.get('profile')} has no containers or databases"}
     main_dir, common = rec["repo"], rec["git_common_dir"]
-    main_env = "\n".join(_read(os.path.join(main_dir, n)) for n in (".env", ".env.testing")).strip()
+    main_env = main_env_text(main_dir)
     problems = env_safety_problems(rec, main_env, _read(os.path.join(rec["path"], ".env.testing")),
                                    fm.all_runs(common), getattr(profile, "PROTECTED_DATABASES", ()),
                                    getattr(profile, "DB_PREFIX", ""))
@@ -1185,11 +1209,13 @@ def continue_from_merge(setup, profile, on_conflict, reset_to=None):
     main_dir, path, target = rp["path"], wt["path"], setup["pr"]["target_branch"]
     rec = fm.load_run(rp["common"], wt["run_slug"])
     set_phase(setup, "merge")
-    held, before = hold_skip_worktree(path), None
+    # `before` is taken before the reset: a file the author changed since the last run is then seen as changed, and
+    # its held patch is not put back over the author's new version
+    before = rev(path, "HEAD")
+    held = hold_skip_worktree(path)
     try:
         if reset_to:
             git_ok(path, "reset", "--hard", "--quiet", reset_to)
-        before = rev(path, "HEAD")
         result, files = merge_target(path, target, wt["branch"])
         if result == "conflict":
             choice = ask_on_conflict(files) if on_conflict == "ask" else on_conflict

@@ -394,6 +394,52 @@ class Conflicts(ReviewRepo):
         self.assertEqual(s["status"], "parked")
         self.assertTrue(any("left conflict markers" in w for w in s["warnings"]))
 
+    def resume_with_a_held_file(self, applies):
+        """A file the worktree patched and hid (PMS: the tenant test helper) that the author changed since the last
+        start: the profile patches the new version; the old patched text is never put back."""
+        self.assertEqual(self.start("--on-conflict", "park")[0], 3)
+        wt = self.setup()["worktree"]["path"]
+        write(os.path.join(wt, "feat.txt"), "feature\npatched for the worktree\n")
+        git("update-index", "--skip-worktree", "feat.txt", cwd=wt)
+        # the author fixes the conflicts and also changes feat.txt
+        self.g("checkout", "-q", "feature/x")
+        subprocess.run(["git", "-C", self.repo, "merge", "-q", "origin/main"], capture_output=True)
+        write(os.path.join(self.repo, "shared.txt"), "line one\nfeature two and main two\nline three\n")
+        write(os.path.join(self.repo, "feat.txt"), "feature v2\n")
+        self.g("commit", "-q", "-am", "fix conflicts, new feat")
+        self.g("push", "-q", "origin", "feature/x")
+        self.g("checkout", "-q", "main")
+        profile, seen = review.fm.load_profile("scratch"), []
+
+        def ensure(fm, checkout):
+            with open(os.path.join(checkout, "feat.txt")) as f:
+                seen.append(f.read())
+            if not applies:
+                return False
+            write(os.path.join(checkout, "feat.txt"), seen[-1] + "patched again\n")
+            git("update-index", "--skip-worktree", "feat.txt", cwd=checkout)
+            return True
+
+        profile.TENANT_TEST_SUPPORT_FILE = "feat.txt"
+        profile.ensure_tenant_test_db_support = ensure
+        with mock.patch.object(review.fm, "load_profile", return_value=profile):
+            rc, out = self.wb("review", "resume", "777", "--setup-only")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(seen, ["feature v2\n"])   # the author's version, not the old patched text
+        with open(os.path.join(wt, "feat.txt")) as f:
+            text = f.read()
+        return text, self.setup()["warnings"]
+
+    def test_resume_patches_the_authors_new_version_of_a_held_file(self):
+        text, warnings = self.resume_with_a_held_file(applies=True)
+        self.assertEqual(text, "feature v2\npatched again\n")
+        self.assertFalse(any("no longer applies" in w for w in warnings))
+
+    def test_resume_warns_when_the_patch_no_longer_applies(self):
+        text, warnings = self.resume_with_a_held_file(applies=False)
+        self.assertEqual(text, "feature v2\n")
+        self.assertTrue(any("no longer applies" in w for w in warnings))
+
     def test_ask_without_a_terminal_parks(self):
         rc, out = self.start()   # default --on-conflict ask; the test has no terminal
         self.assertEqual(rc, 3, out)
@@ -564,9 +610,35 @@ class TestDatabaseSafety(unittest.TestCase):
         self.assertTrue(self.problems(rec={"slug": "rv-1", "databases": {"test": "testing"}}))
         self.assertTrue(self.problems(rec={"slug": "rv-1", "databases": {}}))
 
+    def test_unreadable_main_env_stops_even_with_env_testing(self):
+        d = tempfile.mkdtemp(prefix="workboy-env-")
+        self.addCleanup(shutil.rmtree, d, True)
+        write(os.path.join(d, ".env.testing"), "DB_DATABASE=testing\n")
+        self.assertEqual(review.main_env_text(d), "")   # no .env at all
+        self.assertIn("could not be read", self.problems(main_env=review.main_env_text(d))[0])
+        write(os.path.join(d, ".env"), "DB_DATABASE=rx-landlord\n")
+        if os.geteuid() != 0:   # root reads anything
+            os.chmod(os.path.join(d, ".env"), 0)
+            self.assertEqual(review.main_env_text(d), "")
+            os.chmod(os.path.join(d, ".env"), 0o600)
+        self.assertIn("rx-landlord", review.main_env_text(d))
+        self.assertIn("testing", review.main_env_text(d))
+
     def test_graph_skipped_without_graphify(self):
         with mock.patch.object(review.shutil, "which", return_value=None):
             self.assertEqual(review.refresh_graph("/nowhere", "/nowhere")["status"], "skipped")
+
+
+class ConflictCommand(unittest.TestCase):
+    def test_the_conflict_model_gets_no_tools(self):
+        spec = {"budget_usd": 0.5, "slim_start": True, "worker_hooks": False, "step_dir": "/tmp/x", "worktree": "/tmp/x"}
+        cmd = review.conflict_cmd(spec, "haiku", None)
+        i = cmd.index("--tools")
+        self.assertEqual(cmd[i + 1], "")
+        self.assertEqual(cmd.count("--tools"), 1)
+        self.assertNotIn("--allowedTools", cmd)
+        for tool in ("Read", "Grep", "Glob", "Skill"):
+            self.assertNotIn(tool, cmd)
 
 
 class ResolvedRanges(unittest.TestCase):
