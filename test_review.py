@@ -220,6 +220,9 @@ class ReviewRepo(FakeCli):
         p = mock.patch.object(review, "refresh_graph", return_value={"status": "skipped", "note": "test"})
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch("review_stages.run_stages", return_value=0)   # the agent stages: test_review_stages.py
+        p.start()
+        self.addCleanup(p.stop)
 
     def g(self, *a):
         return git(*a, cwd=self.repo)

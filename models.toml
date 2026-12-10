@@ -46,6 +46,14 @@ model = "opus"
 [category.design-decision]
 model = "opus"
 
+# workboy review's stages (review_stages.py) pick their model here, not by category. Effort comes from [effort].
+[review]
+change-map = "haiku"
+sweep = "haiku"
+planner = "sonnet"
+reviewer = "sonnet"
+deep-check = "opus"
+
 # Running-cost estimate of a step (USD per million tokens). The Claude CLI reports a step's real cost only in its final
 # `result` event; a step that is killed, stalls or dies never writes one, so the engine estimates the cost from the
 # token usage in the step's log with these prices. A model id is matched by the family name in it (haiku, sonnet,

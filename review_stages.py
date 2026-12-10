@@ -1,0 +1,1326 @@
+"""`workboy review`, part 2: the agent stages that turn setup.json into the review files.
+
+    workboy review run <key>        (re)run the stages on an existing setup; `review start` and `resume` go on into them
+
+Stages, in order (the plan's "workboy review" section):
+1. change map (Haiku): CHANGES.md, drafted as JSON and rendered by the script, so later corrections apply per entry.
+2. planner (Sonnet): slices of files, each with its rule files and model; the script holds it to 1-4 slices.
+3. mechanical sweep (`offload ask --task review`, Haiku when offload declines or fails): candidates the script checks
+   against the line at head; only those go on, to the reviewer of that file, who confirms or rejects each.
+4. reviewers (Sonnet, in parallel): findings as JSON, plus corrections to the change map.
+5. deep check (Opus, one agent; two when the input is large): every changed place in money, permission, sync and
+   migration files, every flag, every Critical and Major finding to confirm, downgrade or reject.
+6. merge (script): rulings, dedupe, match against RECORD.md, F-numbers, where each finding came from.
+7. write: CHANGES.md, REVIEW-<date>.md (+ .json for posting later), RECORD.md.
+
+Every finding is checked against a schema; one that misses a field goes back to its writer once, then is marked
+incomplete. Agents read the worktree and run read-only git; none of them writes a file. Posting and the owner's
+verdicts are part 3.
+"""
+
+import concurrent.futures
+import datetime
+import difflib
+import json
+import os
+import re
+import subprocess
+import time
+
+import review as rv
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+PROMPTS = os.path.join(HERE, "prompts", "review")
+
+STAGE_MODELS = {"change-map": "haiku", "planner": "sonnet", "reviewer": "sonnet", "sweep": "haiku",
+                "deep-check": "opus"}   # defaults; models.toml [review] wins
+BUDGET = {"change-map": 1.0, "planner": 1.0, "reviewer": 6.0, "sweep": 0.5, "deep-check": 12.0}
+TIMEOUT = {"change-map": 900, "planner": 600, "reviewer": 2700, "sweep": 900, "deep-check": 3600}
+SLICE_MODELS = ("sonnet", "opus")
+MAX_SLICES = 4
+SMALL_PR_LINES = 400            # fewer changed lines than this: always one reviewer
+DEEP_SPLIT_AT = 40              # changed places + flags + findings above this: two deep-check agents
+FILE_DIFF_LINES = 300           # per-file diff cap; past it a file is shown by its stats and hunk headers only
+MAP_DIFF_CHARS = 180_000        # all diffs given to the change map together
+SLICE_DIFF_CHARS = 60_000       # diffs embedded in one reviewer's prompt (it reads the rest with git)
+SWEEP_DIFF_CHARS = 150_000
+OFFLOAD_DECLINED = 12
+DEEP_KINDS = ("money", "auth", "migration", "sync")
+SYNC_PATTERNS = ["**/*Sync*", "**/*Tenant*", "**/*Landlord*", "**/Kafka/**", "**/*Kafka*"]
+MAX_PARALLEL = 3                # WORKBOY_REVIEW_PARALLEL
+
+SEVERITIES = ("Critical", "Major", "Minor")
+LIKELIHOODS = ("happens in normal use", "needs unusual but possible steps in the UI",
+               "only through a hand-made request or browser dev tools", "only in theory: no path found")
+ORIGINS = ("introduced", "made worse", "already on main")
+ORIGIN_WORDS = {"introduced": "introduced by this PR", "made worse": "made worse by this PR",
+                "already on main": "already on main"}
+CONFIDENCES = ("traced and confirmed", "read only")
+LEDGER_STATUSES = ("open", "fixed", "disputed", "won't fix", "regressed")
+LAYER_ORDER = ("routes", "controllers", "requests", "resources", "livewire", "views", "services", "models", "jobs",
+               "migrations", "config", "tests", "other")
+REVIEW_SKILLS = (".claude/skills/rx-code-review/SKILL.md", ".claude/skills/code-review/SKILL.md")
+
+
+class StageError(rv.ReviewError):
+    pass
+
+
+# ---------------------------------------------------------------- small helpers
+
+def prompt_text(name, **values):
+    with open(os.path.join(PROMPTS, name + ".md")) as f:
+        text = f.read()
+    values.setdefault("writing", _raw("writing"))
+    values.setdefault("finding_format", _raw("finding-format"))
+    for k, v in values.items():
+        text = text.replace("{{" + k + "}}", str(v))
+    return text
+
+
+def _raw(name):
+    with open(os.path.join(PROMPTS, name + ".md")) as f:
+        return f.read().strip()
+
+
+def extract_json(text):
+    """The JSON value in a model's reply: the last ```json block, else the outermost {...} or [...]. None if none."""
+    if not text:
+        return None
+    blocks = re.findall(r"```(?:json)?\s*\n(.*?)```", text, re.S)
+    for b in reversed(blocks):
+        try:
+            return json.loads(b)
+        except json.JSONDecodeError:
+            pass
+    for open_c, close_c in (("{", "}"), ("[", "]")):
+        s, e = text.find(open_c), text.rfind(close_c)
+        if s != -1 and e > s:
+            try:
+                return json.loads(text[s:e + 1])
+            except json.JSONDecodeError:
+                pass
+    return None
+
+
+def git_out(wt, *args):
+    p = subprocess.run(["git", *args], cwd=wt, text=True, capture_output=True, errors="replace")
+    return p.stdout if p.returncode == 0 else ""
+
+
+def diff_range(setup):
+    return setup["shas"]["target"], setup["shas"]["head"]
+
+
+def model_for(stage, override=None):
+    """(model, effort) of a stage: the override (a slice's model), else models.toml [review], else STAGE_MODELS."""
+    import claude_adapter
+    models = claude_adapter.load_models()
+    model = override or (models.get("review") or {}).get(stage) or STAGE_MODELS[stage]
+    return claude_adapter.resolve_model({"model": model}, models)
+
+
+def parallel():
+    try:
+        return max(1, int(os.environ.get("WORKBOY_REVIEW_PARALLEL") or MAX_PARALLEL))
+    except ValueError:
+        return MAX_PARALLEL
+
+
+def call_agent(prompt, model, effort, step_dir, cwd, budget, timeout):
+    """One agent through workboy's Claude CLI code: reads the worktree and runs read-only git, writes nothing.
+    Returns {"text", "cost", "error", "model", "seconds"}. The tests replace this function."""
+    import claude_adapter
+    os.makedirs(step_dir, exist_ok=True)
+    with open(os.path.join(step_dir, "prompt.md"), "w") as f:
+        f.write(prompt)
+    spec = {"budget_usd": budget, "slim_start": True, "worker_hooks": False, "step_dir": step_dir, "worktree": cwd}
+    allowed = list(claude_adapter.READONLY_TOOLS) + ["Bash(git blame:*)"]
+    disallowed = ["Edit", "Write", "NotebookEdit", "Agent", "Task", "WebFetch", "WebSearch"] + claude_adapter.ENV_DENY
+    cmd = claude_adapter.build_cmd(spec, model, effort, allowed, disallowed, [], permission_mode="default")
+    t0 = time.time()
+    res = claude_adapter.ClaudeAdapter().invoke(spec, cmd, prompt, timeout)
+    return {"text": res.get("text") or "", "cost": float(res.get("cost") or 0.0), "error": bool(res.get("error")),
+            "model": res.get("model") or model, "seconds": round(time.time() - t0, 1)}
+
+
+class Run:
+    """One pass of the stages over a setup: keeps cost per stage and the status line up to date."""
+
+    def __init__(self, setup):
+        self.setup = setup
+        self.dir = rv.review_dir(setup["key"])
+        self.wt = setup["worktree"]["path"]
+        self.base, self.head = diff_range(setup)
+        self.steps = os.path.join(self.dir, "steps")
+        setup["stages"] = {}
+        setup.setdefault("warnings", [])
+
+    def phase(self, words):
+        rv.set_phase(self.setup, words, "reviewing")
+
+    def ask(self, stage, label, prompt, model=None, effort=None):
+        """Call one agent for `stage`; records its cost under `label`. Returns the call result."""
+        if model is None:
+            model, effort = model_for(stage)
+        res = call_agent(prompt, model, effort, os.path.join(self.steps, rv.slugify(label)), self.wt,
+                         BUDGET[stage], TIMEOUT[stage])
+        self.add_cost(label, res.get("model") or model, res.get("cost") or 0.0, "failed" if res.get("error") else "done")
+        return res
+
+    def add_cost(self, label, model, cost, status, note=None):
+        """Called from the main thread only (results of parallel calls are recorded as they arrive)."""
+        rec = self.setup["stages"].setdefault(label, {"model": model, "cost_usd": 0.0, "status": status})
+        rec["cost_usd"] = round(rec["cost_usd"] + float(cost or 0.0), 4)
+        rec["status"], rec["model"] = status, model
+        if note:
+            rec["note"] = note
+        self.setup["cost_usd"] = round(self.setup.get("cost_usd", 0.0) + float(cost or 0.0), 4)
+        rv.save_setup(self.setup)
+        rv.write_status(self.setup)
+
+    def warn(self, msg):
+        self.setup["warnings"].append(msg)
+        rv.say(f"warning: {msg}")
+
+
+# ---------------------------------------------------------------- diffs and hunks
+
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
+
+
+def hunks(wt, base, head, path):
+    """New-side line ranges [[first, last]] the PR adds or changes in `path`. A pure deletion is [[c, c]]: the line
+    after which lines were removed (its neighbours count as touched too)."""
+    out = []
+    for m in HUNK_RE.finditer(git_out(wt, "diff", "-U0", "--no-color", f"{base}...{head}", "--", path)):
+        c, d = int(m.group(3)), int(m.group(4)) if m.group(4) is not None else 1
+        out.append([c, c + d - 1] if d > 0 else [max(c, 1), c + 1])
+    return out
+
+
+def file_diff(wt, base, head, path, cap=FILE_DIFF_LINES):
+    """(text, cut): the file's diff, or its stats and hunk headers when longer than `cap` lines."""
+    text = git_out(wt, "diff", "--no-color", f"{base}...{head}", "--", path)
+    lines = text.splitlines()
+    if len(lines) <= cap:
+        return text, False
+    heads = [l for l in lines if l.startswith("@@")]
+    return (f"(diff of {len(lines)} lines cut: {len(heads)} changed places; the first {cap // 3} lines, then the "
+            "hunk headers)\n" + "\n".join(lines[:cap // 3]) + "\n...\n" + "\n".join(heads[:200]) + "\n"), True
+
+
+def diffs_block(run, files, total_cap):
+    parts, used, cut = [], 0, []
+    for f in files:
+        if f.get("status") == "D":
+            parts.append(f"### {f['path']} (deleted)\n")
+            continue
+        text, was_cut = file_diff(run.wt, run.base, run.head, f["path"])
+        if used + len(text) > total_cap:
+            heads = [l for l in text.splitlines() if l.startswith("@@")]
+            text, was_cut = "(not shown: the total size limit was reached; hunk headers only)\n" + "\n".join(heads[:80]) + "\n", True
+        used += len(text)
+        if was_cut:
+            cut.append(f["path"])
+        parts.append(f"### {f['path']} (+{f.get('added')} -{f.get('deleted')})\n```diff\n{text}```\n")
+    return "\n".join(parts), cut
+
+
+def stats_block(files):
+    rows = ["| File | Status | + | - | Kinds | Rule files |", "|---|---|---|---|---|---|"]
+    for f in files:
+        rows.append(f"| {f['path']} | {status_word(f['status'])} | {f.get('added')} | {f.get('deleted')} | "
+                    f"{', '.join(f.get('kinds') or []) or '-'} | {', '.join(f.get('rule_files') or []) or '-'} |")
+    return "\n".join(rows)
+
+
+def status_word(st):
+    return {"A": "new", "D": "deleted", "R": "renamed", "C": "copied"}.get(st, "changed")
+
+
+def spec_block(setup):
+    pr = setup.get("pr") or {}
+    out = [f"PR {pr.get('id')}: {pr.get('title', '')} ({pr.get('source_branch')} into {pr.get('target_branch')}, "
+           f"by {pr.get('author')})"]
+    if pr.get("description"):
+        out.append("PR description:\n" + pr["description"][:4000])
+    for w in setup.get("work_items") or []:
+        out.append(f"Work item {w.get('id')} ({w.get('type')}): {w.get('title')}\n"
+                   f"Description:\n{(w.get('description') or '')[:4000]}\n"
+                   f"Acceptance criteria:\n{(w.get('acceptance_criteria') or '-')[:4000]}")
+    if setup.get("spec"):
+        out.append("The owner's spec and what to look at:\n" + setup["spec"]["text"][:8000])
+    return "\n\n".join(out)
+
+
+def entry_block(setup):
+    ep = setup.get("entry_points") or {}
+    if not ep.get("laravel"):
+        return ep.get("note") or "none found"
+    lines = []
+    for d in ep.get("direct") or []:
+        routes = f" routes: {', '.join(str(r) for r in d['routes'][:8])}" if d.get("routes") else ""
+        lines.append(f"- {d['type']}: {d['file']}" + (f":{d['line']} {d.get('text', '')}" if d.get("line") else "") + routes)
+    for r in ep.get("reached") or []:
+        got = ", ".join(f"{g.get('type', '')} {g.get('file', g)}" if isinstance(g, dict) else str(g) for g in r["reached"][:10])
+        lines.append(f"- {r['from']} is reached from: {got or 'nothing found'}")
+    return "\n".join(lines) or "none found"
+
+
+def review_skill(setup):
+    """The repo's own review skill, if it has one: `.workboy.toml [review].skill`, else a known path."""
+    wt = setup["worktree"]["path"]
+    import workboy as fm
+    cfg = (fm.repo_config(setup["repo"]["path"]) or {}).get("review") or {}
+    for rel in ([cfg["skill"]] if cfg.get("skill") else []) + list(REVIEW_SKILLS):
+        if os.path.isfile(os.path.join(wt, rel)):
+            return rel
+    return None
+
+
+def method_block(setup, deep=False):
+    skill = review_skill(setup)
+    if not skill:
+        return "Use your own judgement, following the steps below."
+    part = "its \"Deep check\" section" if deep else "its checking steps (the questions, the bar for a finding, the deep-check triggers, the severity scale)"
+    return (f"This repo has its own review skill: read `{skill}` first and follow {part}. Two exceptions: skip its "
+            "mechanical sweep, and do not use its output format: return findings in the JSON format below, which "
+            "carries every field its finding record asks for and a few more.")
+
+
+# ---------------------------------------------------------------- stage 1: the change map
+
+def change_map(run):
+    s = run.setup
+    files = s["changed_files"] or []
+    run.phase("writing the change map")
+    diffs, cut = diffs_block(run, files, MAP_DIFF_CHARS)
+    prompt = prompt_text("change-map", pr=spec_block(s), stats=stats_block(files), entry_points=entry_block(s), diffs=diffs)
+    res = run.ask("change-map", "change map", prompt)
+    data = extract_json(res["text"]) if not res.get("error") else None
+    cmap = normalise_map(data if isinstance(data, dict) else {}, files)
+    if not isinstance(data, dict):
+        run.warn("the change map model gave no usable answer; CHANGES.md lists the files from git only")
+        cmap["drafted_by"] = None
+    else:
+        cmap["drafted_by"] = res.get("model")
+    cmap["cut"] = cut
+    return cmap
+
+
+def normalise_map(data, files):
+    by_path = {}
+    for e in data.get("files") or []:
+        if isinstance(e, dict) and e.get("path"):
+            by_path[e["path"]] = e
+    out_files = []
+    for f in files:
+        e = by_path.get(f["path"], {})
+        layer = e.get("layer") if e.get("layer") in LAYER_ORDER else guess_layer(f)
+        out_files.append({"path": f["path"], "status": status_word(f["status"]), "layer": layer,
+                          "what": e.get("what") or "(no summary from the change map)", "why": e.get("why") or "",
+                          "unusual": e.get("unusual") or None, "corrected": False})
+    routes = [dict(r, corrected=False) for r in data.get("routes") or [] if isinstance(r, dict) and r.get("route")]
+    return {"summary": data.get("summary") or "(no summary from the change map)", "files": out_files, "routes": routes,
+            "unusual": [u for u in data.get("unusual") or [] if isinstance(u, str) and u.strip()],
+            "summary_corrected": False}
+
+
+def guess_layer(f):
+    p, kinds = f["path"], f.get("kinds") or []
+    for k, layer in (("migration", "migrations"), ("test", "tests"), ("livewire", "livewire"), ("job", "jobs"),
+                     ("model", "models"), ("service", "services"), ("config", "config"), ("view", "views")):
+        if k in kinds:
+            return layer
+    if p.startswith("routes/"):
+        return "routes"
+    for part, layer in (("Controllers/", "controllers"), ("Requests/", "requests"), ("Resources/", "resources")):
+        if part in p:
+            return layer
+    return "other"
+
+
+def apply_corrections(cmap, corrections, who):
+    """Corrections from a reviewer or the deep check, applied per entry. Returns how many were applied."""
+    n = 0
+    files = {f["path"]: f for f in cmap["files"]}
+    for c in corrections or []:
+        if not isinstance(c, dict):
+            continue
+        if c.get("file") in files:
+            e = files[c["file"]]
+            for k in ("what", "why", "unusual"):
+                if c.get(k):
+                    e[k] = c[k]
+            e["corrected"] = who
+            n += 1
+        elif c.get("route"):
+            r = next((r for r in cmap["routes"] if r["route"] == c["route"]), None)
+            if r is None:
+                r = {"route": c["route"]}
+                cmap["routes"].append(r)
+            for k in ("what_changed", "risk", "risk_reason", "qc"):
+                if c.get(k):
+                    r[k] = c[k]
+            r["corrected"] = who
+            n += 1
+        elif c.get("summary"):
+            cmap["summary"], cmap["summary_corrected"] = c["summary"], who
+            n += 1
+    return n
+
+
+def render_changes(setup, cmap):
+    pr, files = setup.get("pr") or {}, setup.get("changed_files") or []
+    added = sum(f.get("added") or 0 for f in files)
+    deleted = sum(f.get("deleted") or 0 for f in files)
+    by = cmap.get("drafted_by") or "nobody (the model gave no answer)"
+    out = [f"# What changed: {pr.get('title', setup['key'])}", "",
+           f"> **Read this first.** The map of PR {pr.get('id')} ({pr.get('source_branch')} into {pr.get('target_branch')}): "
+           f"{len(files)} files, {added} lines added and {deleted} removed, up to commit `{(setup['shas'].get('feature') or '')[:10]}`.",
+           f"> Drafted by {by} from the diff. Entries marked *corrected* were fixed by a reviewer or the deep check "
+           "after reading the code.", "",
+           "## What this PR does", "", cmap["summary"] + (" *(corrected)*" if cmap.get("summary_corrected") else ""), "",
+           "## Files, by layer", ""]
+    for layer in LAYER_ORDER:
+        group = [f for f in cmap["files"] if f["layer"] == layer]
+        if not group:
+            continue
+        out += [f"### {layer.capitalize()}", ""]
+        for f in group:
+            line = f"- `{f['path']}` ({f['status']}): {f['what']}"
+            if f.get("why"):
+                line += f" Why: {f['why']}"
+            if f.get("unusual"):
+                line += f" **Unusual:** {f['unusual']}"
+            if f.get("corrected"):
+                line += " *(corrected)*"
+            out.append(line)
+        out.append("")
+    out += ["## Routes and screens affected", ""]
+    if cmap["routes"]:
+        out += ["| Route or screen | What changed | How risky | What QC should test |", "|---|---|---|---|"]
+        for r in cmap["routes"]:
+            risk = (r.get("risk") or "?") + (f": {r['risk_reason']}" if r.get("risk_reason") else "")
+            out.append(f"| {cell(r['route'])} | {cell(r.get('what_changed', ''))}{' *(corrected)*' if r.get('corrected') else ''} "
+                       f"| {cell(risk)} | {cell(r.get('qc', ''))} |")
+    else:
+        out.append("None found.")
+    out += ["", "## Unusual things worth a look", ""]
+    out += [f"- {u}" for u in cmap["unusual"]] or ["None noted."]
+    if setup.get("auto_resolved"):
+        out += ["", "## Lines written by the automatic conflict fix", "",
+                "The branch conflicted with the target; Haiku merged these lines, not the author:", ""]
+        for a in setup["auto_resolved"]:
+            out.append(f"- `{a['file']}` lines " + ", ".join(f"{s}-{e}" for s, e in a.get("lines") or []))
+    if cmap.get("cut"):
+        out += ["", f"The diff of {len(cmap['cut'])} large file(s) was cut short for the draft: "
+                + ", ".join(f"`{p}`" for p in cmap["cut"][:20]) + "."]
+    return "\n".join(out) + "\n"
+
+
+def cell(text):
+    return str(text or "").replace("|", "\\|").replace("\n", " ").strip()
+
+
+# ---------------------------------------------------------------- stage 2: the planner
+
+def plan_slices(run, changes_md):
+    s = run.setup
+    files = s["changed_files"] or []
+    run.phase("planning who reviews what")
+    prompt = prompt_text("planner", spec=spec_block(s), changes=changes_md, stats=stats_block(files))
+    res = run.ask("planner", "planner", prompt)
+    data = extract_json(res["text"]) if not res.get("error") else None
+    if not isinstance(data, dict):
+        run.warn("the planner gave no usable answer; one reviewer reads the whole PR")
+        data = {}
+    return bound_slices(data.get("slices") or [], files)
+
+
+def bound_slices(raw, files):
+    """The planner's slices held to the rules: 1 to MAX_SLICES, every changed file in exactly one, only known files,
+    rule files from setup, a model reviewers may use. A small PR always gets one slice."""
+    known = [f["path"] for f in files]
+    rules_of = {f["path"]: f.get("rule_files") or [] for f in files}
+    slices, seen = [], set()
+    for r in raw if isinstance(raw, list) else []:
+        if not isinstance(r, dict):
+            continue
+        fl = [p for p in r.get("files") or [] if p in rules_of and p not in seen]
+        if not fl:
+            continue
+        seen.update(fl)
+        model = r.get("model") if r.get("model") in SLICE_MODELS else "sonnet"
+        slices.append({"name": str(r.get("name") or "").strip() or f"part of the PR ({fl[0]})", "files": fl,
+                       "why": r.get("why") or "", "model": model})
+    if len(slices) > MAX_SLICES:
+        extra = slices[MAX_SLICES - 1:]
+        slices = slices[:MAX_SLICES - 1] + [{"name": " and ".join(x["name"] for x in extra), "files": sum((x["files"] for x in extra), []),
+                                              "why": "joined: at most four reviewers", "model": max((x["model"] for x in extra), key=SLICE_MODELS.index)}]
+    left = [p for p in known if p not in seen]
+    if left:
+        if slices:
+            slices[0]["files"] += left
+        else:
+            slices = [{"name": "the whole PR", "files": left, "why": "one reviewer", "model": "sonnet"}]
+    total = sum((f.get("added") or 0) + (f.get("deleted") or 0) for f in files)
+    if len(slices) > 1 and total < SMALL_PR_LINES:
+        slices = [{"name": "the whole PR", "files": [p for x in slices for p in x["files"]],
+                   "why": f"a small PR ({total} changed lines): one reviewer", "model": max((x["model"] for x in slices), key=SLICE_MODELS.index)}]
+    for x in slices:
+        x["rule_files"] = sorted({r for p in x["files"] for r in rules_of.get(p, [])})
+    return slices
+
+
+# ---------------------------------------------------------------- stage 3: the mechanical sweep
+
+def sweep(run):
+    """Candidates from offload (Haiku when offload declines or fails), each checked by reading its line at head.
+    Returns the confirmed candidates with ids S1, S2... and a note."""
+    s = run.setup
+    files = [f for f in s["changed_files"] or [] if f["status"] != "D"]
+    rule_files = [r for r in (s.get("rules") or {}).get("files") or [] if os.path.isfile(os.path.join(run.wt, r))]
+    if not files or not rule_files:
+        return [], "skipped: no rule files picked for the changed files"
+    run.phase("mechanical rule sweep")
+    diff, _ = diffs_block(run, files, SWEEP_DIFF_CHARS)
+    brief = _raw("sweep")
+    raw, how = offload_sweep(run, brief, rule_files, diff)
+    if raw is None:
+        prompt = (brief + "\n\nRule files (read them): " + ", ".join(rule_files) + "\n\nThe diff:\n\n" + diff)
+        res = run.ask("sweep", "sweep (haiku)", prompt)
+        raw = extract_json(res["text"]) if not res.get("error") else None
+        how = "Haiku (offload declined or failed)"
+    if not isinstance(raw, list):
+        run.warn("the mechanical sweep gave no usable answer; no sweep this round")
+        return [], "no usable answer"
+    confirmed = confirm_candidates(run, raw)
+    note = f"{how}: {len(raw)} candidate(s), {len(confirmed)} found at the line they named"
+    if run.setup.get("_offload_id"):
+        rate_offload(run.setup.pop("_offload_id"), len(raw), len(confirmed))
+    return confirmed, note
+
+
+def offload_sweep(run, brief, rule_files, diff):
+    try:
+        p = subprocess.run(["offload", "ask", "--task", "review", "--claude", "haiku", brief, *rule_files, "-"],
+                           cwd=run.wt, input=diff, text=True, capture_output=True, timeout=TIMEOUT["sweep"])
+    except (OSError, subprocess.TimeoutExpired):
+        return None, None
+    if p.returncode != 0:
+        if p.returncode != OFFLOAD_DECLINED:
+            run.warn(f"offload failed (exit {p.returncode}); the sweep fell back to Haiku")
+        return None, None
+    m = re.search(r"\[offload\] id ([A-Za-z0-9_-]+)", p.stdout + "\n" + p.stderr)
+    if m:
+        run.setup["_offload_id"] = m.group(1)
+    data = extract_json(p.stdout)
+    return (data, "offload") if isinstance(data, list) else (None, None)
+
+
+def rate_offload(oid, total, confirmed):
+    result = "good" if total and confirmed == total else ("partial" if confirmed else "bad")
+    if not total:
+        result = "good"
+    try:
+        subprocess.run(["offload", "feedback", oid, result,
+                        f"workboy review sweep: {confirmed} of {total} candidates matched the line at head"],
+                       capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def head_lines(run, path, cache):
+    if path not in cache:
+        cache[path] = git_out(run.wt, "show", f"{run.head}:{path}").splitlines()
+    return cache[path]
+
+
+def norm(s):
+    return re.sub(r"\s+", " ", str(s or "")).strip()
+
+
+def confirm_candidates(run, raw):
+    """Keep a candidate only when its quote is on its line at head (or within 3 lines: the line is moved there) and
+    that line is one the PR adds or changes."""
+    changed = {f["path"] for f in run.setup["changed_files"] or [] if f["status"] != "D"}
+    cache, hcache, out = {}, {}, []
+    for c in raw:
+        if not isinstance(c, dict) or c.get("file") not in changed or not norm(c.get("quote")):
+            continue
+        try:
+            line = int(c.get("line"))
+        except (TypeError, ValueError):
+            continue
+        lines, q = head_lines(run, c["file"], cache), norm(c["quote"])
+        hit = None
+        for n in sorted(range(line - 3, line + 4), key=lambda n: abs(n - line)):
+            if 1 <= n <= len(lines) and q in norm(lines[n - 1]):
+                hit = n
+                break
+        if hit is None:
+            continue
+        if c["file"] not in hcache:
+            hcache[c["file"]] = hunks(run.wt, run.base, run.head, c["file"])
+        if not in_ranges(hit, hit, hcache[c["file"]]):
+            continue
+        out.append({"id": f"S{len(out) + 1}", "file": c["file"], "line": hit, "rule": c.get("rule") or "",
+                    "quote": lines[hit - 1].strip()[:200], "problem": c.get("problem") or ""})
+    return out
+
+
+def in_ranges(first, last, ranges):
+    return any(first <= e and last >= s for s, e in ranges)
+
+
+# ---------------------------------------------------------------- findings: schema, normalising, the one retry
+
+def _pick(value, choices):
+    v = norm(value).lower()
+    for c in choices:
+        if v == c.lower() or v.startswith(c.lower()):
+            return c
+    return value
+
+
+def normalise_finding(f):
+    if not isinstance(f, dict):
+        return f
+    f = dict(f)
+    if isinstance(f.get("severity"), str):
+        f["severity"] = f["severity"].strip().capitalize()
+    f["likelihood"] = _pick(f.get("likelihood"), LIKELIHOODS)
+    origin = norm(f.get("origin")).lower()
+    for o in ORIGINS:
+        if origin.startswith(o):
+            f["origin"] = o
+    f["confidence"] = _pick(f.get("confidence"), CONFIDENCES)
+    if f.get("rule") in ("", "-", "—", "none", "None"):
+        f["rule"] = None
+    if isinstance(f.get("steps"), str):
+        f["steps"] = [f["steps"]]
+    return f
+
+
+def finding_problems(f):
+    """The fields a finding is missing or has wrong; [] when it is complete."""
+    if not isinstance(f, dict):
+        return ["the whole finding (not a JSON object)"]
+    bad = []
+    for k in ("title", "severity_reason", "whats_wrong", "why_it_matters"):
+        if not norm(f.get(k)):
+            bad.append(k)
+    if f.get("severity") not in SEVERITIES:
+        bad.append("severity (Critical, Major or Minor)")
+    if f.get("rule") is not None and not isinstance(f.get("rule"), str):
+        bad.append("rule (a code or null)")
+    w = f.get("where")
+    if not isinstance(w, dict):
+        bad.append("where")
+    else:
+        if not norm(w.get("file")):
+            bad.append("where.file")
+        if not isinstance(w.get("line"), int) or w["line"] < 1:
+            bad.append("where.line (a line number)")
+        for k in ("class_method", "responsibility", "entry"):
+            if not norm(w.get(k)):
+                bad.append(f"where.{k}")
+    if f.get("likelihood") not in LIKELIHOODS:
+        bad.append("likelihood (one of the four phrases)")
+    if not isinstance(f.get("path_traced"), bool):
+        bad.append("path_traced (true or false)")
+    st = f.get("steps")
+    if not isinstance(st, list) or not [x for x in st if norm(x)]:
+        bad.append("steps")
+    if f.get("origin") not in ORIGINS:
+        bad.append("origin (introduced, made worse or already on main)")
+    fx = f.get("fix")
+    if not isinstance(fx, dict) or not norm(fx.get("text")) or not norm(fx.get("code")) or not isinstance(fx.get("exact"), bool):
+        bad.append("fix (text, code and exact)")
+    if f.get("confidence") not in CONFIDENCES:
+        bad.append("confidence (traced and confirmed, or read only)")
+    return bad
+
+
+def complete_findings(run, findings, stage, label, model, effort):
+    """Every finding normalised and checked. Invalid ones go back to the writer once; what is still invalid is kept
+    with `incomplete` naming the missing fields. Returns the list (same order)."""
+    out = [normalise_finding(f) for f in findings if isinstance(f, dict)]
+    bad = [(i, finding_problems(f)) for i, f in enumerate(out)]
+    bad = [(i, p) for i, p in bad if p]
+    if not bad:
+        return out
+    problems = "\n\n".join(f"Finding {n + 1} is missing: {', '.join(p)}\n```json\n{json.dumps(out[i], indent=2)}\n```"
+                           for n, (i, p) in enumerate(bad))
+    res = run.ask(stage, f"{label} (fixing findings)", prompt_text("fix-findings", problems=problems), model, effort)
+    data = extract_json(res["text"]) if not res.get("error") else None
+    fixed = data.get("findings") if isinstance(data, dict) else None
+    for n, (i, _) in enumerate(bad):
+        cand = normalise_finding(fixed[n]) if isinstance(fixed, list) and n < len(fixed) else None
+        if cand is not None and not finding_problems(cand):
+            out[i] = cand
+        else:
+            out[i]["incomplete"] = finding_problems(cand if isinstance(cand, dict) else out[i])
+    return out
+
+
+# ---------------------------------------------------------------- stage 4: reviewers
+
+def earlier_on(record, files):
+    rows = [r for r in record["findings"] if r.get("file") in files]
+    if not rows:
+        return "None."
+    return "\n".join(f"- {r['id']} ({r['status']}, {r.get('severity')}): {r.get('title')} at `{r.get('where')}`" for r in rows)
+
+
+def files_block(run, sl):
+    by = {f["path"]: f for f in run.setup["changed_files"] or []}
+    return "\n".join(f"- `{p}` ({status_word(by[p]['status'])}, +{by[p].get('added')} -{by[p].get('deleted')}, "
+                     f"kinds: {', '.join(by[p].get('kinds') or []) or '-'})" for p in sl["files"])
+
+
+def review_slices(run, slices, changes_md, record, candidates):
+    s = run.setup
+    by = {f["path"]: f for f in s["changed_files"] or []}
+    jobs = []
+    for sl in slices:
+        sweep_here = [c for c in candidates if c["file"] in sl["files"]]
+        diffs, _ = diffs_block(run, [by[p] for p in sl["files"]], SLICE_DIFF_CHARS)
+        prompt = prompt_text(
+            "reviewer", slice_name=sl["name"], base=run.base, head=run.head, method=method_block(s), spec=spec_block(s),
+            changes=changes_md, files=files_block(run, sl),
+            rules="\n".join(f"- `{r}`" for r in sl["rule_files"]) or "None picked.",
+            earlier=earlier_on(record, set(sl["files"])),
+            sweep="\n".join(f"- {c['id']}: `{c['file']}:{c['line']}` rule {c['rule'] or '?'}: {c['problem']} (line: `{c['quote']}`)"
+                            for c in sweep_here) or "None.", diffs=diffs)
+        model, effort = model_for("reviewer", sl["model"])
+        jobs.append((sl, prompt, model, effort))
+    names = [sl["name"] for sl in slices]
+    run.phase("reviewing: " + ", ".join(names))
+    results = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=parallel()) as pool:
+        futs = {pool.submit(call_agent, prompt, model, effort, os.path.join(run.steps, rv.slugify("reviewer " + sl["name"])),
+                            run.wt, BUDGET["reviewer"], TIMEOUT["reviewer"]): (sl, model, effort)
+                for sl, prompt, model, effort in jobs}
+        for fut in concurrent.futures.as_completed(futs):
+            sl, model, effort = futs[fut]
+            try:
+                res = fut.result()
+            except Exception as e:   # one reviewer's crash must not lose the others' work
+                res = {"text": "", "cost": 0.0, "error": True, "model": model, "note": str(e)}
+            run.add_cost(f"reviewer: {sl['name']}", res.get("model") or model, res.get("cost"), "failed" if res.get("error") else "done")
+            results[sl["name"]] = (sl, res, model, effort)
+            left = [n for n in names if n not in results]
+            if left:
+                run.phase("reviewing: " + ", ".join(left))
+    out = []
+    for name in names:
+        sl, res, model, effort = results[name]
+        data = extract_json(res["text"]) if not res.get("error") else None
+        if not isinstance(data, dict):
+            run.warn(f"the reviewer of {name} gave no usable answer; its files were not reviewed: "
+                     + ", ".join(sl["files"][:10]))
+            out.append({"slice": sl, "ok": False, "findings": [], "corrections": [], "sweep": [], "flags": [], "not_verified": []})
+            continue
+        run.phase(f"checking the findings of: {name}")
+        findings = complete_findings(run, data.get("findings") or [], "reviewer", f"reviewer: {name}", model, effort)
+        for f in findings:
+            f["found_by"] = [f"reviewer ({name})"]
+        out.append({"slice": sl, "ok": True, "findings": findings, "corrections": data.get("corrections") or [],
+                    "sweep": [x for x in data.get("sweep") or [] if isinstance(x, dict)],
+                    "flags": [x for x in data.get("flags") or [] if isinstance(x, dict)],
+                    "not_verified": [str(x) for x in data.get("not_verified") or []]})
+    return out
+
+
+# ---------------------------------------------------------------- stage 5: the deep check
+
+def deep_files(run):
+    out = []
+    for f in run.setup["changed_files"] or []:
+        if f["status"] == "D":
+            continue
+        kinds = set(f.get("kinds") or [])
+        if any(rv.glob_match(p, f["path"]) for p in SYNC_PATTERNS):
+            kinds.add("sync")
+        if kinds & set(DEEP_KINDS) and "test" not in kinds:
+            out.append((f, sorted(kinds & set(DEEP_KINDS))))
+    return out
+
+
+def deep_check(run, changes_md, findings, flags):
+    """Rulings on Critical and Major findings (by their position in `findings`), new findings, corrections."""
+    places = []
+    for f, kinds in deep_files(run):
+        for s_, e in hunks(run.wt, run.base, run.head, f["path"]):
+            places.append({"file": f["path"], "start": s_, "end": e, "kinds": kinds})
+    to_rule = [(i, f) for i, f in enumerate(findings) if f.get("severity") in ("Critical", "Major")]
+    empty = {"rulings": {}, "findings": [], "corrections": [], "cleared": [], "not_verified": [], "ran": False}
+    if not places and not to_rule and not flags:
+        return empty
+    groups = split_deep(places, to_rule, flags)
+    rules = sorted({r for f, _ in deep_files(run) for r in f.get("rule_files") or []} |
+                   {r for _, f in to_rule for r in rule_files_of(run, f)})
+    out = dict(empty, ran=True)
+    for gi, (pl, tr, fl) in enumerate(groups):
+        label = "deep check" + (f" ({gi + 1} of {len(groups)})" if len(groups) > 1 else "")
+        what = sorted({k for p in pl for k in p["kinds"]})
+        run.phase("deep check on " + (", ".join(KIND_WORDS.get(k, k) for k in what) + " changes" if what else "the serious findings"))
+        prompt = prompt_text(
+            "deep-check", base=run.base, head=run.head, method=method_block(run.setup, deep=True),
+            spec=spec_block(run.setup), changes=changes_md,
+            rules="\n".join(f"- `{r}`" for r in rules) or "None picked.",
+            hunks="\n".join(f"- `{p['file']}:{p['start']}-{p['end']}` ({', '.join(p['kinds'])})" for p in pl) or "None.",
+            flags="\n".join(f"- `{x.get('file')}:{x.get('line')}`: {x.get('why')}" for x in fl) or "None.",
+            findings="\n\n".join(f"ref {i + 1}:\n```json\n{json.dumps({k: v for k, v in f.items() if k != 'found_by'}, indent=2)}\n```"
+                                 for i, f in tr) or "None.")
+        model, effort = model_for("deep-check")
+        res = run.ask("deep-check", label, prompt, model, effort)
+        data = extract_json(res["text"]) if not res.get("error") else None
+        if not isinstance(data, dict):
+            run.warn(f"the {label} gave no usable answer; its Critical and Major findings are not confirmed and its "
+                     "money, permission, sync and migration changes were not checked")
+            out["failed"] = True
+            continue
+        for r in data.get("rulings") or []:
+            try:
+                ref = int(r.get("ref")) - 1
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if any(i == ref for i, _ in tr):
+                out["rulings"][ref] = r
+        new = complete_findings(run, data.get("findings") or [], "deep-check", label, model, effort)
+        for f in new:
+            f["found_by"] = ["deep check"]
+        out["findings"] += new
+        out["corrections"] += data.get("corrections") or []
+        out["cleared"] += [str(x) for x in data.get("cleared") or []]
+        out["not_verified"] += [str(x) for x in data.get("not_verified") or []]
+    out["unruled"] = [i for i, _ in to_rule if i not in out["rulings"]]
+    return out
+
+
+KIND_WORDS = {"money": "money", "auth": "permission", "migration": "migration", "sync": "landlord-tenant sync"}
+
+
+def rule_files_of(run, finding):
+    path = (finding.get("where") or {}).get("file")
+    for f in run.setup["changed_files"] or []:
+        if f["path"] == path:
+            return f.get("rule_files") or []
+    return []
+
+
+def split_deep(places, to_rule, flags):
+    """One group, or two split by file when the input is large. A finding or flag goes with its file's group."""
+    if len(places) + len(to_rule) + len(flags) <= DEEP_SPLIT_AT:
+        return [(places, to_rule, flags)]
+    files = []
+    for p in places:
+        if p["file"] not in files:
+            files.append(p["file"])
+    for _, f in to_rule:
+        fp = (f.get("where") or {}).get("file")
+        if fp not in files:
+            files.append(fp)
+    weight = {fp: sum(1 for p in places if p["file"] == fp) + sum(1 for _, f in to_rule if (f.get("where") or {}).get("file") == fp)
+              for fp in files}
+    half, acc, first = sum(weight.values()) / 2, 0, set()
+    for fp in files:
+        if acc >= half:
+            break
+        first.add(fp)
+        acc += weight[fp]
+    g1 = ([p for p in places if p["file"] in first], [x for x in to_rule if (x[1].get("where") or {}).get("file") in first],
+          [x for x in flags if x.get("file") in first])
+    g2 = ([p for p in places if p["file"] not in first], [x for x in to_rule if (x[1].get("where") or {}).get("file") not in first],
+          [x for x in flags if x.get("file") not in first])
+    return [g for g in (g1, g2) if any(g)]
+
+
+# ---------------------------------------------------------------- stage 6: merge (script only)
+
+SEV_RANK = {s: i for i, s in enumerate(SEVERITIES)}
+
+
+def apply_rulings(findings, rulings):
+    """Returns (kept, rejected). A downgrade moves the severity and keeps the deep check's reason."""
+    kept, rejected = [], []
+    for i, f in enumerate(findings):
+        r = rulings.get(i)
+        if not r:
+            kept.append(f)
+            continue
+        ruling = norm(r.get("ruling")).lower()
+        reason = r.get("reason") or ""
+        if ruling.startswith("reject"):
+            rejected.append(dict(f, rejected_reason=reason))
+            continue
+        if ruling.startswith("downgrade") and r.get("severity") in SEVERITIES and SEV_RANK[r["severity"]] > SEV_RANK.get(f["severity"], 0):
+            f = dict(f, ruling=f"downgraded from {f['severity']} by the deep check: {reason}", severity=r["severity"])
+        else:
+            f = dict(f, ruling=f"confirmed by the deep check: {reason}" if reason else "confirmed by the deep check")
+        f["found_by"] = f.get("found_by", []) + ["deep check"]
+        kept.append(f)
+    return kept, rejected
+
+
+def same_place(a, b, slack=3):
+    wa, wb = a.get("where") or {}, b.get("where") or {}
+    if not wa.get("file") or wa.get("file") != wb.get("file"):
+        return False
+    try:
+        a1, a2 = int(wa["line"]), int(wa.get("line_end") or wa["line"])
+        b1, b2 = int(wb["line"]), int(wb.get("line_end") or wb["line"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return a1 - slack <= b2 and b1 - slack <= a2
+
+
+def similar(a, b):
+    return difflib.SequenceMatcher(None, norm(a).lower(), norm(b).lower()).ratio()
+
+
+def same_failure(a, b):
+    if a.get("rule") and a.get("rule") == b.get("rule"):
+        return True
+    return similar(a.get("title"), b.get("title")) >= 0.5 or similar(a.get("whats_wrong"), b.get("whats_wrong")) >= 0.6
+
+
+def dedupe(findings):
+    """Same place and same failure is one finding: the higher severity wins (on a tie the deep check's wording, then a
+    complete one), and the finders are merged."""
+    out = []
+    for f in findings:
+        twin = next((o for o in out if same_place(o, f) and same_failure(o, f)), None)
+        if twin is None:
+            out.append(f)
+            continue
+        def score(x):
+            return (-SEV_RANK.get(x.get("severity"), 9), "deep check" in x.get("found_by", []), not x.get("incomplete"))
+        keep, drop = (f, twin) if score(f) > score(twin) else (twin, f)
+        keep = dict(keep, found_by=list(dict.fromkeys(keep.get("found_by", []) + drop.get("found_by", []))))
+        out[out.index(twin)] = keep
+    return out
+
+
+def file_changed_since(wt, sha, head, path):
+    """True / False, or None when it can not tell (unknown or missing commit)."""
+    if not sha or not re.match(r"^[0-9a-f]{6,40}$", sha):
+        return None
+    if subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=wt, capture_output=True).returncode != 0:
+        return None
+    p = subprocess.run(["git", "diff", "--quiet", sha, head, "--", path], cwd=wt, capture_output=True)
+    return p.returncode == 1
+
+
+def match_ledger(findings, record, wt, head):
+    """Each finding against the record's rows. Returns (kept, dropped): a match on a disputed or won't-fix row is
+    dropped unless the file changed since that row was last checked; a match on a fixed row is regressed and keeps its
+    id; a match on an open or regressed row keeps its id."""
+    kept, dropped, used = [], [], set()
+    for f in findings:
+        w = f.get("where") or {}
+        row = next((r for r in record["findings"] if r["id"] not in used and r.get("file") == w.get("file") and (
+            (f.get("rule") and f.get("rule") == r.get("rule")) or similar(f.get("title"), r.get("title")) >= 0.6)), None)
+        if row is None:
+            kept.append(f)
+            continue
+        used.add(row["id"])
+        status = row["status"]
+        if status in ("disputed", "won't fix"):
+            changed = file_changed_since(wt, row.get("last_checked"), head, w["file"])
+            if not changed:
+                dropped.append(dict(f, ledger_id=row["id"], ledger_status=status,
+                                    drop_note="the code is unchanged" if changed is False else "the record has no commit to compare with"))
+                continue
+            f = dict(f, id=row["id"], status="open", note=f"you marked it {status} earlier; the code there has changed since")
+        elif status == "fixed":
+            f = dict(f, id=row["id"], status="regressed", note="it was marked fixed earlier and is back")
+        else:
+            f = dict(f, id=row["id"], status=status)
+        kept.append(f)
+    return kept, dropped
+
+
+def number(findings, record):
+    top = max([int(m.group(1)) for r in record["findings"] for m in [re.match(r"^F(\d+)$", r.get("id") or "")] if m] or [0])
+    for f in sorted(findings, key=sort_key):
+        if not f.get("id"):
+            top += 1
+            f["id"], f["status"] = f"F{top}", "open"
+    return findings
+
+
+def sort_key(f):
+    return (SEV_RANK.get(f.get("severity"), 9), LIKELIHOODS.index(f["likelihood"]) if f.get("likelihood") in LIKELIHOODS else 9)
+
+
+def decide_origin(run, f, cache=None):
+    """Where a finding came from, from the diff where the script can tell: lines inside the PR's hunks (or a new file)
+    are the PR's; lines the PR did not touch are already on main. Sets origin, origin_checked ("script" or "model")
+    and origin_note."""
+    cache = {} if cache is None else cache
+    w = f.get("where") or {}
+    claim = f.get("origin") if f.get("origin") in ORIGINS else None
+    files = {x["path"]: x for x in run.setup["changed_files"] or []}
+    path = w.get("file")
+    try:
+        first = int(w.get("line"))
+        last = int(w.get("line_end") or first)
+    except (TypeError, ValueError):
+        return dict(f, origin=claim, origin_checked="model", origin_note="no line to check, so the reviewer's word is kept")
+    for a in run.setup.get("auto_resolved") or []:
+        if a["file"] == path and in_ranges(first, last, a.get("lines") or []):
+            f = dict(f, conflict_note="may come from the automatic conflict fix, not the author")
+    if path not in files:
+        if git_out(run.wt, "cat-file", "-t", f"{run.base}:{path}").strip():
+            return dict(f, origin="made worse" if claim == "made worse" else "already on main", origin_checked="script",
+                        origin_note="this PR does not change that file" + ("; the reviewer says a change elsewhere makes it worse" if claim == "made worse" else ""))
+        return dict(f, origin=claim, origin_checked="model", origin_note="the file is in neither the PR nor main, so the reviewer's word is kept")
+    if files[path]["status"] == "A":
+        return dict(f, origin="introduced", origin_checked="script", origin_note="the file is new in this PR")
+    if path not in cache:
+        cache[path] = hunks(run.wt, run.base, run.head, path)
+    if in_ranges(first, last, cache[path]):
+        return dict(f, origin="made worse" if claim == "made worse" else "introduced", origin_checked="script",
+                    origin_note="the lines are among those this PR adds or changes")
+    if last > len(head_lines(run, path, {})):
+        return dict(f, origin=claim, origin_checked="model", origin_note="the line is past the end of the file, so the reviewer's word is kept")
+    if claim == "made worse":
+        return dict(f, origin="made worse", origin_checked="model",
+                    origin_note="the lines themselves are unchanged since main; the reviewer says a change elsewhere in this PR makes it worse")
+    return dict(f, origin="already on main", origin_checked="script", origin_note="this PR does not touch those lines")
+
+
+# ---------------------------------------------------------------- RECORD.md: read and write
+
+def parse_tables(text):
+    """{section heading (lowercase): [row dicts keyed by lowercase header]} for every markdown table under a ## heading."""
+    out, section, header = {}, None, None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            section, header = line[3:].strip().lower(), None
+            continue
+        if not line.startswith("|") or section is None:
+            header = None if not line.strip() else header
+            continue
+        cells = [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
+        if header is None:
+            header = [c.lower() for c in cells]
+            continue
+        if all(re.match(r"^:?-+:?$", c) for c in cells if c):
+            continue
+        out.setdefault(section, []).append(dict(zip(header, cells)))
+    return out
+
+
+def section_text(text, heading):
+    m = re.search(rf"^## {re.escape(heading)}\s*\n(.*?)(?=^## |\Z)", text, re.M | re.S | re.I)
+    return m.group(1).strip() if m else ""
+
+
+def read_record(path):
+    rec = {"prs": [], "rounds": [], "findings": [], "threads": [], "rulings": "", "exists": False}
+    if not os.path.isfile(path):
+        return rec
+    with open(path, errors="replace") as f:
+        text = f.read()
+    t = parse_tables(text)
+    rec["exists"] = True
+    rec["prs"] = t.get("prs", [])
+    rec["rounds"] = t.get("review rounds") or t.get("passes") or []
+    rec["threads"] = t.get("pr comment threads", [])
+    rec["rulings"] = section_text(text, "Owner rulings")
+    for r in t.get("findings", []):
+        where = (r.get("where") or "").strip("`")
+        m = re.match(r"^`?([^`:\s]+):(\d+)", where)
+        status = (r.get("status") or "open").strip().lower()
+        rec["findings"].append({"id": r.get("id", ""), "severity": r.get("severity") or r.get("sev"), "rule": (r.get("rule") or "").strip("`—- ") or None,
+                                "where": where, "file": m.group(1) if m else where, "line": int(m.group(2)) if m else None,
+                                "title": r.get("what goes wrong", ""), "status": status if status in LEDGER_STATUSES else status,
+                                "thread": r.get("thread", ""), "found_by": r.get("found by", ""),
+                                "last_checked": (r.get("last checked") or "").strip("`")})
+    return rec
+
+
+def thread_summary(text, limit=110):
+    t = norm(re.sub(r"[*_`#>]", "", text or ""))
+    first = re.split(r"(?<=[.!?])\s", t)[0] if t else ""
+    s = first if len(first) <= limit else first[:limit - 1].rstrip() + "…"
+    return s or "(empty comment)"
+
+
+def write_record(run, record, findings, outcome, review_name):
+    s, path = run.setup, os.path.join(run.dir, "RECORD.md")
+    pr = s.get("pr") or {}
+    head7 = (s["shas"].get("feature") or run.head)[:10]
+    prs = [r for r in record["prs"] if str(r.get("pr")) != str(pr.get("id"))]
+    prs.append({"pr": str(pr.get("id")), "branches": f"{pr.get('source_branch')} into {pr.get('target_branch')}",
+                "status": pr.get("status") or "", "link": pr.get("url") or ""})
+    rounds = record["rounds"] + [{"date": datetime.date.today().isoformat(), "reviewed through": f"`{head7}`",
+                                  "outcome": f"{outcome} ({review_name})"}]
+    rows = {r["id"]: r for r in record["findings"]}
+    for f in findings:
+        w = f.get("where") or {}
+        old = rows.get(f["id"], {})
+        rows[f["id"]] = {"id": f["id"], "severity": f.get("severity"), "rule": f.get("rule") or "—",
+                         "where": f"{w.get('file')}:{w.get('line')}", "title": f.get("title"), "status": f.get("status", "open"),
+                         "thread": old.get("thread") or "—", "found_by": ", ".join(f.get("found_by", [])),
+                         "last_checked": head7}
+    def fkey(i):
+        m = re.match(r"^F(\d+)$", i)
+        return (0, int(m.group(1))) if m else (1, i)
+    open_rows = [r for r in rows.values() if r.get("status") in ("open", "regressed")]
+    counts = ", ".join(f"{sum(1 for r in open_rows if r.get('severity') == sv)} {sv}" for sv in SEVERITIES)
+    out = [f"# Review record: {s['key']} {pr.get('title', '')}", "",
+           "> **Read this first.** The review record of this work across every PR and review round: which findings were "
+           "raised, what became of them, and the PR's comment threads.",
+           f"> **State:** {len(open_rows)} open findings ({counts}) · last reviewed through `{head7}`.",
+           f"> **Next step:** give your verdict on each finding in {review_name}.", "",
+           "## PRs", "", "| PR | Branches | Status | Link |", "|---|---|---|---|"]
+    out += [f"| {cell(r.get('pr'))} | {cell(r.get('branches') or r.get('source → target'))} | {cell(r.get('status'))} | {cell(r.get('link'))} |" for r in prs]
+    out += ["", "## Review rounds", "", "| Date | Reviewed through | Outcome |", "|---|---|---|"]
+    out += [f"| {cell(r.get('date'))} | {cell(r.get('reviewed through'))} | {cell(r.get('outcome'))} |" for r in rounds]
+    out += ["", "## Findings", "", "Status: open, fixed, disputed, won't fix or regressed (fixed earlier and back again).", "",
+            "| ID | Severity | Rule | Where | What goes wrong | Status | Thread | Found by | Last checked |",
+            "|---|---|---|---|---|---|---|---|---|"]
+    for i in sorted(rows, key=fkey):
+        r = rows[i]
+        out.append(f"| {cell(r['id'])} | {cell(r.get('severity'))} | {cell(r.get('rule') or '—')} | {cell(r.get('where'))} | "
+                   f"{cell(r.get('title'))} | {cell(r.get('status'))} | {cell(r.get('thread') or '—')} | {cell(r.get('found_by'))} | "
+                   f"{cell(r.get('last_checked'))} |")
+    out += ["", "## PR comment threads", "",
+            "Azure DevOps does not show thread ids, so each is listed with what its first comment says.", "",
+            "| PR | Thread | What the comment says | File and line | Author | Status |", "|---|---|---|---|---|---|"]
+    trows = [r for r in record["threads"] if str(r.get("pr")) != str(pr.get("id"))]
+    for t in s.get("threads") or []:
+        if t.get("system"):
+            continue
+        where = f"{(t.get('file') or '').lstrip('/')}:{t.get('line')}" if t.get("file") else "the whole PR"
+        trows.append({"pr": str(pr.get("id")), "thread": str(t.get("id")), "what the comment says": thread_summary(t.get("text")),
+                      "file and line": where, "author": t.get("author") or "", "status": t.get("status") or ""})
+    out += [f"| {cell(r.get('pr'))} | {cell(r.get('thread'))} | {cell(r.get('what the comment says'))} | {cell(r.get('file and line'))} | "
+            f"{cell(r.get('author'))} | {cell(r.get('status'))} |" for r in trows]
+    if not trows:
+        out.append("| — | — | no comment threads yet | — | — | — |")
+    out += ["", "## Owner rulings", "", record["rulings"] or "None yet.", ""]
+    runstatus_write_text(path, "\n".join(out))
+    return path
+
+
+def runstatus_write_text(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- REVIEW-<date>.md
+
+def review_name(dir_):
+    d = datetime.date.today().isoformat()
+    name, n = f"REVIEW-{d}.md", 2
+    while os.path.exists(os.path.join(dir_, name)):
+        name, n = f"REVIEW-{d}-{n}.md", n + 1
+    return name
+
+
+def render_finding(f):
+    w = f.get("where") or {}
+    rule = f" · {f['rule']}" if f.get("rule") else ""
+    loc = f"`{w.get('file')}:{w.get('line')}" + (f"-{w['line_end']}" if w.get("line_end") and w.get("line_end") != w.get("line") else "") + "`"
+    out = [f"### {f['id']} · {f.get('severity')}{rule} · {f.get('title')}", ""]
+    if f.get("incomplete"):
+        out += [f"> **Incomplete:** the reviewer left out or got wrong: {', '.join(f['incomplete'])}.", ""]
+    if f.get("note"):
+        out += [f"> **Note:** {f['note']}.", ""]
+    out += [f"**Where:** {loc}, in `{w.get('class_method')}`. {w.get('responsibility') or ''}".rstrip(),
+            f"Reached from: {w.get('entry') or 'not stated'}.", "",
+            f"**What's wrong:** {f.get('whats_wrong') or 'not stated'}", "",
+            f"**Why it matters:** {f.get('why_it_matters') or 'not stated'}", "",
+            f"**How bad:** {f.get('severity')}, because {f.get('severity_reason') or 'no reason given'}"]
+    if f.get("ruling"):
+        out.append(f"The deep check: {f['ruling']}")
+    traced = "the path was traced through the code" if f.get("path_traced") else "the path was not traced"
+    out += ["", f"**How likely:** {f.get('likelihood') or 'not stated'}; {traced}.", "", "**How to make it happen:**", ""]
+    out += [f"{i + 1}. {s_}" for i, s_ in enumerate(f.get("steps") or [])] or ["Not given."]
+    origin = ORIGIN_WORDS.get(f.get("origin"), "not known")
+    checked = "checked against the diff by the script" if f.get("origin_checked") == "script" else "the reviewer's word"
+    out += ["", f"**Where it came from:** {origin} ({checked}: {f.get('origin_note') or ''}).".replace(": )", ")")]
+    if f.get("conflict_note"):
+        out[-1] += f" These lines {f['conflict_note']}."
+    fx = f.get("fix") or {}
+    out += ["", f"**How to fix it:** {fx.get('text') or 'not given'}", ""]
+    if fx.get("code"):
+        lang = os.path.splitext(w.get("file") or "")[1].lstrip(".")
+        out += [f"```{lang}", fx["code"].rstrip(), "```"]
+        if not fx.get("exact"):
+            out.append("This is an example with placeholders, not meant to be pasted as is.")
+        out.append("")
+    out += [f"**Confidence:** {f.get('confidence') or 'not stated'}", f"**Found by:** {', '.join(f.get('found_by') or [])}", "",
+            "Verdict: approve | reject · reason:", ""]
+    return "\n".join(out)
+
+
+def outcome_words(findings):
+    if not findings:
+        return "no findings"
+    parts = [f"{sum(1 for f in findings if f['severity'] == sv)} {sv}" for sv in SEVERITIES
+             if any(f["severity"] == sv for f in findings)]
+    return f"{len(findings)} finding(s): " + ", ".join(parts)
+
+
+def render_review(run, name, findings, ctx):
+    s, pr = run.setup, run.setup.get("pr") or {}
+    head = (s["shas"].get("feature") or run.head)[:10]
+    serious = [f for f in findings if f["severity"] in ("Critical", "Major")]
+    warns = ctx["warnings"]
+    out = [f"# Review of PR {pr.get('id')}: {pr.get('title', '')}", "",
+           "> **Read this first.**",
+           f"> - **What was reviewed:** {pr.get('source_branch')} into {pr.get('target_branch')}, up to commit `{head}`, "
+           f"{len(s.get('changed_files') or [])} changed files. The map of what changed is in CHANGES.md.",
+           f"> - **Result:** {outcome_words(findings)}" + (f"; {len(serious)} of them Critical or Major." if serious else "."),
+           f"> - **Who looked:** " + "; ".join(ctx["who"]) + ".",
+           f"> - **Cost:** ${s.get('cost_usd', 0):.2f} for the whole review so far.",
+           "> - **Next step:** read each finding and fill in its `Verdict:` line (approve or reject, with a reason). "
+           "Only approved findings will be posted to the PR."]
+    for w_ in warns:
+        out.append(f"> - **Warning:** {w_}")
+    out += ["", "## Summary", ""]
+    if findings:
+        out += ["| Finding | Title | Severity | How likely | Where it came from |", "|---|---|---|---|---|"]
+        out += [f"| {f['id']} | {cell(f.get('title'))}{' (incomplete)' if f.get('incomplete') else ''} | {f.get('severity')} | "
+                f"{cell(f.get('likelihood'))} | {ORIGIN_WORDS.get(f.get('origin'), 'not known')} |" for f in findings]
+    else:
+        out.append("No findings: the reviewers found nothing that would go wrong for users.")
+    out += ["", "## Findings", ""]
+    out += [render_finding(f) for f in findings] or ["None.", ""]
+    if ctx["mechanical"]:
+        out += ["## Rule notes with no user impact", "",
+                "Confirmed by a reviewer as breaking a repo rule, with no consequence for users. Not posted unless you ask.", ""]
+        out += [f"- `{c['file']}:{c['line']}` rule {c['rule'] or '?'}: {c['problem']}" + (f" ({c['note']})" if c.get("note") else "")
+                for c in ctx["mechanical"]]
+        out.append("")
+    if ctx["rejected"]:
+        out += ["## Findings the deep check rejected", "", "Listed so you can see what was raised and why it was dropped.", ""]
+        out += [f"- {cell(f.get('title'))} at `{(f.get('where') or {}).get('file')}:{(f.get('where') or {}).get('line')}`: "
+                f"{f.get('rejected_reason') or 'no reason given'}" for f in ctx["rejected"]]
+        out.append("")
+    if ctx["dropped"]:
+        out += ["## Raised again but left out (you ruled on them earlier)", ""]
+        out += [f"- {f['ledger_id']} ({f['ledger_status']}): {cell(f.get('title'))}; left out because {f['drop_note']}."
+                for f in ctx["dropped"]]
+        out.append("")
+    if ctx["not_raised"]:
+        out += ["## Earlier open findings not raised this round", "",
+                "Still marked open in RECORD.md; no reviewer raised them again. They may be fixed: check them when the "
+                "threads are settled.", ""]
+        out += [f"- {r['id']} ({r.get('severity')}): {cell(r.get('title'))} at `{r.get('where')}`" for r in ctx["not_raised"]]
+        out.append("")
+    if ctx["not_verified"]:
+        out += ["## Not verified", "", "Things the reviewers could not check, and what would settle them.", ""]
+        out += [f"- {x}" for x in ctx["not_verified"]]
+        out.append("")
+    out += ["## Cost by stage", "", "| Stage | Model | Cost (USD) | Status |", "|---|---|---|---|"]
+    for label, rec in (s.get("stages") or {}).items():
+        out.append(f"| {label} | {rec.get('model')} | {rec.get('cost_usd', 0):.2f} | {rec.get('status')}{(': ' + rec['note']) if rec.get('note') else ''} |")
+    return "\n".join(out) + "\n"
+
+
+# ---------------------------------------------------------------- the whole run
+
+def run_stages(setup):
+    """All stages on a ready setup. Returns 0; raises on an error that stops the review (status: failed)."""
+    if not (setup.get("shas") or {}).get("head") or setup.get("changed_files") is None:
+        raise StageError(f"review {setup['key']} is not set up yet; run `workboy review resume {setup['key']}` first")
+    if not os.path.isdir(setup["worktree"].get("path") or ""):
+        raise StageError(f"the review worktree {setup['worktree'].get('path')} is gone; start the review again")
+    setup["agent_stages"] = True
+    run = Run(setup)
+    try:
+        return _run(run)
+    except Exception as e:
+        setup["park_reason"] = f"the review stages stopped: {e}"[:500]
+        rv.set_phase(setup, setup.get("phase") or "review", "failed")
+        raise
+
+
+def _run(run):
+    s = run.setup
+    if not s["changed_files"]:
+        run.warn("the PR changes no files")
+    record_path = os.path.join(run.dir, "RECORD.md")
+    record = read_record(record_path)
+
+    cmap = change_map(run)
+    changes_md = render_changes(s, cmap)
+    runstatus_write_text(os.path.join(run.dir, "CHANGES.md"), changes_md)
+
+    slices = plan_slices(run, changes_md)
+    s["slices"] = slices
+    rv.save_setup(s)
+
+    candidates, sweep_note = sweep(run)
+    run.setup["stages"].setdefault("sweep", {"model": "offload or haiku", "cost_usd": 0.0, "status": "done"})["note"] = sweep_note
+
+    results = review_slices(run, slices, changes_md, record, candidates)
+    findings = [f for r in results for f in r["findings"]]
+    flags = [x for r in results for x in r["flags"]]
+    who = [f"{sl['model'].capitalize()} reviewed {sl['name']} ({len(sl['files'])} files)" for sl in slices]
+    for r in results:
+        apply_corrections(cmap, r["corrections"], "reviewer")
+
+    deep = deep_check(run, changes_md, findings, flags)
+    kept, rejected = apply_rulings(findings, deep["rulings"])
+    for i in deep.get("unruled", []):
+        f = findings[i]
+        if f in kept:
+            f["ruling"] = "the deep check gave no ruling on it"
+    apply_corrections(cmap, deep["corrections"], "deep check")
+    if deep["ran"]:
+        who.append("Opus ran the deep check on money, permission, sync and migration changes and on the serious findings")
+
+    run.phase("merging the findings")
+    merged = dedupe(kept + deep["findings"])
+    merged, dropped = match_ledger(merged, record, run.wt, run.head)
+    cache = {}
+    merged = [decide_origin(run, f, cache) for f in merged]
+    number(merged, record)
+    merged.sort(key=lambda f: sort_key(f) + (int(f["id"][1:]) if f["id"][1:].isdigit() else 0,))
+
+    run.phase("writing the review files")
+    changes_md = render_changes(s, cmap)
+    runstatus_write_text(os.path.join(run.dir, "CHANGES.md"), changes_md)
+    with open(os.path.join(run.dir, "changemap.json"), "w") as f:
+        json.dump(cmap, f, indent=2)
+    rulings = {x["id"]: x for r in results for x in r["sweep"] if x.get("id")}
+    mechanical = [dict(c, note=rulings[c["id"]].get("note")) for c in candidates
+                  if norm(rulings.get(c["id"], {}).get("ruling")).lower().startswith("confirm")]
+    raised = {f["id"] for f in merged}
+    ctx = {"warnings": list(dict.fromkeys(s["warnings"])), "who": who, "mechanical": mechanical, "rejected": rejected,
+           "dropped": dropped, "not_verified": [x for r in results for x in r["not_verified"]] + deep["not_verified"],
+           "not_raised": [r for r in record["findings"] if r["status"] in ("open", "regressed") and r["id"] not in raised]}
+    name = review_name(run.dir)
+    text = render_review(run, name, merged, ctx)
+    runstatus_write_text(os.path.join(run.dir, name), text)
+    with open(os.path.join(run.dir, name[:-3] + ".json"), "w") as f:
+        json.dump({"key": s["key"], "pr": s.get("pr"), "reviewed_through": s["shas"].get("feature"), "head": run.head,
+                   "base": run.base, "findings": merged, "rejected": rejected, "mechanical": mechanical}, f, indent=2)
+    write_record(run, record, merged, outcome_words(merged), name)
+    s["review"] = {"file": name, "findings": len(merged), "date": datetime.date.today().isoformat()}
+    s["park_reason"] = None
+    rv.set_phase(s, "review written", "reviewed")
+    rv.say(f"review: {os.path.join(run.dir, name)} ({outcome_words(merged)}; ${s.get('cost_usd', 0):.2f})")
+    return 0
+
+
+def cmd_run(args, profile):
+    setup = rv.load_setup(args.key)
+    ok = setup.get("status") in ("ready", "reviewed") or (setup.get("status") == "failed" and setup.get("agent_stages"))
+    if not ok or not (setup.get("shas") or {}).get("head"):
+        raise StageError(f"review {args.key} is {setup.get('status')}; its setup must finish first "
+                         f"(`workboy review resume {args.key}`)")
+    return run_stages(setup)

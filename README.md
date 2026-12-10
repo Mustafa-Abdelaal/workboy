@@ -234,3 +234,25 @@ if the worktree changed since the report. It then lists the folders and asks `De
 `workboy worktree rm` (which removes the run's container and databases too); any other through
 `git worktree remove` (never forced); a missing folder through `git worktree prune`. Branches are never deleted.
 The deleted rows leave the list and the sidecar.
+
+## Reviewing a PR (`workboy review`)
+
+`workboy review start <feature branch> <PR id or link>` sets up a fresh review worktree (it never pushes), merges the
+target branch in, and then runs the agent stages that write the review. The files land in `data/reviews/<key>/`.
+
+- `--setup-only` stops after the setup; `workboy review run <key>` runs (or reruns) the agent stages later.
+- `workboy review resume <key>` fetches again (for example after the author fixed conflicts) and reviews again.
+
+The stages, in order:
+
+1. **Change map** (Haiku): `CHANGES.md`, what the PR does, its files by layer, the routes and screens touched and what QC should test.
+2. **Planner** (Sonnet): splits the PR into at most 4 pieces, or keeps one reviewer for a small or single-purpose PR.
+3. **Mechanical sweep** (`offload ask --task review`, Haiku when offload declines): rule-break candidates. The script keeps only those found at the line they name and inside the PR's changes; a reviewer still confirms each one.
+4. **Reviewers** (Sonnet, up to 3 at once; set `WORKBOY_REVIEW_PARALLEL` to change it): each gets the spec, the change map, its own files, only its rule files and earlier findings on those files. They also correct the change map.
+5. **Deep check** (Opus): every changed line touching money, permissions, landlord-tenant sync or migrations, plus confirming, downgrading or rejecting every Critical and Major finding.
+6. **Merge** (script): duplicates joined, rulings applied, earlier records matched (disputed or won't-fix findings stay dropped unless the code changed; a fixed one that is back is marked regressed), F-numbers continue the record, and "introduced by this PR or already on main" is checked against the diff.
+
+It writes `CHANGES.md`, `REVIEW-<date>.md` (a short box to read first, a summary table, then each finding ending in a
+`Verdict:` line for you to fill in) and `RECORD.md` (rounds, every finding's status, and the PR comment threads, each
+with a short summary). The models per stage live in the `[review]` table of `models.toml`. Cost per stage is in
+`setup.json` and the review's cost table. Posting approved findings is not built yet.

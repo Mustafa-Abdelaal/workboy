@@ -400,6 +400,8 @@ def load_setup(key):
 
 
 def resume_cmd(setup):
+    if setup.get("agent_stages"):   # the setup finished; the agent stages (review_stages.py) stopped
+        return f"workboy review run {setup['key']}"
     return f"workboy review resume {setup['key']}"
 
 
@@ -408,9 +410,11 @@ def write_status(setup):
     rp = setup.get("repo") or {}
     if not rp.get("common") or not setup.get("run_slug"):
         return None
-    status = {"running": "running", "parked": "parked", "ready": "done", "failed": "parked"}.get(setup["status"], "running")
+    status = {"running": "running", "parked": "parked", "ready": "done", "failed": "parked", "reviewing": "running",
+              "reviewed": "done"}.get(setup["status"], "running")
     st = {"slug": setup["run_slug"], "common": rp["common"], "kind": "review", "status": status,
-          "stage": setup.get("phase"), "created": setup.get("created_epoch"), "history": [],
+          "stage": setup.get("phase"), "created": setup.get("created_epoch"),
+          "history": [{"cost": setup.get("cost_usd") or 0.0}],
           "vars": {"ticket_slug": f"review {setup['key']}: {(setup.get('pr') or {}).get('title', '')}"[:120]},
           "park_reason": setup.get("park_reason"), "park_kind": "engine_error" if setup["status"] == "failed" else "review",
           "resume_command": resume_cmd(setup) if setup["status"] in ("parked", "failed") else None}
@@ -1292,10 +1296,11 @@ def cmd_start(args, profile):
             raise ReviewError(f"{setup['worktree']['branch']} still tracks {setup['worktree']['upstream']}; stopping")
         save_setup(setup)
         say(f"worktree: {setup['worktree']['path']} on {setup['worktree']['branch']} (no upstream)")
-        return continue_from_merge(setup, profile, args.on_conflict)
+        rc = continue_from_merge(setup, profile, args.on_conflict)
     except fm.WorkboyError as e:
         fail(setup, e)
         raise
+    return then_agents(setup, rc, args)
 
 
 def cmd_resume(args, profile):
@@ -1317,14 +1322,26 @@ def cmd_resume(args, profile):
         path = setup["worktree"]["path"]
         if git(path, "status", "--porcelain", "--untracked-files=no").stdout.strip():
             raise ReviewError(f"the review worktree {path} has uncommitted changes; clean it before resuming")
+        setup["agent_stages"] = False   # back in the setup until it finishes again
         rec["base"] = f"origin/{pr['target_branch']}"
         fm.save_run(rp["common"], rec)
         on_conflict = getattr(args, "on_conflict", None) or setup.get("on_conflict") or "ask"
         # the author's new commits: the review branch moves to the feature branch again (local only, nothing pushed)
-        return continue_from_merge(setup, profile, on_conflict, reset_to=f"origin/{setup['feature_branch']}")
+        rc = continue_from_merge(setup, profile, on_conflict, reset_to=f"origin/{setup['feature_branch']}")
     except fm.WorkboyError as e:
         fail(setup, e)
         raise
+    return then_agents(setup, rc, args)
+
+
+def then_agents(setup, rc, args):
+    """After a finished setup, `start` and `resume` go on into the agent stages unless --setup-only."""
+    if rc != 0 or getattr(args, "setup_only", False):
+        if rc == 0:
+            say(f"setup only; run the review with: workboy review run {setup['key']}")
+        return rc
+    import review_stages
+    return review_stages.run_stages(setup)
 
 
 def add_parser(sub):
@@ -1338,10 +1355,18 @@ def add_parser(sub):
     s.add_argument("--on-conflict", choices=ON_CONFLICT, default="ask")
     s.add_argument("--repo")
     s.add_argument("--dry-run", action="store_true", help="read the PR and print what would happen; create nothing")
+    s.add_argument("--setup-only", action="store_true", help="stop after the setup; run the agents later with `review run`")
     s.set_defaults(fn=lambda a, p: cmd_start(a, p))
     r = rv.add_parser("resume", help="fetch again and carry on from the merge")
     r.add_argument("key")
     r.add_argument("--on-conflict", choices=ON_CONFLICT, default=None)
     r.add_argument("--repo")
+    r.add_argument("--setup-only", action="store_true", help="stop after the setup")
     r.set_defaults(fn=lambda a, p: cmd_resume(a, p))
+    import review_stages
+    n = rv.add_parser("run", help="(re)run the agent stages on a finished setup: change map, reviewers, deep check, "
+                      "then CHANGES.md, REVIEW-<date>.md and RECORD.md")
+    n.add_argument("key")
+    n.add_argument("--repo")
+    n.set_defaults(fn=lambda a, p: review_stages.cmd_run(a, p))
     return rv
