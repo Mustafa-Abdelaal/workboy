@@ -194,3 +194,43 @@ by a usage limit shows as `running`, since it goes on by itself.
 The file is replaced in one step, so a reader never sees half of it. If it cannot be written (a full disk, a missing
 folder), the run goes on and one line is logged. The tests point `WORKBOY_DATA_DIR` at a temp folder (`testenv.py`,
 imported first by every test file), so they never touch your real data.
+
+## The list of every worktree (`workboy worktrees`)
+
+    workboy worktrees report [--no-model]     rewrite <data folder>/worktrees.md
+    workboy worktrees clean [--yes]           delete the rows marked `delete`, after checking each again
+
+`report` finds every main clone (each `- name: /path` line of `~/Projects/isupply-thoth/repos.local.md`, every git repo
+directly under `~/Projects`, and the main clone of any worktree found by its `.git` file under `~/Projects` and
+`~/.claude`, six folders deep), fetches each remote (60 seconds at most; a failure marks that repo as possibly out of
+date) and reads from git, for every extra worktree: branch, last commit, unpushed commits, whether it is merged into
+the remote's default branch, ahead and behind, uncommitted files (`graphify-out/`, `vendor/` and `node_modules/` left
+out), whether its folder is gone, an open workboy run in it, and a running Docker container named after its folder.
+
+The script decides the verdict:
+
+- `delete`: nothing uncommitted, the work is merged or every commit is pushed to a branch of the same name, and no
+  workboy run uses it. A worktree whose folder is already gone is `delete` too.
+- `keep`: unpushed commits, uncommitted changes, an open workboy run (running, waiting, paused, parked, stopped, or a
+  run worktree without a pipeline) or a note in `<data folder>/parked/` that names its folder or branch.
+- `check first`: everything else, such as only leftover files (new notes, logs, Python cache, env files, a local edit
+  of a Docker Compose file), a running container, a remote that could not be reached, or commits that are on the remote
+  but not on a branch of that name.
+
+Haiku only writes two lines per worktree: why it was probably made, and what the uncommitted changes are. All
+worktrees go in one call (40 per call). The answers are kept in `<data folder>/.worktrees-state.json` by folder, HEAD
+and uncommitted file list, so the next report only asks about worktrees that changed. `--no-model` writes `unknown`.
+
+You may change a verdict by hand: edit the word in the Verdict column of the table. The next report keeps it, shown as
+`delete (set by you)`, until the worktree changes (a new commit or a different set of uncommitted files); then the
+script's verdict comes back and the reason says so. The sidecar file holds what the script last wrote, which is how
+your edits are told apart.
+
+`clean` takes every row whose verdict is `delete` and checks it again right away. It skips one that now has
+uncommitted files, unpushed commits or no longer counts as safe, an open run or a running container, and says why.
+A `delete` you set by hand is allowed to be unmerged or unpushed, but never to have uncommitted files, and is skipped
+if the worktree changed since the report. It then lists the folders and asks `Delete these N worktrees? Type yes:`
+(`--yes` skips the question; without a terminal and without `--yes` it stops). A run's worktree is closed through
+`workboy worktree rm` (which removes the run's container and databases too); any other through
+`git worktree remove` (never forced); a missing folder through `git worktree prune`. Branches are never deleted.
+The deleted rows leave the list and the sidecar.

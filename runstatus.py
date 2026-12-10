@@ -87,6 +87,8 @@ def stage_of(st):
 
 
 def resume_command(st, slug, repo_path):
+    if "resume_command" in st:   # a run not driven by the engine (a review) names its own command, or None
+        return st["resume_command"]
     s, wf = st.get("status"), st.get("waiting_for") or {}
     tail = f" --repo {repo_path}"
     if s in ("parked", "stopped"):

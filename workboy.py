@@ -806,6 +806,16 @@ def cmd_queue_run(args, profile):
     return workqueue.cmd_run(args, profile)
 
 
+def cmd_worktrees_report(args, profile):
+    import worktrees
+    return worktrees.cmd_report(args, profile)
+
+
+def cmd_worktrees_clean(args, profile):
+    import worktrees
+    return worktrees.cmd_clean(args, profile)
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="workboy")
     ap.add_argument("--profile", default=None, choices=profile_names(),
@@ -902,6 +912,18 @@ def build_parser():
     qr.add_argument("--dry-run", action="store_true", help="list what would run, start nothing")
     qr.add_argument("--detach", action="store_true", help="run in the background and print the log path")
     qr.set_defaults(fn=cmd_queue_run)
+
+    wk = sub.add_parser("worktrees", help="the list of every git worktree on this machine (data/worktrees.md)"
+                        ).add_subparsers(dest="cmd", required=True)
+    wr = wk.add_parser("report", help="rewrite data/worktrees.md from git, with a verdict per worktree")
+    wr.add_argument("--no-model", action="store_true", help="ask no model; the two guessed lines say `unknown`")
+    wr.set_defaults(fn=cmd_worktrees_report)
+    wc = wk.add_parser("clean", help="delete the worktrees marked `delete` in data/worktrees.md, after checking again")
+    wc.add_argument("--yes", action="store_true", help="do not ask before deleting")
+    wc.set_defaults(fn=cmd_worktrees_clean)
+
+    import review   # `workboy review start|resume` (review.py)
+    review.add_parser(sub)
 
     # internal: detached processes started by the engine
     sp = sub.add_parser("_step")

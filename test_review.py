@@ -1,0 +1,577 @@
+"""workboy review, part 1 (the script setup): PR reading for both hosts through fake `az` / `gh`, the merge of the
+target (clean, parked, resolved by a stubbed Haiku), kinds and rule files, entry points, the test database safety
+check, checks skipped by default, and a dry run that creates nothing. Temp git repos, no network."""
+
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import testenv  # noqa: E402,F401  (first: tests write into a temp data folder, never the real one)
+import review  # noqa: E402
+import runstatus  # noqa: E402
+import workboy  # noqa: E402
+
+AZ_LINK = "https://dev.azure.com/acme/Proj/_git/repo/pullrequest/12"
+GH_LINK = "https://github.com/octo/repo/pull/5"
+
+FAKE_CLI = r'''#!/usr/bin/env python3
+import json, os, sys
+name = os.path.basename(sys.argv[0])
+args = sys.argv[1:]
+with open(os.environ["FAKE_CLI_LOG"], "a") as f:
+    f.write(json.dumps([name] + args) + "\n")
+fx = json.load(open(os.environ["FAKE_CLI_FIXTURES"]))
+if fx.get("signed_out"):
+    sys.stderr.write("ERROR: Before you can run Azure DevOps commands, you need to run the login command(az login ...)\n"
+                     if name == "az" else "To get started with GitHub CLI, please run:  gh auth login\n")
+    sys.exit(1)
+def out(key):
+    if key not in fx:
+        sys.stderr.write("no fixture " + key + "\n"); sys.exit(2)
+    print(json.dumps(fx[key])); sys.exit(0)
+if name == "az":
+    if args[:3] == ["repos", "pr", "show"]: out("pr")
+    if args[:4] == ["repos", "pr", "work-item", "list"]: out("work_items")
+    if args[:3] == ["boards", "work-item", "show"]: out("wi_" + args[args.index("--id") + 1])
+    if args[:2] == ["devops", "invoke"]: out("threads")
+if name == "gh":
+    if args[:2] == ["pr", "view"]: out("gh_pr")
+    if args[:2] == ["issue", "view"]: out("gh_issue_" + args[2])
+    if args[0] == "api" and "/pulls/" in args[1]: out("gh_review_comments")
+    if args[0] == "api" and "/issues/" in args[1]: out("gh_issue_comments")
+sys.stderr.write("unexpected call\n"); sys.exit(2)
+'''
+
+
+def git(*args, cwd=None):
+    return subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True, check=True).stdout.strip()
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def azure_fixtures(work_items=(777,), source="feature/x", target="main"):
+    fx = {"pr": {"pullRequestId": 12, "title": "Add the thing", "description": "Adds it.",
+                 "sourceRefName": f"refs/heads/{source}", "targetRefName": f"refs/heads/{target}",
+                 "repository": {"id": "rid-1", "name": "repo", "project": {"name": "Proj"}},
+                 "createdBy": {"displayName": "Author A"}, "status": "active"},
+          "work_items": [{"id": w} for w in work_items],
+          "threads": {"count": 3, "value": [
+              {"id": 101, "status": "active", "threadContext": {"filePath": "/feat.txt", "rightFileStart": {"line": 3}},
+               "comments": [{"author": {"displayName": "Rev R"}, "content": "Why this?", "commentType": "text"},
+                            {"author": {"displayName": "Author A"}, "content": "Because.", "commentType": "text"}]},
+              {"id": 102, "status": None, "comments": [{"author": {"displayName": "Microsoft.VisualStudio.Services.TFS"},
+                                                         "content": "Policy updated", "commentType": "system"}]},
+              {"id": 103, "isDeleted": True, "comments": []}]}}
+    for w in work_items:
+        fx[f"wi_{w}"] = {"id": w, "fields": {"System.Title": "Story title", "System.WorkItemType": "User Story",
+                                             "System.State": "Active", "System.Description": "<div>Do <b>it</b></div>",
+                                             "Microsoft.VSTS.Common.AcceptanceCriteria": "<ul><li>One</li><li>Two &amp; three</li></ul>"}}
+    return fx
+
+
+class FakeCli(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="workboy-review-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        for n in ("az", "gh"):
+            p = os.path.join(self.bin, n)
+            write(p, FAKE_CLI)
+            os.chmod(p, 0o755)
+        self.fixtures = os.path.join(self.tmp, "fixtures.json")
+        self.cli_log = os.path.join(self.tmp, "cli.log")
+        env = {"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_CLI_FIXTURES": self.fixtures,
+               "FAKE_CLI_LOG": self.cli_log, "WORKBOY_PARKED_DIR": os.path.join(self.tmp, "parked"),
+               "WORKBOY_DATA_DIR": os.path.join(self.tmp, "data")}
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+        self.set_fixtures(azure_fixtures())
+
+    def set_fixtures(self, fx):
+        with open(self.fixtures, "w") as f:
+            json.dump(fx, f)
+
+    def cli_calls(self):
+        if not os.path.isfile(self.cli_log):
+            return []
+        with open(self.cli_log) as f:
+            return [json.loads(l) for l in f if l.strip()]
+
+
+class PrRefs(unittest.TestCase):
+    def test_links_and_ids(self):
+        self.assertEqual(review.parse_pr_ref(AZ_LINK),
+                         {"id": 12, "host": "azure", "org": "acme", "project": "Proj", "repo": "repo"})
+        self.assertEqual(review.parse_pr_ref("https://acme.visualstudio.com/Proj/_git/repo/pullrequest/9")["org"], "acme")
+        self.assertEqual(review.parse_pr_ref(GH_LINK), {"id": 5, "host": "github", "owner": "octo", "repo": "repo"})
+        self.assertEqual(review.parse_pr_ref("17080"), {"id": 17080, "host": None})
+        self.assertEqual(review.parse_pr_ref("!42")["id"], 42)
+        with self.assertRaises(review.ReviewError):
+            review.parse_pr_ref("https://example.com/x")
+
+    def test_remotes_keep_names_only(self):
+        self.assertEqual(review.parse_remote("git@ssh.dev.azure.com:v3/milesegyptdt/RX/rx-backend"),
+                         {"host": "azure", "org": "milesegyptdt", "project": "RX", "repo": "rx-backend"})
+        r = review.parse_remote("https://user:SECRET@dev.azure.com/acme/Proj/_git/repo")
+        self.assertEqual(r, {"host": "azure", "org": "acme", "project": "Proj", "repo": "repo"})
+        self.assertNotIn("SECRET", json.dumps(r))
+        self.assertEqual(review.parse_remote("git@github.com:octo/repo.git"), {"host": "github", "owner": "octo", "repo": "repo"})
+        self.assertEqual(review.parse_remote("/tmp/remote.git"), {"host": None})
+
+    def test_keys_and_slugs(self):
+        self.assertEqual(review.review_key([{"id": 777}], "feature/x"), "777")
+        self.assertEqual(review.review_key([], "bugfix/Wallet_sync"), "bugfix-wallet-sync")
+        self.assertEqual(review.run_slug("777"), "rv-777")
+        s = review.run_slug("a-very-long-branch-name-that-goes-on-test")
+        self.assertLessEqual(len(s), 24)
+        workboy.validate_slug(s)
+        self.assertEqual(review.run_slug("x-test"), "rv-x-test-rv")
+
+
+class ReadPr(FakeCli):
+    def test_azure(self):
+        pr, work, threads = review.read_pr(review.parse_pr_ref(AZ_LINK))
+        self.assertEqual((pr["title"], pr["source_branch"], pr["target_branch"], pr["project"]),
+                         ("Add the thing", "feature/x", "main", "Proj"))
+        self.assertEqual(work[0]["id"], 777)
+        self.assertEqual(work[0]["description"], "Do it")
+        self.assertEqual(work[0]["acceptance_criteria"], "- One\n- Two & three")
+        self.assertEqual([t["id"] for t in threads], [101, 102])   # deleted thread left out
+        t = threads[0]
+        self.assertEqual((t["status"], t["author"], t["file"], t["line"], t["text"], t["replies"], t["system"]),
+                         ("active", "Rev R", "/feat.txt", 3, "Why this?", 1, False))
+        self.assertTrue(threads[1]["system"])
+        calls = self.cli_calls()
+        inv = [c for c in calls if c[1:3] == ["devops", "invoke"]][0]
+        for word in ("--area", "git", "--resource", "pullRequestThreads", "project=Proj", "repositoryId=rid-1",
+                     "pullRequestId=12"):
+            self.assertIn(word, inv)
+        self.assertIn(["az", "boards", "work-item", "show", "--id", "777", "--org", "https://dev.azure.com/acme",
+                       "-o", "json", "--only-show-errors"], calls)
+
+    def test_github(self):
+        self.set_fixtures({
+            "gh_pr": {"number": 5, "title": "GH thing", "body": "Body", "headRefName": "feat", "baseRefName": "main",
+                      "url": GH_LINK, "author": {"login": "octocat"}, "state": "OPEN", "isDraft": False,
+                      "closingIssuesReferences": [{"number": 9, "repository": {"name": "repo", "owner": {"login": "octo"}}}]},
+            "gh_issue_9": {"number": 9, "title": "Issue nine", "body": "Do nine", "state": "OPEN", "url": "u"},
+            "gh_review_comments": [{"id": 1, "path": "a.py", "line": 4, "user": {"login": "rev"}, "body": "Hm"},
+                                   {"id": 2, "in_reply_to_id": 1, "user": {"login": "octocat"}, "body": "ok"}],
+            "gh_issue_comments": [{"id": 3, "user": {"login": "rev"}, "body": "General"}]})
+        pr, work, threads = review.read_pr(review.parse_pr_ref(GH_LINK))
+        self.assertEqual((pr["host"], pr["source_branch"], pr["target_branch"]), ("github", "feat", "main"))
+        self.assertEqual((work[0]["id"], work[0]["title"], work[0]["description"]), (9, "Issue nine", "Do nine"))
+        self.assertEqual([(t["id"], t["file"], t["line"], t["replies"]) for t in threads],
+                         [(1, "a.py", 4, 1), (3, None, None, 0)])
+
+    def test_signed_out_says_what_to_run(self):
+        self.set_fixtures({"signed_out": True})
+        with self.assertRaises(review.ReviewError) as c:
+            review.read_pr(review.parse_pr_ref(AZ_LINK))
+        self.assertIn("az login", str(c.exception))
+        with self.assertRaises(review.ReviewError) as c:
+            review.read_pr(review.parse_pr_ref(GH_LINK))
+        self.assertIn("gh auth login", str(c.exception))
+
+
+class ReviewRepo(FakeCli):
+    """A remote with main and feature/x; the main clone uses the scratch profile."""
+
+    def setUp(self):
+        super().setUp()
+        self.remote = os.path.join(self.tmp, "remote.git")
+        self.repo = os.path.join(self.tmp, "repo")
+        git("init", "-q", "--bare", "-b", "main", self.remote)
+        os.makedirs(self.repo)
+        g = lambda *a: git(*a, cwd=self.repo)  # noqa: E731
+        g("init", "-q", "-b", "main")
+        g("config", "user.email", "t@example.com")
+        g("config", "user.name", "t")
+        write(os.path.join(self.repo, ".workboy.toml"), 'profile = "scratch"\n')
+        write(os.path.join(self.repo, "shared.txt"), "line one\nline two\nline three\n")
+        g("add", "-A")
+        g("commit", "-q", "-m", "init")
+        g("remote", "add", "origin", self.remote)
+        g("push", "-q", "origin", "main")
+        g("checkout", "-q", "-b", "feature/x")
+        write(os.path.join(self.repo, "feat.txt"), "feature\n")
+        g("add", "-A")
+        g("commit", "-q", "-m", "feature")
+        g("push", "-q", "origin", "feature/x")
+        g("checkout", "-q", "main")
+        self.addCleanup(subprocess.run, ["git", "-C", self.repo, "worktree", "prune"], capture_output=True)
+        p = mock.patch.object(review, "refresh_graph", return_value={"status": "skipped", "note": "test"})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def g(self, *a):
+        return git(*a, cwd=self.repo)
+
+    def advance_main(self, shared=None):
+        """main moves on after the branch was cut: a new file, and optionally a change to shared.txt line two."""
+        write(os.path.join(self.repo, "other.txt"), "main moved\n")
+        if shared:
+            write(os.path.join(self.repo, "shared.txt"), f"line one\n{shared}\nline three\n")
+        self.g("add", "-A")
+        self.g("commit", "-q", "-m", "main moves")
+        self.g("push", "-q", "origin", "main")
+
+    def feature_changes_shared(self, text):
+        self.g("checkout", "-q", "feature/x")
+        write(os.path.join(self.repo, "shared.txt"), f"line one\n{text}\nline three\n")
+        self.g("commit", "-q", "-am", "feature edits shared")
+        self.g("push", "-q", "origin", "feature/x")
+        self.g("checkout", "-q", "main")
+
+    def wb(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = workboy.main(list(argv))
+        return rc, out.getvalue() + err.getvalue()
+
+    def start(self, *extra):
+        return self.wb("review", "start", "feature/x", AZ_LINK, "--repo", self.repo, *extra)
+
+    def setup(self, key="777"):
+        with open(review.setup_path(key)) as f:
+            return json.load(f)
+
+
+class DryRun(ReviewRepo):
+    def test_dry_run_creates_nothing(self):
+        before = self.g("worktree", "list")
+        rc, out = self.start("--dry-run")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("dry run: nothing was created", out)
+        self.assertIn("review key: 777", out)
+        self.assertIn("review/feature-x", out)
+        self.assertFalse(os.path.exists(review.review_dir("777")))
+        self.assertEqual(self.g("worktree", "list"), before)
+        self.assertEqual(self.g("branch", "--list", "review/*"), "")
+        self.assertFalse(os.path.exists(os.path.join(self.repo, ".git", "workboy")))
+        self.assertFalse(os.path.exists(runstatus.status_path(os.path.join(self.repo, ".git"), "rv-777")))
+
+
+class Setup(ReviewRepo):
+    def test_outdated_branch_is_merged_and_the_diff_is_exact(self):
+        self.advance_main()
+        rc, out = self.start("--spec", "Look at the thing.")
+        self.assertEqual(rc, 0, out)
+        s = self.setup()
+        wt = s["worktree"]["path"]
+        self.assertEqual(s["status"], "ready")
+        self.assertEqual(s["merge"]["result"], "clean")
+        self.assertEqual([f["path"] for f in s["changed_files"]], ["feat.txt"])   # other.txt came from main
+        self.assertEqual((s["changed_files"][0]["status"], s["changed_files"][0]["added"]), ("A", 1))
+        self.assertTrue(os.path.isfile(os.path.join(wt, "other.txt")))
+        self.assertEqual(s["shas"]["target"], self.g("rev-parse", "origin/main"))
+        self.assertEqual(s["shas"]["head"], git("rev-parse", "HEAD", cwd=wt))
+        self.assertEqual(git("rev-parse", "--abbrev-ref", "HEAD", cwd=wt), "review/feature-x")
+        p = subprocess.run(["git", "-C", wt, "rev-parse", "--abbrev-ref", "review/feature-x@{upstream}"], capture_output=True)
+        self.assertNotEqual(p.returncode, 0)   # no upstream: the review branch never pushes
+        self.assertEqual(s["checks"], {"status": "skipped", "note": "skipped (CI runs these)"})
+        self.assertEqual(s["environment"]["status"], "skipped")
+        self.assertEqual(s["spec"]["text"], "Look at the thing.")
+        self.assertEqual(s["work_items"][0]["acceptance_criteria"], "- One\n- Two & three")
+        self.assertEqual([t["id"] for t in s["threads"]], [101, 102])
+        for key in ("pr", "work_items", "threads", "shas", "merge", "auto_resolved", "worktree", "environment",
+                    "changed_files", "rules", "entry_points", "checks"):
+            self.assertIn(key, s)
+        self.assertTrue(os.path.isfile(os.path.join(review.review_dir("777"), "SETUP.md")))
+        with open(runstatus.status_path(os.path.join(self.repo, ".git"), "rv-777")) as f:
+            st = json.load(f)
+        self.assertEqual((st["kind"], st["state"], st["resume_command"], st["worktree"]), ("review", "done", None, wt))
+
+    def test_up_to_date_branch_merges_nothing(self):
+        rc, out = self.start()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.setup()["merge"]["result"], "up-to-date")
+
+    def test_branch_key_without_work_item(self):
+        self.set_fixtures(azure_fixtures(work_items=()))
+        rc, out = self.start()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.setup("feature-x")["key"], "feature-x")
+
+    def test_second_start_points_at_resume(self):
+        self.advance_main(shared="main two")
+        self.feature_changes_shared("feature two")
+        self.assertEqual(self.start("--on-conflict", "park")[0], 3)
+        rc, out = self.start("--on-conflict", "park")
+        self.assertEqual(rc, 1)
+        self.assertIn("workboy review resume 777", out)
+
+
+class Conflicts(ReviewRepo):
+    def setUp(self):
+        super().setUp()
+        self.advance_main(shared="main two")
+        self.feature_changes_shared("feature two")
+
+    def test_park_then_resume_after_the_author_fixes_it(self):
+        rc, out = self.start("--on-conflict", "park")
+        self.assertEqual(rc, 3, out)
+        s = self.setup()
+        wt = s["worktree"]["path"]
+        self.assertEqual((s["status"], s["merge"]["result"], s["merge"]["conflicted_files"]),
+                         ("parked", "conflict-parked", ["shared.txt"]))
+        self.assertFalse(os.path.exists(git("rev-parse", "--git-path", "MERGE_HEAD", cwd=wt)))   # aborted
+        self.assertEqual(git("status", "--porcelain", "--untracked-files=no", cwd=wt), "")
+        with open(s["park_note"]) as f:
+            note = f.read()
+        self.assertIn("waiting for the author to fix the merge conflicts in shared.txt", note)
+        self.assertIn("workboy review resume 777", note)
+        with open(runstatus.status_path(os.path.join(self.repo, ".git"), "rv-777")) as f:
+            st = json.load(f)
+        self.assertEqual((st["kind"], st["state"], st["resume_command"]), ("review", "parked", "workboy review resume 777"))
+
+        # resume before the author pushed: parks again
+        self.assertEqual(self.wb("review", "resume", "777", "--on-conflict", "park")[0], 3)
+        # the author merges main into the branch and pushes
+        self.g("checkout", "-q", "feature/x")
+        subprocess.run(["git", "-C", self.repo, "merge", "-q", "origin/main"], capture_output=True)
+        write(os.path.join(self.repo, "shared.txt"), "line one\nfeature two and main two\nline three\n")
+        self.g("commit", "-q", "-am", "fix conflicts")
+        self.g("push", "-q", "origin", "feature/x")
+        self.g("checkout", "-q", "main")
+        rc, out = self.wb("review", "resume", "777")
+        self.assertEqual(rc, 0, out)
+        s = self.setup()
+        self.assertEqual((s["status"], s["merge"]["result"]), ("ready", "up-to-date"))
+        self.assertEqual(sorted(f["path"] for f in s["changed_files"]), ["feat.txt", "shared.txt"])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "parked", "review-repo-777.md")))
+        self.assertIsNone(s["park_note"])
+
+    def test_haiku_resolves_and_the_lines_are_recorded(self):
+        calls = []
+
+        def stub(prompt, model, effort, step_dir, cwd):
+            calls.append((model, prompt))
+            return {"text": f"{review.FILE_BEGIN}\nline one\nfeature two\nmain two\nline three\n{review.FILE_END}",
+                    "cost": 0.01, "error": False}
+
+        with mock.patch.object(review, "call_model", stub):
+            rc, out = self.start("--on-conflict", "haiku")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(calls[0][0], "haiku")
+        self.assertIn("<<<<<<<", calls[0][1])
+        s = self.setup()
+        wt = s["worktree"]["path"]
+        self.assertEqual(s["merge"]["result"], "auto-resolved")
+        self.assertEqual(s["auto_resolved"], [{"file": "shared.txt", "lines": [[2, 3]], "model": "haiku"}])
+        self.assertEqual(len(git("rev-list", "--parents", "-n", "1", "HEAD", cwd=wt).split()), 3)   # a merge commit
+        with open(os.path.join(wt, "shared.txt")) as f:
+            self.assertNotIn("<<<<<<<", f.read())
+        self.assertEqual(s["cost_usd"], 0.01)
+        self.assertEqual(sorted(f["path"] for f in s["changed_files"]), ["feat.txt", "shared.txt"])
+
+    def test_haiku_leaving_markers_parks(self):
+        stub = lambda *a: {"text": f"{review.FILE_BEGIN}\n<<<<<<< HEAD\nx\n{review.FILE_END}", "cost": 0, "error": False}  # noqa: E731
+        with mock.patch.object(review, "call_model", stub):
+            rc, out = self.start("--on-conflict", "haiku")
+        self.assertEqual(rc, 3, out)
+        s = self.setup()
+        self.assertEqual(s["status"], "parked")
+        self.assertTrue(any("left conflict markers" in w for w in s["warnings"]))
+
+    def test_ask_without_a_terminal_parks(self):
+        rc, out = self.start()   # default --on-conflict ask; the test has no terminal
+        self.assertEqual(rc, 3, out)
+        self.assertIn("no terminal to ask", out)
+
+
+SAMPLE_INDEX = textwrap.dedent("""\
+    # Rules index
+
+    ## Rule files
+
+    | File | Load when the change touches | Rule ID prefixes |
+    |---|---|---|
+    | [`general.md`](general.md) | any code at all (always load) | G |
+    | [`php-layers.md`](php-layers.md) | any PHP under `app/` (controllers, services, DTOs, policies, routes) | L |
+    | [`models-queries.md`](models-queries.md) | models, Eloquent queries, scopes | Q |
+    | [`api.md`](api.md) | `routes/api*.php`, API controllers, API Resources | A |
+    | [`security.md`](security.md) | policies, permissions, Form Requests, auth | AZ |
+    | [`schema-migrations.md`](schema-migrations.md) | `database/migrations/**`, new or changed columns | DB |
+    | [`transactions-locking.md`](transactions-locking.md) | `DB::transaction`, `lockForUpdate`, counters | TX |
+    | [`jobs-queues.md`](jobs-queues.md) | jobs, listeners, events, schedulers, commands | J |
+    | [`tests.md`](tests.md) | anything under `tests/` except E2E | TS |
+    | [`e2e.md`](e2e.md) | `tests/e2e/**` (Playwright) | E2E |
+    | [`exemplars.md`](exemplars.md) | writing or reviewing a new class | — |
+
+    ## Domain docs
+
+    | Area | Docs |
+    |---|---|
+    | Wallets | `docs/modules/wallet.md` |
+    """)
+
+
+class KindsAndRules(unittest.TestCase):
+    def setUp(self):
+        self.wt = os.path.realpath(tempfile.mkdtemp(prefix="workboy-review-rules-"))
+        self.addCleanup(shutil.rmtree, self.wt, True)
+        write(os.path.join(self.wt, "docs", "rules", "index.md"), SAMPLE_INDEX)
+        for name in re.findall(r"\(([a-z0-9-]+\.md)\)", SAMPLE_INDEX):
+            write(os.path.join(self.wt, "docs", "rules", name), "# rules\n")
+        self.conf = {"kinds": review.DEFAULT_KINDS, "rule_keywords": review.DEFAULT_RULE_KEYWORDS,
+                     "rules_index": "docs/rules/index.md"}
+
+    def pick(self, files):
+        files = [{"path": p, "status": st} for p, st in files]
+        info = review.pick_rule_files(self.wt, files, self.conf)
+        return {f["path"]: (f["kinds"], [os.path.basename(r) for r in f["rule_files"]]) for f in files}, info
+
+    def test_kinds_and_rule_files(self):
+        got, info = self.pick([("database/migrations/2026_01_01_add_x.php", "A"), ("app/Services/WalletService.php", "M"),
+                               ("tests/Feature/WalletTest.php", "M"), ("tests/e2e/wallet.spec.js", "M"),
+                               ("routes/api.php", "M"), ("app/Models/Pharmacy.php", "M"), ("app/Jobs/SyncJob.php", "A"),
+                               ("README.md", "M"), ("app/Old.php", "D")])
+        mig_k, mig_r = got["database/migrations/2026_01_01_add_x.php"]
+        self.assertEqual(mig_k, ["migration"])
+        self.assertEqual(mig_r, ["general.md", "schema-migrations.md"])
+        svc_k, svc_r = got["app/Services/WalletService.php"]
+        self.assertEqual(svc_k, ["money", "service"])
+        self.assertEqual(svc_r, ["general.md", "php-layers.md", "transactions-locking.md"])
+        self.assertEqual(got["tests/Feature/WalletTest.php"], (["test"], ["general.md", "tests.md"]))
+        self.assertIn("e2e.md", got["tests/e2e/wallet.spec.js"][1])
+        self.assertIn("api.md", got["routes/api.php"][1])
+        self.assertIn("models-queries.md", got["app/Models/Pharmacy.php"][1])
+        job_r = got["app/Jobs/SyncJob.php"][1]
+        self.assertIn("jobs-queues.md", job_r)
+        self.assertIn("exemplars.md", job_r)   # a new class
+        self.assertNotIn("exemplars.md", svc_r)
+        self.assertEqual(got["README.md"], (["other"], ["general.md"]))
+        self.assertEqual(got["app/Old.php"][1], [])   # deleted: nothing to read
+        self.assertIsNone(info["warning"])
+        self.assertIn("docs/rules/schema-migrations.md", info["files"])
+
+    def test_index_without_load_when_column_warns(self):
+        write(os.path.join(self.wt, "docs", "rules", "index.md"), "# Rules\n\n| File | What |\n|---|---|\n| a.md | x |\n")
+        got, info = self.pick([("app/X.php", "M")])
+        self.assertEqual(got["app/X.php"][1], [])
+        self.assertIn("Load when", info["warning"])
+
+    def test_missing_index_warns(self):
+        os.remove(os.path.join(self.wt, "docs", "rules", "index.md"))
+        got, info = self.pick([("app/X.php", "M")])
+        self.assertEqual(got["app/X.php"][1], [])
+        self.assertIn("no rules index", info["warning"])
+
+    def test_globs(self):
+        self.assertTrue(review.glob_match("database/migrations/**", "database/migrations/a/b.php"))
+        self.assertTrue(review.glob_match("routes/api*.php", "routes/api_v2.php"))
+        self.assertFalse(review.glob_match("routes/api*.php", "routes/web.php"))
+        self.assertTrue(review.glob_match("**/*Wallet*", "app/Services/WalletService.php"))
+        self.assertTrue(review.glob_match("app/", "app/X.php"))
+        self.assertFalse(review.glob_match("*.neon", "a/b.neon"))
+
+    def test_workboy_toml_review_table(self):
+        import repoconfig
+        write(os.path.join(self.wt, ".workboy.toml"),
+              '[review]\nrules_index = "RULES.md"\n[review.kinds]\nscript = ["scripts/**"]\n')
+        cfg = repoconfig.load(self.wt)
+        self.assertEqual(cfg["review"], {"kinds": {"script": ["scripts/**"]}, "rules_index": "RULES.md"})
+        conf = review.review_config(self.wt, object())
+        self.assertEqual((conf["kinds"], conf["rules_index"], conf["source"]), ({"script": ["scripts/**"]}, "RULES.md", ".workboy.toml"))
+        write(os.path.join(self.wt, ".workboy.toml"), '[review]\nkinds = "x"\n')
+        with self.assertRaises(repoconfig.ConfigError):
+            repoconfig.load(self.wt)
+
+
+class EntryPoints(unittest.TestCase):
+    def test_routes_screens_and_callers(self):
+        repo = os.path.realpath(tempfile.mkdtemp(prefix="workboy-review-ep-"))
+        self.addCleanup(shutil.rmtree, repo, True)
+        g = lambda *a: git(*a, cwd=repo)  # noqa: E731
+        g("init", "-q", "-b", "main")
+        g("config", "user.email", "t@example.com")
+        g("config", "user.name", "t")
+        write(os.path.join(repo, "artisan"), "#!/usr/bin/env php\n")
+        write(os.path.join(repo, "app/Services/FooService.php"), "<?php class FooService {}\n")
+        write(os.path.join(repo, "app/Support/FooHelper.php"), "<?php class FooHelper { function a(FooService $s) {} }\n")
+        write(os.path.join(repo, "app/Http/Controllers/FooController.php"), "<?php class FooController { FooHelper $h; }\n")
+        write(os.path.join(repo, "app/Livewire/FooTable.php"), "<?php class FooTable { FooService $s; }\n")
+        write(os.path.join(repo, "routes/web.php"), "<?php\nRoute::get('/foo', [FooController::class, 'index']);\n")
+        g("add", "-A")
+        g("commit", "-q", "-m", "base")
+        write(os.path.join(repo, "app/Services/FooService.php"), "<?php class FooService { function b() {} }\n")
+        write(os.path.join(repo, "routes/web.php"),
+              "<?php\nRoute::get('/foo', [FooController::class, 'index']);\nRoute::post('/foo', [FooController::class, 'store']);\n")
+        write(os.path.join(repo, "app/Jobs/BarJob.php"), "<?php class BarJob {}\n")
+        g("add", "-A")
+        g("commit", "-q", "-m", "change")
+        files = review.changed_files(repo, "HEAD~1")
+        conf = {"kinds": review.DEFAULT_KINDS, "rule_keywords": {}, "rules_index": "none.md"}
+        review.pick_rule_files(repo, files, conf)
+        ep = review.entry_points(repo, "HEAD~1", files)
+        self.assertTrue(ep["laravel"])
+        self.assertIn({"type": "route", "file": "routes/web.php", "line": 3,
+                       "text": "Route::post('/foo', [FooController::class, 'store']);"}, ep["direct"])
+        self.assertIn({"type": "job", "file": "app/Jobs/BarJob.php", "change": "A"}, ep["direct"])
+        r = [x for x in ep["reached"] if x["from"] == "app/Services/FooService.php"][0]
+        got = {(x["type"], x["file"]) for x in r["reached"]}
+        self.assertEqual(got, {("livewire", "app/Livewire/FooTable.php"), ("controller", "app/Http/Controllers/FooController.php")})
+        ctl = [x for x in r["reached"] if x["type"] == "controller"][0]
+        self.assertEqual(ctl["via"], ["app/Support/FooHelper.php"])
+        self.assertEqual(len(ctl["routes"]), 2)
+
+    def test_not_laravel_is_skipped(self):
+        d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        self.assertFalse(review.entry_points(d, "HEAD", [])["laravel"])
+
+
+class TestDatabaseSafety(unittest.TestCase):
+    rec = {"slug": "rv-1", "databases": {"default": "rx_run_rv_1", "test": "rx_run_rv_1_test"}}
+
+    def problems(self, rec=None, main_env="DB_DATABASE=rx-landlord\nTENANT_DB_DATABASE=rx-db\n",
+                 wt_envt="DB_DATABASE=rx_run_rv_1_test\n", others=()):
+        return review.env_safety_problems(rec or self.rec, main_env, wt_envt, list(others),
+                                          protected={"testing", "rx-landlord"}, prefix="rx_run_")
+
+    def test_safe(self):
+        self.assertEqual(self.problems(), [])
+
+    def test_each_unsafe_case(self):
+        self.assertIn("main clone", self.problems(main_env="DB_DATABASE=rx_run_rv_1_test\n")[0])
+        self.assertIn("could not be read", self.problems(main_env="")[0])
+        self.assertIn("expected rx_run_rv_1_test", self.problems(wt_envt="DB_DATABASE=testing\n")[0])
+        self.assertIn("run rv-2", self.problems(others=[{"slug": "rv-2", "status": "running",
+                                                        "databases": {"test": "rx_run_rv_1_test"}}])[0])
+        self.assertEqual(self.problems(others=[{"slug": "rv-2", "status": "closed",
+                                                "databases": {"test": "rx_run_rv_1_test"}}]), [])
+        self.assertTrue(self.problems(rec={"slug": "rv-1", "databases": {"test": "testing"}}))
+        self.assertTrue(self.problems(rec={"slug": "rv-1", "databases": {}}))
+
+    def test_graph_skipped_without_graphify(self):
+        with mock.patch.object(review.shutil, "which", return_value=None):
+            self.assertEqual(review.refresh_graph("/nowhere", "/nowhere")["status"], "skipped")
+
+
+class ResolvedRanges(unittest.TestCase):
+    def test_only_lines_from_conflict_blocks(self):
+        conflicted = "a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> origin/main\nz\n"
+        self.assertEqual(review.resolved_ranges(conflicted, "a\nours\ntheirs\nz\n"), [[2, 3]])
+        self.assertEqual(review.resolved_ranges(conflicted, "a\ncombined\nz\n"), [[2, 2]])
+
+
+if __name__ == "__main__":
+    unittest.main()

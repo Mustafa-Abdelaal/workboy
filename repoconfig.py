@@ -10,6 +10,8 @@ Keys (all optional):
   test_lock_tools    tools that take the machine-wide test lock (default: test, check)
   worker_hooks       true: workers run with the repo's own Claude Code hooks (default false: hooks disabled)
   land_push          true (default) or false: whether `land` fetches and pushes (a publish stage's `push` key wins)
+  review             table for `workboy review`: kinds (kind = ["path pattern", ...], replaces the defaults),
+                     rule_keywords (kind = ["word", ...]), rules_index ("docs/rules/index.md" by default)
 """
 
 import os
@@ -17,7 +19,8 @@ import re
 import tomllib
 
 FILENAME = ".workboy.toml"
-KEYS = ("profile", "pipeline", "tools", "env", "allow", "commit_trailers", "test_lock_tools", "land_push", "worker_hooks")
+KEYS = ("profile", "pipeline", "tools", "env", "allow", "commit_trailers", "test_lock_tools", "land_push", "worker_hooks",
+        "review")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DEFAULT_TEST_LOCK_TOOLS = ["test", "check"]
@@ -39,9 +42,36 @@ def _expand(value):
     return ":".join(os.path.expanduser(p) for p in value.split(":"))
 
 
+def _review(rv, errs):
+    """The [review] table: kinds and rule_keywords are tables of string lists, rules_index a path."""
+    out = {}
+    if not isinstance(rv, dict):
+        errs.append("review must be a table")
+        return out
+    for k in rv:
+        if k not in ("kinds", "rule_keywords", "rules_index"):
+            errs.append(f"review: unknown key '{k}'")
+    for key in ("kinds", "rule_keywords"):
+        if key not in rv:
+            continue
+        t = rv[key]
+        if not isinstance(t, dict) or not all(isinstance(v, list) and all(isinstance(x, str) and x for x in v)
+                                              for v in t.values()):
+            errs.append(f"review.{key} must be a table of name = [\"...\", ...]")
+        else:
+            out[key] = {n: list(v) for n, v in t.items()}
+    if "rules_index" in rv:
+        if not isinstance(rv["rules_index"], str) or not rv["rules_index"].strip():
+            errs.append("review.rules_index must be a path")
+        else:
+            out["rules_index"] = rv["rules_index"]
+    return out
+
+
 def empty(repo_dir=None):
     return {"path": None, "profile": None, "pipeline": None, "tools": {}, "env": {}, "allow": [],
-            "commit_trailers": [], "test_lock_tools": list(DEFAULT_TEST_LOCK_TOOLS), "land_push": True, "worker_hooks": False}
+            "commit_trailers": [], "test_lock_tools": list(DEFAULT_TEST_LOCK_TOOLS), "land_push": True, "worker_hooks": False,
+            "review": {}}
 
 
 def load(repo_dir):
@@ -104,6 +134,8 @@ def load(repo_dir):
             errs.append("worker_hooks must be true or false")
         else:
             cfg["worker_hooks"] = raw["worker_hooks"]
+    if "review" in raw:
+        cfg["review"] = _review(raw["review"], errs)
     if errs:
         raise ConfigError(f"{path}:\n  - " + "\n  - ".join(errs))
     return cfg
