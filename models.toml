@@ -1,0 +1,74 @@
+# Which model runs a stage, by task category. Category names come from ~/.config/offload/categories.json.
+# A stage may set `model` itself instead of a category. `effort` is optional per category; otherwise the
+# default for the model in [effort] applies (empty means do not pass --effort).
+
+[effort]
+haiku = ""
+sonnet = "medium"
+opus = "high"
+
+[category.code-locate]
+model = "haiku"
+[category.test-run-triage]
+model = "haiku"
+[category.log-explain]
+model = "haiku"
+
+[category.test-write]
+model = "sonnet"
+[category.pattern-feature]
+model = "sonnet"
+[category.bug-fix-known-cause]
+model = "sonnet"
+[category.static-fix]
+model = "sonnet"
+[category.refactor-mechanical]
+model = "sonnet"
+[category.docs-update]
+model = "sonnet"
+[category.tooling-meta]
+model = "sonnet"
+[category.other]
+model = "sonnet"
+[category.merge-conflict]
+model = "sonnet"
+
+[category.money-logic]
+model = "opus"
+[category.auth-permissions]
+model = "opus"
+[category.migration]
+model = "opus"
+[category.concurrency-sync]
+model = "opus"
+[category.pr-review]
+model = "opus"
+[category.design-decision]
+model = "opus"
+
+# Running-cost estimate of a step (USD per million tokens). The Claude CLI reports a step's real cost only in its final
+# `result` event; a step that is killed, stalls or dies never writes one, so the engine estimates the cost from the
+# token usage in the step's log with these prices. A model id is matched by the family name in it (haiku, sonnet,
+# opus); any other model gets `default`, which is deliberately high so an unknown model never looks cheap.
+# cache_write is the 1-hour cache write price (Claude Code writes 1-hour cache entries). Calibrated on 2026-12-10
+# against the CLI's own totals for claude-haiku-5-5, claude-sonnet-5-5 and claude-opus-5-5.
+[price.default]
+input = 15.0
+cache_write = 30.0
+cache_read = 1.5
+output = 75.0
+[price.haiku]
+input = 0.1
+cache_write = 0.2
+cache_read = 0.01
+output = 0.5
+[price.sonnet]
+input = 2.0
+cache_write = 4.0
+cache_read = 0.1
+output = 10.0
+[price.opus]
+input = 4.0
+cache_write = 8.0
+cache_read = 0.2
+output = 20.0

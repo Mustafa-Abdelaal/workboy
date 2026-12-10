@@ -1,0 +1,4 @@
+# Private data (the old workboard): its own git repo, never part of the tool
+/data/
+__pycache__/
+*.pyc

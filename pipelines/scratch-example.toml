@@ -1,0 +1,74 @@
+# Example pipeline for the scratch profile (no Docker). The tests drive it with the fake adapter.
+name = "scratch-example"
+cleanup = false
+
+[[stage]]
+id = "write-tests"
+kind = "agent"
+adapter = "fake"
+category = "test-write"
+prompt = "prompts/write-tests.md"
+context = ["{spec}"]
+skills = []
+outputs = ["run_tests.sh"]
+budget_usd = 1.0
+timeout_s = 60
+
+[[stage]]
+id = "implement"
+kind = "agent"
+adapter = "fake"
+category = "implement"
+prompt = "prompts/implement.md"
+context = ["{spec}"]
+outputs = ["impl.txt"]
+budget_usd = 2.0
+timeout_s = 60
+
+[[stage]]
+id = "tests"
+kind = "shell"
+cmd = "sh run_tests.sh"
+tests = true
+report = "tests-latest.md"
+max_visits = 3
+on = { PASS = "review", FAIL = "fix" }
+
+[[stage]]
+id = "fix"
+kind = "agent"
+adapter = "fake"
+category = "implement"
+prompt = "prompts/fix.md"
+context = ["{run}/artifacts/reports/tests-latest.md"]
+max_visits = 2
+timeout_s = 60
+on = { DONE = "tests" }
+
+[[stage]]
+id = "review"
+kind = "agent"
+adapter = "fake"
+category = "review"
+prompt = "prompts/review.md"
+context = ["{spec}"]
+max_visits = 2
+timeout_s = 60
+on = { PASS = "approve", FINDINGS = "fix-review" }
+
+[[stage]]
+id = "fix-review"
+kind = "agent"
+adapter = "fake"
+category = "implement"
+prompt = "prompts/fix-review.md"
+timeout_s = 60
+on = { DONE = "review" }
+
+[[stage]]
+id = "approve"
+kind = "gate"
+
+[[stage]]
+id = "publish"
+kind = "publish"

@@ -1,0 +1,162 @@
+# PMS feature pipeline. Start it from the main PMS checkout once the feature doc and the test ledger are approved:
+#
+#   workboy run start <slug> --pipeline ~/Projects/workboy/pipelines/pms-feature.toml \
+#       --spec docs/feature/<feature>.md docs/feature/<feature>-test-ledger.md \
+#       [--answers owner|judgement|manager] [--branch enhancement/<slug>] [--no-push]
+#
+# The run variables {feature_doc}, {ledger}, {group} and {suite_dir} are read from the ledger's header.
+# The spec files are copied into the run folder, outside the worktree, so the ledger is never committed.
+#
+# Money, auth, migration or sync work: move the building stages to Opus for that run with
+#   --set implement.category=money-logic --set fix-checks.model=opus --set fix-review.model=opus
+#
+# Flow: harvest -> write-tests -> implement -> checks (<-> fix-checks) -> review-sweep -> review-map -> review
+#       review FINDINGS -> fix-review -> checks-2 (<-> fix-checks-2) -> review again (at most 2 fix rounds) -> publish
+
+name = "pms-feature"
+cleanup = true            # after a successful push the worktree, container and the run's databases are removed
+budget_usd = 50           # the run parks before the next stage once the total passes this
+manager_fallback = "owner"
+# Agent and shell stages have no wall-clock limit: the engine kills and relaunches a step whose log stops growing
+# (20 minutes, or 90 while it runs a child process such as a test) and parks a writing visit that changes nothing in
+# 4 hours. Add `timeout_s = <seconds>` to a stage (or `--set <stage>.timeout_s=`) to give it a hard limit again.
+slim_start = true         # workers start without the owner's memory index, personal CLAUDE.md and spare tools; `--set slim_start=false` for one run
+
+# 1. What would the builder ask? Asked once, up front (owner mode), or decided and logged (judgement mode).
+[[stage]]
+id = "harvest"
+kind = "agent"
+adapter = "claude"
+category = "pattern-feature"
+tools = "readonly"
+prompt = "prompts/pms/harvest.md"
+context = ["{feature_doc}", "{ledger}", "docs/rules/index.md"]
+budget_usd = 3
+
+# 2. The failing spec suite: one ledger ID, one test method.
+[[stage]]
+id = "write-tests"
+kind = "agent"
+adapter = "claude"
+category = "test-write"
+escalate = "opus"
+split = true              # the lead may split a big stage into packages of fresh agents (README: Split stages)
+prompt = "prompts/pms/write-tests.md"
+skills = ["spec-tests", "test-writing"]
+context = ["{feature_doc}", "{ledger}", "{latest:harvest}", "docs/rules/tests.md", "docs/rules/general.md"]
+outputs = ["{suite_dir}"]
+budget_usd = 8
+
+# 3. Build until the suite passes.
+[[stage]]
+id = "implement"
+kind = "agent"
+adapter = "claude"
+category = "pattern-feature"
+escalate = "opus"
+split = true
+prompt = "prompts/pms/implement.md"
+skills = ["feature-development"]
+context = ["{feature_doc}", "{ledger}", "{latest:harvest}", "{latest:write-tests}", "docs/rules/index.md", "docs/rules/general.md"]
+budget_usd = 20
+
+# 4. Pint, the feature's suite, PHPStan on the changed files. No model.
+[[stage]]
+id = "checks"
+kind = "shell"
+host = true
+tests = true
+cmd = "{run}/bin/checks {suite_dir}"
+report = "checks-latest.md"
+max_visits = 4
+on = { PASS = "review-sweep", FAIL = "fix-checks" }
+
+[[stage]]
+id = "fix-checks"
+kind = "agent"
+adapter = "claude"
+category = "bug-fix-known-cause"
+escalate = "opus"
+split = true
+prompt = "prompts/pms/fix-checks.md"
+context = ["{reports}/checks-latest.md", "{ledger}", "docs/rules/general.md"]
+budget_usd = 8
+max_visits = 3
+on = { DONE = "checks" }
+
+# 5. Review preparation by a cheap model, then the Opus review on the real diff.
+[[stage]]
+id = "review-sweep"
+kind = "agent"
+adapter = "claude"
+model = "haiku"
+prompt = "prompts/pms/review-sweep.md"
+context = ["@rules"]
+budget_usd = 1
+on = { PASS = "review-map", FINDINGS = "review-map" }   # a cheap model sometimes adds a verdict line; it changes nothing
+
+[[stage]]
+id = "review-map"
+kind = "agent"
+adapter = "claude"
+model = "haiku"
+prompt = "prompts/pms/review-map.md"
+budget_usd = 1
+on = { PASS = "review", FINDINGS = "review" }
+
+[[stage]]
+id = "review"
+kind = "agent"
+adapter = "claude"
+category = "pr-review"
+split = true              # the lead splits a big diff into chunks; its check merges the findings into one review
+prompt = "prompts/pms/review.md"
+skills = ["rx-code-review"]
+context = ["{feature_doc}", "{ledger}", "{reports}/review-sweep-1.md", "{reports}/review-map-1.md", "@rules",
+           "{decisions}", "?{latest:review}", "?{latest:fix-review}"]
+evidence_for = "implement"
+budget_usd = 12
+max_visits = 3
+on = { PASS = "publish", FINDINGS = "fix-review" }
+
+# 6. Fix the findings, check again, review again. Two fix rounds at most, then the run parks.
+[[stage]]
+id = "fix-review"
+kind = "agent"
+adapter = "claude"
+category = "bug-fix-known-cause"
+escalate = "opus"
+split = true
+prompt = "prompts/pms/fix-review.md"
+context = ["{latest:review}", "{feature_doc}", "{ledger}", "docs/rules/general.md"]
+budget_usd = 8
+max_visits = 2
+on = { DONE = "checks-2" }
+
+[[stage]]
+id = "checks-2"
+kind = "shell"
+host = true
+tests = true
+cmd = "{run}/bin/checks {suite_dir}"
+report = "checks-latest.md"
+max_visits = 5
+on = { PASS = "review", FAIL = "fix-checks-2" }
+
+[[stage]]
+id = "fix-checks-2"
+kind = "agent"
+adapter = "claude"
+category = "bug-fix-known-cause"
+escalate = "opus"
+split = true
+prompt = "prompts/pms/fix-checks.md"
+context = ["{reports}/checks-latest.md", "{ledger}", "docs/rules/general.md"]
+budget_usd = 8
+max_visits = 3
+on = { DONE = "checks-2" }
+
+# 7. Push the branch and remove the worktree. Skipped with --no-push.
+[[stage]]
+id = "publish"
+kind = "publish"

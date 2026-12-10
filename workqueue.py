@@ -1,0 +1,451 @@
+"""`workboy queue`: work through a repo's ticket roadmap, one pipeline run per ticket, unattended.
+
+(Named workqueue.py, not queue.py: a file called queue.py in this folder would shadow Python's own `queue` module.)
+
+Tickets are markdown files `<map dir>/tickets/*.md` with a small frontmatter block:
+
+    ---
+    label: wayfinder:task
+    status: open            open | closed
+    mode: afk               afk (the queue may build it) | hitl (waits for the owner)
+    category: pattern-feature
+    assignee:               empty = nobody has claimed it
+    blocked-by: [01-bootstrap-workspace]     slugs = file names without .md
+    may-edit: [scripts/, Cargo.lock]         optional, paths a worker may touch although they are protected
+    ---
+
+The frontier is every open afk ticket nobody has claimed whose blockers all exist and are closed, in file name order.
+"""
+
+import fcntl
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import time
+import argparse
+
+import engine
+import tooling
+import workboy as fm
+
+TERMINAL = engine.TERMINAL
+STOP_STATES = ("waiting",)          # a run that waits for an answer or an approval has no one to answer it
+LIST_KEYS = ("blocked-by", "may-edit")
+SLUG_MAX = 24
+
+
+class QueueError(fm.WorkboyError):
+    pass
+
+
+# ---------------------------------------------------------------- tickets
+
+def _unquote(v):
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        return v[1:-1]
+    return v
+
+
+def _strip_comment(v):
+    if v[:1] in "\"'":
+        return v
+    return re.sub(r"\s+#.*$", "", v)
+
+
+def _split_list(v):
+    v = v.strip()
+    if v.startswith("["):
+        v = v[1:]
+        if v.endswith("]"):
+            v = v[:-1]
+    return [x for x in (_unquote(p) for p in v.split(",")) if x]
+
+
+def parse_frontmatter(text):
+    """The `key: value` pairs between the leading `---` lines. Lists (`[a, b]`, `[]`, or `- item` lines) come back as
+    lists for blocked-by and may-edit; everything else is a string. Unknown keys are kept; nothing raises."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    if not lines or lines[0].strip() != "---":
+        return {}
+    out = {}
+    key = None
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        m = re.match(r"^\s+-\s*(.*)$", line)
+        if m and key in LIST_KEYS and isinstance(out.get(key), list):
+            item = _unquote(_strip_comment(m.group(1)))
+            if item:
+                out[key].append(item)
+            continue
+        m = re.match(r"^([A-Za-z][A-Za-z0-9_-]*)\s*:\s*(.*)$", line)
+        if not m:
+            continue
+        key = m.group(1).lower()
+        val = _strip_comment(m.group(2)).strip()
+        out[key] = _split_list(val) if key in LIST_KEYS else _unquote(val)
+    return out
+
+
+def _slug_of(name):
+    name = name.strip()
+    name = name.split("/")[-1]
+    return name[:-3] if name.endswith(".md") else name
+
+
+class Ticket:
+    def __init__(self, path, text):
+        fmt = parse_frontmatter(text)
+        self.path = path
+        self.slug = _slug_of(os.path.basename(path))
+        self.status = (fmt.get("status") or "open").lower()
+        self.mode = (fmt.get("mode") or "hitl").lower()          # unknown mode: never run it unattended
+        self.category = fmt.get("category") or ""
+        self.assignee = fmt.get("assignee") or ""
+        self.label = fmt.get("label") or ""
+        self.blocked_by = [_slug_of(b) for b in fmt.get("blocked-by", [])]
+        self.may_edit = list(fmt.get("may-edit", []))
+        m = re.search(r"^#\s+(.+)$", text.split("\n---", 2)[-1] if text.startswith("---") else text, re.M)
+        self.title = m.group(1).strip() if m else self.slug
+
+    @property
+    def is_open(self):
+        return self.status != "closed"
+
+
+def tickets_dir(map_dir):
+    return os.path.join(map_dir, "tickets")
+
+
+def load_tickets(map_dir):
+    """{slug: Ticket} in file name order."""
+    d = tickets_dir(map_dir)
+    if not os.path.isdir(d):
+        raise QueueError(f"no tickets folder: {d}")
+    out = {}
+    for name in sorted(os.listdir(d)):
+        if name.endswith(".md"):
+            p = os.path.join(d, name)
+            with open(p, errors="replace") as f:
+                t = Ticket(p, f.read())
+            out[t.slug] = t
+    return out
+
+
+def missing_blockers(tickets):
+    """{ticket slug: [blocker slugs with no file]} for open tickets."""
+    out = {}
+    for t in tickets.values():
+        if t.is_open:
+            gone = [b for b in t.blocked_by if b not in tickets]
+            if gone:
+                out[t.slug] = gone
+    return out
+
+
+def _ready(t, tickets):
+    return t.is_open and not t.assignee and all(tickets[b].status == "closed" for b in t.blocked_by)
+
+
+def frontier(tickets):
+    """Open afk tickets, unclaimed, every blocker closed. Raises QueueError naming blockers that have no file."""
+    gone = missing_blockers(tickets)
+    if gone:
+        raise QueueError("tickets blocked by a ticket that does not exist: "
+                         + "; ".join(f"{s} needs {', '.join(b)}" for s, b in gone.items()))
+    return [t for t in tickets.values() if t.mode == "afk" and _ready(t, tickets)]
+
+
+def hitl_ready(tickets):
+    """Open hitl tickets whose blockers are closed: the ones the owner can pick up now."""
+    gone = missing_blockers(tickets)
+    return [t for t in tickets.values() if t.mode == "hitl" and not gone.get(t.slug) and _ready(t, tickets)]
+
+
+def counts(tickets):
+    ts = list(tickets.values())
+    return {"open": sum(t.is_open for t in ts), "closed": sum(not t.is_open for t in ts),
+            "afk": sum(t.mode == "afk" for t in ts), "hitl": sum(t.mode == "hitl" for t in ts)}
+
+
+# ---------------------------------------------------------------- slugs, environment, run variables
+
+def derive_slug(ticket_slug):
+    """A run slug from a ticket file name: lower-case letters, digits, dashes; at most 24 characters."""
+    s = re.sub(r"[^a-z0-9]+", "-", ticket_slug.lower()).strip("-")[:SLUG_MAX].strip("-") or "ticket"
+    return s
+
+
+def pick_run_slug(common, ticket_slug):
+    """derive_slug, plus -2, -3 ... when a run (closed or not) already uses that name."""
+    base = derive_slug(ticket_slug)
+    n = 1
+    while True:
+        suffix = "" if n == 1 else f"-{n}"
+        cand = base[:SLUG_MAX - len(suffix)].rstrip("-") + suffix
+        try:
+            fm.validate_slug(cand)
+        except fm.WorkboyError:
+            n += 1
+            continue
+        if not os.path.exists(engine.state_path(common, cand)) and not os.path.exists(fm.run_json_path(common, cand)):
+            return cand
+        n += 1
+
+
+def run_env(ticket):
+    return {"WORKBOY_RUN": "1", "WORKBOY_MAY_EDIT": ":".join(ticket.may_edit)}
+
+
+def rel_to(main_dir, path):
+    r = os.path.relpath(path, main_dir)
+    return path if r.startswith("..") else r
+
+
+def run_vars(main_dir, map_dir, ticket):
+    return {"ticket": rel_to(main_dir, ticket.path), "ticket_slug": ticket.slug, "map": rel_to(main_dir, map_dir),
+            "category": ticket.category}
+
+
+# ---------------------------------------------------------------- git preflight
+
+def _git(repo, *args):
+    return subprocess.run(["git", "-C", repo, *args], text=True, capture_output=True)
+
+
+def preflight(main_dir):
+    """Before each run when pushing: fetch, then make sure the main checkout can follow origin/main. Raises QueueError."""
+    p = _git(main_dir, "fetch", "origin")
+    if p.returncode != 0:
+        raise QueueError(f"git fetch origin failed:\n{(p.stderr or p.stdout).strip()[-500:]}")
+    branch = _git(main_dir, "symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+    if branch != "main":
+        raise QueueError(f"the main checkout {main_dir} is on '{branch or 'a detached HEAD'}', not main; switch it with `git switch main`")
+    dirty = _git(main_dir, "status", "--porcelain").stdout.strip()
+    if dirty:
+        raise QueueError(f"the main checkout {main_dir} has uncommitted changes; commit or stash them:\n{dirty[:400]}")
+    if _git(main_dir, "merge-base", "--is-ancestor", "HEAD", "origin/main").returncode != 0:
+        raise QueueError("local main has commits that are not on origin/main (or has diverged); push or rebase it so it "
+                         "can fast-forward to origin/main")
+    p = _git(main_dir, "merge", "--ff-only", "-q", "origin/main")
+    if p.returncode != 0:
+        raise QueueError(f"cannot fast-forward main to origin/main:\n{(p.stderr or p.stdout).strip()[-500:]}")
+
+
+# ---------------------------------------------------------------- locking, notes
+
+def lock_path(main_dir):
+    tag = hashlib.sha1(os.path.realpath(main_dir).encode()).hexdigest()[:8]
+    return os.path.join(tooling.state_dir(), f"queue-{os.path.basename(main_dir)}-{tag}.lock")
+
+
+def log_path(main_dir):
+    return lock_path(main_dir)[:-5] + ".log"
+
+
+def take_lock(main_dir):
+    p = lock_path(main_dir)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise QueueError(f"another queue is already running for {main_dir} (lock {p})")
+    return fd
+
+
+def parked_dir():
+    return os.environ.get("WORKBOY_PARKED_DIR") or os.path.expanduser("~/Projects/workboy/data/parked")
+
+
+def last_report(common, slug, st):
+    for h in reversed(st.get("history") or []):
+        p = engine.report_file(engine.rdir(common, slug), h["stage"], h["visit"], h.get("package"))
+        if os.path.isfile(p):
+            return p
+    return os.path.join(engine.rdir(common, slug), "artifacts", "reports")
+
+
+def write_park_note(main_dir, common, ticket, slug, st):
+    """A short note in the workboard's parked folder so the next session knows what stopped and how to resume."""
+    d = parked_dir()
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, f"{os.path.basename(main_dir)}-{ticket.slug}.md")
+    reason = st.get("park_reason") or (st.get("waiting_for") or {}).get("text") or "no reason recorded"
+    with open(path, "w") as f:
+        f.write(f"# Parked: {ticket.slug} ({os.path.basename(main_dir)})\n\n"
+                f"- Ticket: {rel_to(main_dir, ticket.path)} ({ticket.title})\n"
+                f"- Run: {slug}, status {st['status']}, stopped at stage '{st.get('stage')}'\n"
+                f"- Why: {reason}\n"
+                f"- Last report: {last_report(common, slug, st)}\n"
+                f"- Resume: workboy run resume {slug} --repo {main_dir}\n"
+                f"- Then restart the queue: workboy queue run --repo {main_dir}\n")
+    return path
+
+
+# ---------------------------------------------------------------- the loop
+
+def poll_seconds():
+    return float(os.environ.get("WORKBOY_QUEUE_POLL", "30"))
+
+
+def start_ticket(args_repo, main_dir, map_dir, ticket, cfg, answers, say):
+    """Start a run for the ticket exactly as `workboy run start` would. Returns the run slug."""
+    common = fm.resolve_repo(main_dir)[1]
+    slug = pick_run_slug(common, ticket.slug)
+    if not ticket.category:
+        raise QueueError(f"ticket {ticket.slug} has no category; set `category:` in its frontmatter")
+    profile = fm.load_profile(fm.pick_profile(None, main_dir))
+    ns = argparse.Namespace(slug=slug, pipeline=None, spec=[ticket.path], answers=answers, no_push=False,
+                            no_evidence=False, set=None, base=None if cfg["land_push"] else "main",
+                            branch=None, repo=main_dir,
+                            var=[f"{k}={v}" for k, v in run_vars(main_dir, map_dir, ticket).items()],
+                            env=[f"{k}={v}" for k, v in run_env(ticket).items()])
+    engine.cmd_start(ns, profile)
+    say(f"queue: started run '{slug}' for ticket {ticket.slug}")
+    return slug
+
+
+def wait_for_run(common, slug, say, sleep=time.sleep):
+    """Poll the run's state file until it is done, parked, stopped or waiting. Returns the state."""
+    dead = 0
+    while True:
+        st = engine.load_state(common, slug)
+        if st["status"] in TERMINAL or st["status"] in STOP_STATES:
+            return st
+        if st.get("loop") and not engine.loop_alive(common, slug):
+            dead += 1
+            if dead >= 3:
+                st["status"] = "stopped"
+                st["park_reason"] = "the run's loop process died; `workboy run resume` starts it again"
+                return st
+        else:
+            dead = 0
+        sleep(poll_seconds())
+
+
+def dry_run(main_dir, map_dir, tickets, max_runs, say):
+    """Print which tickets would run, in order, assuming each one closes. Starts nothing."""
+    sim = {s: t for s, t in tickets.items()}
+    n = 0
+    while max_runs is None or n < max_runs:
+        front = frontier(sim)
+        if not front:
+            break
+        t = front[0]
+        n += 1
+        say(f"[dry-run] {n}. {t.slug}  ({t.title})  category={t.category or '(missing!)'}")
+        say(f"           run {derive_slug(t.slug)}  vars {run_vars(main_dir, map_dir, t)}  env {run_env(t)}")
+        t.status = "closed"
+    waiting = hitl_ready(sim)
+    if not n:
+        say("[dry-run] nothing to run")
+    if waiting:
+        say("waiting for the owner:\n" + "\n".join(f"  - {t.slug}: {t.title}" for t in waiting))
+    return 0
+
+
+def run_queue(repo, map_dir, max_runs=None, budget_usd=None, dry=False, answers="judgement", say=print,
+              sleep=time.sleep):
+    """The loop. Returns 0 when it stopped normally (nothing left, --max, budget), 1 when it stopped on a problem."""
+    main_dir, common = fm.resolve_repo(repo)
+    map_dir = os.path.abspath(os.path.join(main_dir, map_dir))
+    cfg = fm.repo_config(main_dir)
+    if not cfg:
+        raise QueueError(f"{main_dir} has no .workboy.toml")
+    if dry:
+        return dry_run(main_dir, map_dir, load_tickets(map_dir), max_runs, say)
+    lock = take_lock(main_dir)
+    try:
+        spent, started = 0.0, 0
+        while True:
+            if max_runs is not None and started >= max_runs:
+                say(f"queue: stopped, {started} run(s) done (--max {max_runs}); ${spent:.2f} spent")
+                return 0
+            if budget_usd is not None and spent >= budget_usd:
+                say(f"queue: stopped, ${spent:.2f} spent has reached the budget of ${budget_usd:.2f}")
+                return 0
+            if cfg["land_push"]:
+                preflight(main_dir)
+            tickets = load_tickets(map_dir)
+            front = frontier(tickets)
+            if not front:
+                say(f"queue: no ticket left to build; {started} run(s) done, ${spent:.2f} spent")
+                waiting = hitl_ready(tickets)
+                if waiting:
+                    say("waiting for the owner:\n" + "\n".join(f"  - {t.slug}: {t.title}" for t in waiting))
+                return 0
+            ticket = front[0]
+            slug = start_ticket(repo, main_dir, map_dir, ticket, cfg, answers, say)
+            started += 1
+            st = wait_for_run(common, slug, say, sleep)
+            spent += engine.spend(st)
+            if st["status"] != "done":
+                note = write_park_note(main_dir, common, ticket, slug, st)
+                say(f"queue: run '{slug}' is {st['status']} at stage '{st.get('stage')}': {st.get('park_reason') or ''}\n"
+                    f"queue: stopped. Note written to {note}")
+                return 1
+            again = None
+            if os.path.isfile(ticket.path):
+                with open(ticket.path, errors="replace") as f:
+                    again = Ticket(ticket.path, f.read())
+            if again is None or again.is_open:
+                say(f"queue: run '{slug}' is done but ticket {ticket.slug} is not closed in {main_dir}. "
+                    f"The resolve stage should have set `status: closed`. Stopped.")
+                return 1
+            say(f"queue: ticket {ticket.slug} closed by run '{slug}' (${engine.spend(st):.2f})")
+    finally:
+        os.close(lock)
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status(args, profile):
+    main_dir, _ = fm.resolve_repo(args.repo)
+    map_dir = os.path.abspath(os.path.join(main_dir, args.map))
+    tickets = load_tickets(map_dir)
+    c = counts(tickets)
+    fm.say(f"tickets: {c['open']} open, {c['closed']} closed; {c['afk']} afk, {c['hitl']} hitl")
+    try:
+        front = frontier(tickets)
+    except QueueError as e:
+        fm.say(f"ERROR: {e}")
+        return 1
+    fm.say("next in the queue:" if front else "next in the queue: nothing")
+    for i, t in enumerate(front, 1):
+        fm.say(f"  {i}. {t.slug}  ({t.category or 'no category'})  {t.title}")
+    waiting = hitl_ready(tickets)
+    fm.say("ready for the owner:" if waiting else "ready for the owner: nothing")
+    for t in waiting:
+        fm.say(f"  - {t.slug}  {t.title}")
+    return 0
+
+
+def cmd_run(args, profile):
+    if args.detach:
+        main_dir, _ = fm.resolve_repo(args.repo)
+        p = lock_path(main_dir)
+        if os.path.exists(p):
+            fd = os.open(p, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise QueueError(f"another queue is already running for {main_dir}")
+            finally:
+                os.close(fd)
+        argv = [sys.executable, os.path.join(fm.HERE, "workboy.py"), "queue", "run", "--repo", main_dir, "--map", args.map,
+                "--answers", args.answers]
+        if args.max is not None:
+            argv += ["--max", str(args.max)]
+        if args.budget_usd is not None:
+            argv += ["--budget-usd", str(args.budget_usd)]
+        log = log_path(main_dir)
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        engine.spawn(argv, main_dir, log, double=True)
+        fm.say(f"queue started in the background; log: {log}")
+        return 0
+    return run_queue(args.repo, args.map, args.max, args.budget_usd, args.dry_run, args.answers, say=fm.say)

@@ -1,0 +1,10 @@
+The pipeline's checks failed after the last change (this is fix round {visit}). The output is in your context as `checks-latest.md`. Its headings show which part failed: Pint, the tests in `{suite_dir}`, or PHPStan on the changed files. It holds only the end of the output.
+
+Fix the cause in the application code.
+
+- If the output was cut before the real error, run that one check again to see it (`test <one file>`, `test --group=<one group>`, or `phpstan <the files>`).
+- Never weaken, skip or delete a test or an assertion, and never add to the PHPStan baseline. If you are sure a test is wrong when read against the ledger, that is something unclear: handle it as the section "When something is unclear" says.
+- Make the smallest change that fixes the failure.
+- Run again only what failed, to confirm, then stop. The pipeline runs all the checks again after you.
+
+Report body: for each failure, the cause in one or two sentences, what you changed, and what you ran again with its result.
