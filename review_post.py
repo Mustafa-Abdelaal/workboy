@@ -1,4 +1,5 @@
-"""`workboy review`, part 3a: the owner's verdicts, evidence from rejected findings, and posting approved findings.
+"""`workboy review`, parts 3a and 3b: the owner's verdicts, evidence from rejected findings and settlements, posting
+approved findings, and replying on (and resolving) the old threads this tool posted.
 
     workboy review verdicts <key> [--date YYYY-MM-DD]      read the verdicts; rejected findings add offload evidence
     workboy review post <key> [--date YYYY-MM-DD] [--dry-run]
@@ -10,7 +11,11 @@ once for a typed `yes`, then posts each approved finding as an inline thread at 
 commit (the review worktree merged the target in, so lines can differ). posted.json remembers every post, so a finding
 is never posted twice, and a failed run posts only the rest when run again. Each new thread goes into RECORD.md.
 
-Replying to or resolving old threads is the next part; nothing here touches a thread this tool did not post.
+Part 3b: a rerun of `review run` settles the PR's open threads (T1, T2 ... in REVIEW-<date>.md). Approved settlements
+of threads this tool posted are sent by the same `post`, after the same single yes: a reply in plain language, then
+for a fixed one the thread is resolved. Every reply and status change goes through `thread_action`, which re-reads the
+thread live and refuses a thread this tool did not post. Each reply carries a hidden `workboy-reply` marker, so a
+thread is never replied to twice for one review date.
 """
 
 import datetime
@@ -28,7 +33,7 @@ import runstatus
 EVIDENCE_CATEGORY = "pr-review"        # a key of ~/.config/offload/categories.json
 NOTE_WORDS = 12
 REVIEW_RE = re.compile(r"^REVIEW-(\d{4}-\d{2}-\d{2})(?:-(\d+))?\.md$")
-HEADING_RE = re.compile(r"^#{2,4}\s+\W*(F\d+)\b", re.I)
+HEADING_RE = re.compile(r"^#{2,4}\s+\W*([FT]\d+)\b", re.I)   # F: findings, T: settled old threads
 AUTHOR = "workboy"
 
 
@@ -128,11 +133,17 @@ def load_review(dir_, name):
     return md, data
 
 
+def settlements_of(data):
+    """{T label: settlement} for the settled threads the owner gives a verdict on: this tool's threads, settled."""
+    return {s["id"]: s for s in data.get("settlements") or []
+            if isinstance(s, dict) and s.get("id") and s.get("ours") and s.get("status") in REPLY_STATUSES}
+
+
 def read_verdicts(dir_, name):
-    """(review json, findings by label, verdicts by label)."""
+    """(review json, findings by label, verdicts by label). The verdicts also hold the settlements' T labels."""
     md, data = load_review(dir_, name)
     findings = {f["id"]: f for f in data.get("findings") or [] if isinstance(f, dict) and f.get("id")}
-    return data, findings, parse_verdicts(md, list(findings))
+    return data, findings, parse_verdicts(md, list(findings) + list(settlements_of(data)))
 
 
 def verdict_lines(verdicts):
@@ -175,20 +186,29 @@ def load_json(path, default):
         return json.load(f)
 
 
-def record_evidence(dir_, name, findings, verdicts, say=rv.say):
-    """One `offload evidence add` per rejected finding, never twice for a label (kept in verdicts.json). Returns the
-    labels that added a line now."""
+def evidence_key(name, label):
+    """F labels carry across rounds; T labels are numbered afresh in each review, so they are kept per review file."""
+    return f"{name}#{label}" if label.upper().startswith("T") else label
+
+
+def record_evidence(dir_, name, findings, verdicts, say=rv.say, settlements=None):
+    """One `offload evidence add` per rejected finding or settlement, never twice for a label (kept in verdicts.json).
+    Returns the labels that added a line now."""
     path = verdicts_path(dir_)
     state = load_json(path, {})
     done = state.setdefault("evidence", {})
     state.setdefault("reviews", {})[name] = {k: {"verdict": v["verdict"], "reason": v["reason"]} for k, v in verdicts.items()}
+    items = dict(findings, **(settlements or {}))
     added = []
     for label, v in verdicts.items():
-        if v["verdict"] == "approve" and label in done:
-            say(f"note: {label} is approved now; the \"bad\" evidence line its earlier rejection added stays")
-        if v["verdict"] != "reject" or label in done:
+        if label not in items:
             continue
-        wb = findings[label].get("written_by") or {}
+        key = evidence_key(name, label)
+        if v["verdict"] == "approve" and key in done:
+            say(f"note: {label} is approved now; the \"bad\" evidence line its earlier rejection added stays")
+        if v["verdict"] != "reject" or key in done:
+            continue
+        wb = items[label].get("written_by") or {}
         model = short_model(wb.get("model"))
         if not model:
             say(f"warning: {label} does not record which model wrote it (a review from before this was kept); no evidence added")
@@ -204,7 +224,7 @@ def record_evidence(dir_, name, findings, verdicts, say=rv.say):
         if p.returncode != 0:
             say(f"warning: offload evidence for {label} failed (exit {p.returncode}): {(p.stderr or p.stdout).strip()[-200:]}")
             continue
-        done[label] = {"model": model, "stage": wb.get("stage"), "note": note, "review": name, "added": now_iso()}
+        done[key] = {"model": model, "stage": wb.get("stage"), "note": note, "review": name, "added": now_iso()}
         added.append(label)
         runstatus.write_atomic(path, state)   # after each line, so a crash never repeats one
     runstatus.write_atomic(path, state)
@@ -432,7 +452,7 @@ def with_body_file(body):
 
 
 def post_one(target, item):
-    """Post one thread. Returns (thread id, author name or None)."""
+    """Post one thread. Returns (thread id, author name or None, author account id or None)."""
     loc = target["loc"]
     if target["host"] == "azure":
         path = with_body_file(azure_body(item))
@@ -445,7 +465,8 @@ def post_one(target, item):
         if not res.get("id"):
             raise PostError("Azure DevOps answered without a thread id")
         first = (res.get("comments") or [{}])[0]
-        return str(res["id"]), (first.get("author") or {}).get("displayName")
+        author = first.get("author") or {}
+        return str(res["id"]), author.get("displayName"), (str(author["id"]) if author.get("id") else None)
     path = with_body_file(github_body(item, target["sha"]))
     try:
         res = rv.gh_json(["api", f"repos/{loc['owner']}/{loc['repo']}/pulls/{loc['id']}/comments", "--method", "POST",
@@ -454,7 +475,347 @@ def post_one(target, item):
         os.unlink(path)
     if not res.get("id"):
         raise PostError("GitHub answered without a comment id")
-    return str(res["id"]), (res.get("user") or {}).get("login")
+    user = res.get("user") or {}
+    return str(res["id"]), user.get("login"), (str(user["id"]) if user.get("id") is not None else None)
+
+
+# ---------------------------------------------------------------- old threads: read live, reply, resolve (part 3b)
+
+SETTLE_STATUSES = ("fixed", "not fixed", "partly fixed", "disputed")
+REPLY_STATUSES = SETTLE_STATUSES                 # a settlement that failed ("unsettled") is never sent
+OPEN_STATUSES = {"active", "pending", "unknown", "1", "6", ""}
+AZURE_FIXED = 2                                  # Azure thread status: 1 active, 2 fixed, 3 won't fix, 4 closed, 6 pending
+REPLY_MARKER_RE = re.compile(r"<!-- workboy-reply:([^:\s]+):((?:REVIEW-)?\d{4}-\d{2}-\d{2}(?:-\d+)?) -->")
+GH_THREADS_QUERY = ("query($owner:String!,$repo:String!,$n:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$n)"
+                    "{reviewThreads(first:100){nodes{id isResolved comments(first:1){nodes{databaseId}}}}}}}")
+GH_RESOLVE_QUERY = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}"
+
+
+class NotOurThread(PostError):
+    """A reply or status change asked for on a thread this tool did not post: always refused."""
+
+
+def reply_marker(thread_id, key):
+    """key: the review file name without .md (REVIEW-2026-12-11-2), so two reviews on one day never share a marker."""
+    return f"<!-- workboy-reply:{thread_id}:{key} -->"
+
+
+def reply_markers(marker_text):
+    """The marker plus the old date-only form it replaces: a first review of the day (REVIEW-2026-12-11) once wrote
+    `2026-12-11`. A later review of that day (REVIEW-2026-12-11-2) never had a date-only marker."""
+    m = REPLY_MARKER_RE.search(marker_text or "")
+    if not m:
+        return []
+    out = [m.group(0)]
+    old = re.fullmatch(r"REVIEW-(\d{4}-\d{2}-\d{2})", m.group(2))
+    if old:
+        out.append(reply_marker(m.group(1), old.group(1)))
+    return out
+
+
+def is_open(status):
+    return str(status if status is not None else "").strip().lower() in OPEN_STATUSES
+
+
+def az_thread_args(target, resource="pullRequestThreads", thread_id=None):
+    """The `az devops invoke` route of the PR's threads, for one thread (threadId) or its comments
+    (pullRequestThreadComments). Same route parameters as the create."""
+    args = list(rv.az_commands(target["loc"], target["project"], target["repo_id"])["threads"])
+    args[args.index("--resource") + 1] = resource
+    if thread_id is not None:
+        i = args.index("--api-version")
+        args[i:i] = [f"threadId={thread_id}"]
+    return args
+
+
+def azure_live(t):
+    """One Azure thread with every comment, in the shape the settle stage and the guard read."""
+    comments = [c for c in t.get("comments") or [] if not c.get("isDeleted")]
+    ctx = t.get("threadContext") or {}
+    first = comments[0] if comments else {}
+    status = str(t.get("status") if t.get("status") is not None else "active")
+    return {"id": str(t.get("id")), "status": status, "open": is_open(status),
+            "file": (ctx.get("filePath") or "").lstrip("/") or None,
+            "line": (ctx.get("rightFileStart") or {}).get("line") or (ctx.get("leftFileStart") or {}).get("line"),
+            "system": first.get("commentType") == "system", "deleted": bool(t.get("isDeleted")), "node": None,
+            "comments": [{"id": c.get("id"), "author": (c.get("author") or {}).get("displayName") or "",
+                          "author_id": str((c.get("author") or {}).get("id") or "") or None,
+                          "text": c.get("content") or ""} for c in comments]}
+
+
+def gh_thread_nodes(target):
+    """{first comment id: {"node", "resolved"}} from GraphQL: REST says nothing about resolved threads."""
+    loc = target["loc"]
+    data = rv.gh_json(["api", "graphql", "-f", f"query={GH_THREADS_QUERY}", "-f", f"owner={loc['owner']}",
+                       "-f", f"repo={loc['repo']}", "-F", f"n={loc['id']}"], "the review threads") or {}
+    pr = ((data.get("data") or {}).get("repository") or {}).get("pullRequest") or {}
+    out = {}
+    for n in (pr.get("reviewThreads") or {}).get("nodes") or []:
+        first = (((n.get("comments") or {}).get("nodes")) or [{}])[0]
+        if first.get("databaseId") is not None:
+            out[str(first["databaseId"])] = {"node": n.get("id"), "resolved": bool(n.get("isResolved"))}
+    return out
+
+
+def github_live(target):
+    loc = target["loc"]
+    nodes = gh_thread_nodes(target)
+    threads, by = [], {}
+    for c in rv.gh_json(rv.gh_commands(loc)["review_comments"], "the review comments") or []:
+        user = c.get("user") or {}
+        entry = {"id": c.get("id"), "author": user.get("login") or "", "text": c.get("body") or "",
+                 "author_id": str(user["id"]) if user.get("id") is not None else None}
+        parent = c.get("in_reply_to_id")
+        if parent is not None:
+            if str(parent) in by:
+                by[str(parent)]["comments"].append(entry)
+            continue
+        n = nodes.get(str(c.get("id"))) or {}
+        t = {"id": str(c.get("id")), "status": "resolved" if n.get("resolved") else "active", "open": not n.get("resolved"),
+             "file": c.get("path"), "line": c.get("line") or c.get("original_line"), "system": False, "deleted": False,
+             "node": n.get("node"), "comments": [entry]}
+        by[t["id"]] = t
+        threads.append(t)
+    return threads
+
+
+def read_threads(target):
+    """Every live thread on the PR with all its comments (GitHub: inline review threads; PR-level conversation
+    comments can not be resolved or replied to in a thread, so they are left out)."""
+    if target["host"] == "azure":
+        data = rv.az_json(az_thread_args(target), f"the comment threads of PR {target['id']}") or {}
+        return [azure_live(t) for t in (data.get("value") or [] if isinstance(data, dict) else []) if not t.get("isDeleted")]
+    return github_live(target)
+
+
+def read_thread(target, thread_id):
+    """One thread, read live now (never from local files)."""
+    if target["host"] == "azure":
+        t = rv.az_json(az_thread_args(target, thread_id=thread_id), f"thread {thread_id} of PR {target['id']}")
+        if not isinstance(t, dict) or str(t.get("id")) != str(thread_id) or t.get("isDeleted"):
+            raise PostError(f"thread {thread_id} is not on PR {target['id']} any more")
+        return azure_live(t)
+    t = next((x for x in github_live(target) if x["id"] == str(thread_id)), None)
+    if t is None:
+        raise PostError(f"thread {thread_id} is not on PR {target['id']} any more")
+    return t
+
+
+def ours(target, live, posted):
+    """(True, why) when this tool posted the thread. A thread id posted.json lists for this PR counts. A workboy marker
+    in the first comment counts only when its fingerprint is one posted.json lists for this PR, or when the first
+    comment's author is the account that posted this tool's recorded threads: anyone can paste a marker."""
+    posts = [p for p in (posted or {}).get("posts") or [] if str(p.get("pr")) == str(target["id"])]
+    if any(str(p.get("thread")) == str(live["id"]) for p in posts):
+        return True, "posted.json lists it as posted by this tool"
+    first = (live.get("comments") or [{}])[0]
+    fps = MARKER_RE.findall(first.get("text") or "")
+    if fps:
+        if any(p.get("fingerprint") in fps for p in posts):
+            return True, "its first comment carries a hidden marker this tool recorded posting on this PR"
+        ids = {str(p["author_id"]) for p in (posted or {}).get("posts") or []
+               if p.get("author_id") and (p.get("host") or target["host"]) == target["host"]}
+        if first.get("author_id") and str(first["author_id"]) in ids:
+            return True, "its first comment carries this tool's marker and was written by the account this tool posts as"
+        return False, ("its first comment carries a workboy marker, but posted.json has no record of it and its author "
+                       "is not the account this tool posts as, so someone else posted it")
+    return False, "its first comment has no workboy marker and posted.json does not list it, so someone else posted it"
+
+
+def thread_action(target, thread_id, action, posted, body=None):
+    """The one door for every reply and status change on an existing thread. Reads the thread live, refuses (raises
+    NotOurThread) unless this tool posted it, skips a reply whose marker is already on the thread and a resolve on a
+    thread already closed. Returns "done" or a reason it was skipped."""
+    if action not in ("reply", "resolve"):
+        raise PostError(f"unknown thread action {action}")
+    live = read_thread(target, thread_id)
+    mine, why = ours(target, live, posted)
+    if not mine:
+        raise NotOurThread(f"refused to {action} on thread {thread_id}: {why}. This tool never replies to or resolves "
+                           "a thread it did not post.")
+    if action == "reply":
+        marks = reply_markers(body)
+        if not marks:
+            raise PostError("a reply must carry its workboy-reply marker, so it is never sent twice")
+        if any(mk in (c.get("text") or "") for mk in marks for c in live["comments"]):
+            return "already replied (its hidden marker is on the thread)"
+        send_reply(target, live, body)
+        return "done"
+    if not live["open"]:
+        return f"already closed (status {live['status']})"
+    set_fixed(target, live)
+    return "done"
+
+
+def azure_reply_body(live, body):
+    first = (live.get("comments") or [{}])[0]
+    return {"content": body, "parentCommentId": first.get("id") or 1, "commentType": 1}
+
+
+def azure_status_body():
+    return {"status": AZURE_FIXED}
+
+
+def send_reply(target, live, body):
+    """Only called by thread_action."""
+    loc = target["loc"]
+    if target["host"] == "azure":
+        path = with_body_file(azure_reply_body(live, body))
+        try:
+            rv.az_json(az_thread_args(target, "pullRequestThreadComments", live["id"]) + [
+                "--http-method", "POST", "--in-file", path], f"a reply on thread {live['id']}")
+        finally:
+            os.unlink(path)
+        return
+    path = with_body_file({"body": body})
+    try:
+        rv.gh_json(["api", f"repos/{loc['owner']}/{loc['repo']}/pulls/{loc['id']}/comments/{live['id']}/replies",
+                    "--method", "POST", "--input", path], f"a reply on comment {live['id']}")
+    finally:
+        os.unlink(path)
+
+
+def set_fixed(target, live):
+    """Only called by thread_action. Azure: thread status 2 (fixed). GitHub: resolveReviewThread through GraphQL."""
+    if target["host"] == "azure":
+        path = with_body_file(azure_status_body())
+        try:
+            rv.az_json(az_thread_args(target, "pullRequestThreads", live["id"]) + [
+                "--http-method", "PATCH", "--in-file", path], f"the status of thread {live['id']}")
+        finally:
+            os.unlink(path)
+        return
+    if not live.get("node"):
+        raise PostError(f"GitHub did not give the review thread of comment {live['id']}, so it can not be resolved")
+    rv.gh_json(["api", "graphql", "-f", f"query={GH_RESOLVE_QUERY}", "-f", f"id={live['node']}"],
+               f"resolving the thread of comment {live['id']}")
+
+
+def reply_text(s):
+    """The reply for one settlement, in plain language: no labels, no model names."""
+    def clean(x):
+        return re.sub(r"\s+", " ", str(x or "")).strip()
+    st, changed, missing, why = s.get("status"), clean(s.get("what_changed")), clean(s.get("missing")), clean(s.get("why_it_matters"))
+    if st == "fixed":
+        return f"Thanks, this is fixed: {changed or clean(s.get('reason'))}"
+    tail = f"\n\nWhy it matters: {why}" if why else ""
+    if st == "partly fixed":
+        return (f"Thanks, this is partly fixed: {changed}\n\n" if changed else "This is partly fixed.\n\n") + f"Still missing: {missing}" + tail
+    if st == "not fixed":
+        return f"This is not fixed yet. Still missing: {missing}" + tail
+    answer = clean(s.get("answer")) or clean(s.get("reason"))
+    if s.get("holds"):
+        return f"You're right, thanks for explaining: {answer}"
+    return f"Thanks for explaining. The concern still stands: {answer}"
+
+
+def reply_leaks(body):
+    leaks = set(re.findall(r"\b[FT]\d+\b", body))
+    for x in ("deep check", "settle", "sonnet", "opus", "haiku", "workboy"):
+        if x in re.sub(r"<!--.*?-->", "", body).lower():
+            leaks.add(x)
+    return sorted(leaks)
+
+
+def review_date(name):
+    return REVIEW_RE.match(name).group(1)
+
+
+def review_key(name):
+    """REVIEW-2026-12-11-2.md -> REVIEW-2026-12-11-2: the key of replies sent for one review file."""
+    return name[:-3] if name.endswith(".md") else name
+
+
+def same_review_reply(r, pr_id, thread, name):
+    """A posted.json reply record of this review file on this thread (older records keyed only by date carry the
+    file name in "review" too)."""
+    return str(r.get("pr")) == str(pr_id) and str(r.get("thread")) == str(thread) and r.get("review") == name
+
+
+def plan_replies(name, settlements, verdicts, target, posted):
+    """(reply items, lines about skipped ones). One item per approved settlement of a thread this tool posted."""
+    key = review_key(name)
+    items, skipped = [], []
+    for label, s in settlements.items():
+        if verdicts.get(label, {}).get("verdict") != "approve":
+            continue
+        thread = str(s.get("thread"))
+        if not s.get("ours"):
+            skipped.append(f"{label}: thread {thread} ({s.get('summary')}) was posted by {s.get('author')}, not this tool; "
+                           "never replied to")
+            continue
+        if str(s.get("pr")) != str(target["id"]):
+            skipped.append(f"{label}: thread {thread} ({s.get('summary')}) is on PR {s.get('pr')}, not PR {target['id']}; skipped")
+            continue
+        if not s.get("sha") or s.get("sha") != target["sha"]:
+            skipped.append(f"{label}: thread {thread} ({s.get('summary')}) was settled at commit "
+                           f"{(s.get('sha') or 'unknown')[:10]}, the PR is now at {target['sha'][:10]}: the PR moved since "
+                           "this was settled; run the review again")
+            continue
+        prev = next((r for r in posted.get("replies") or [] if same_review_reply(r, target["id"], thread, name)), None)
+        fixed = s.get("status") == "fixed"
+        if prev and (not fixed or prev.get("resolved")):
+            skipped.append(f"{label}: already replied on thread {thread} ({s.get('summary')}) for this review; skipped")
+            continue
+        text = reply_text(s)
+        body = text + "\n\n" + reply_marker(thread, key) + "\n"
+        note = f"thread {thread}: {s.get('summary')} ({s.get('status')})"
+        note += "; it will be marked fixed (resolved) after the reply" if fixed else "; the thread stays open"
+        if prev:
+            note += ". The reply was sent earlier; only the resolve is left"
+        leaks = reply_leaks(text)
+        if leaks:
+            note += f". Warning: the text mentions {', '.join(leaks)}; edit the settlement in the .json if that should not be posted"
+        items.append({"label": label, "thread": thread, "status": s.get("status"), "body": body, "resolve": fixed,
+                      "reply_sent": bool(prev), "summary": s.get("summary"), "file": s.get("file"), "line": s.get("line"),
+                      "note": note})
+    return items, skipped
+
+
+def preview_replies(items, out):
+    for i, it in enumerate(items, 1):
+        where = f"{it['file']}:{it['line']}" if it.get("file") else "the whole PR"
+        print(f"\n--- reply {i} of {len(items)} ({it['label']}) on {where}", file=out)
+        print(f"    {it['note']}", file=out)
+        print(it["body"], file=out)
+
+
+def send_settlement(target, it, posted):
+    """Reply, then resolve when fixed; both through thread_action. Returns (replied, resolved, notes)."""
+    notes, replied, resolved = [], it.get("reply_sent", False), False
+    if not it.get("reply_sent"):
+        r = thread_action(target, it["thread"], "reply", posted, it["body"])
+        replied = True
+        if r != "done":
+            notes.append(r)
+    if it["resolve"]:
+        r = thread_action(target, it["thread"], "resolve", posted)
+        resolved = True
+        if r != "done":
+            notes.append(r)
+    return replied, resolved, notes
+
+
+def update_thread_rows(dir_, pr_id, statuses):
+    """Set the Status cell of RECORD.md's PR comment thread rows: {thread id: status}."""
+    import review_stages as rs
+    path = os.path.join(dir_, "RECORD.md")
+    if not statuses or not os.path.isfile(path):
+        return False
+    with open(path, errors="replace") as f:
+        lines = f.read().split("\n")
+    section, out = None, []
+    for line in lines:
+        if line.startswith("## "):
+            section = line[3:].strip().lower()
+        if section == "pr comment threads" and line.startswith("|"):
+            cells = split_row(line)
+            if len(cells) >= 6 and cells[0] == str(pr_id) and cells[1] in statuses:
+                cells[5] = rs.cell(statuses[cells[1]])
+                line = "| " + " | ".join(cells) + " |"
+        out.append(line)
+    rs.runstatus_write_text(path, "\n".join(out))
+    return True
 
 
 # ---------------------------------------------------------------- planning the posts
@@ -552,7 +913,7 @@ def preview(items, out):
 
 
 def confirm(n, pr_id, out):
-    print(f"Post these {n} comments to PR {pr_id}? Type yes: ", end="", file=out, flush=True)
+    print(f"Post these {n} comments and replies to PR {pr_id}? Type yes: ", end="", file=out, flush=True)
     try:
         return input().strip().lower() == "yes"
     except EOFError:
@@ -618,17 +979,18 @@ def cmd_verdicts(args, profile=None):
     dir_ = rv.review_dir(args.key)
     name = pick_review(dir_, getattr(args, "date", None))
     review, findings, verdicts = read_verdicts(dir_, name)
-    rv.say(f"{name}: {len(findings)} finding(s)")
+    settles = settlements_of(review)
+    rv.say(f"{name}: {len(findings)} finding(s)" + (f", {len(settles)} settled thread(s) to reply on" if settles else ""))
     for line in verdict_lines(verdicts):
         rv.say(f"  {line}")
-    added = record_evidence(dir_, name, findings, verdicts)
+    added = record_evidence(dir_, name, findings, verdicts, settlements=settles)
     if added:
         rv.say(f"evidence added for rejected: {', '.join(added)} (category {EVIDENCE_CATEGORY})")
     return 0
 
 
-POSTED_KEYS = ("label", "fingerprint", "text", "pr", "host", "thread", "file", "line", "line_end", "summary", "author",
-               "sha", "posted", "review")
+POSTED_KEYS = ("label", "fingerprint", "text", "pr", "host", "thread", "file", "line", "line_end", "summary", "title",
+               "author", "author_id", "sha", "posted", "review")
 
 
 def cmd_post(args, profile=None, ask=None, out=None, interactive=None):
@@ -637,39 +999,46 @@ def cmd_post(args, profile=None, ask=None, out=None, interactive=None):
     dir_ = rv.review_dir(args.key)
     name = pick_review(dir_, getattr(args, "date", None))
     review, findings, verdicts = read_verdicts(dir_, name)
-    print(f"{name}: {len(findings)} finding(s)", file=out)
+    settles = settlements_of(review)
+    print(f"{name}: {len(findings)} finding(s)" + (f", {len(settles)} settled thread(s) to reply on" if settles else ""),
+          file=out)
     for line in verdict_lines(verdicts):
         print(f"  {line}", file=out)
     target = pr_target(setup)
     posted = load_json(posted_path(dir_), {"posts": []})
+    posted.setdefault("posts", [])
+    posted.setdefault("replies", [])
     live = live_markers(target)
     items, skipped, recovered = plan_posts(setup, review, findings, verdicts, target, posted["posts"], live,
                                            set(getattr(args, "repost", None) or []))
-    for s_ in skipped:
+    replies, rskipped = plan_replies(name, settles, verdicts, target, posted)
+    for s_ in skipped + rskipped:
         print(s_, file=out)
     if recovered and not args.dry_run:
         rec = [dict(r, author=AUTHOR, pr=target["id"], host=target["host"], sha=target["sha"], posted=now_iso(),
                     review=name) for r in recovered]
-        posted["posts"] += [{k: d[k] for k in POSTED_KEYS} for d in rec]
+        posted["posts"] += [{k: d.get(k) for k in POSTED_KEYS} for d in rec]
         runstatus.write_atomic(posted_path(dir_), posted)
         update_record(dir_, target["id"], rec)
         remember_threads(setup, rec)
-    if not items:
+    if not items and not replies:
         print("nothing to post", file=out)
         if not args.dry_run:
-            record_evidence(dir_, name, findings, verdicts)
+            record_evidence(dir_, name, findings, verdicts, settlements=settles)
         return 0
     preview(items, out)
-    print(f"\n{len(items)} comment(s) to post to PR {target['id']} at commit {target['sha'][:10]}.", file=out)
+    preview_replies(replies, out)
+    what = f"{len(items)} comment(s)" + (f" and {len(replies)} reply(ies) on earlier threads" if replies else "")
+    print(f"\n{what} to post to PR {target['id']} at commit {target['sha'][:10]}.", file=out)
     if args.dry_run:
         print("dry run: nothing posted, no evidence added", file=out)
         return 0
-    record_evidence(dir_, name, findings, verdicts)
+    record_evidence(dir_, name, findings, verdicts, settlements=settles)
     interactive = sys.stdin.isatty() if interactive is None else interactive
     if not interactive and ask is None:
         print("workboy: not asking without a terminal; run it in a terminal", file=out)
         return 1
-    if not (ask or confirm)(len(items), target["id"], out):
+    if not (ask or confirm)(len(items) + len(replies), target["id"], out):
         print("nothing posted", file=out)
         return 1
     now = pr_target(setup)    # the author may have pushed while the question was open: the lines may have moved
@@ -681,14 +1050,14 @@ def cmd_post(args, profile=None, ask=None, out=None, interactive=None):
     try:
         for it in items:
             try:
-                thread, author = post_one(target, it)
+                thread, author, author_id = post_one(target, it)
             except Exception as e:     # stop here: what is posted stays recorded, a re-run posts the rest
                 failed = (it, e)
                 break
-            d = dict(it, thread=thread, author=f"{author} via {AUTHOR}" if author else AUTHOR, pr=target["id"],
+            d = dict(it, thread=thread, author=f"{author} via {AUTHOR}" if author else AUTHOR, author_id=author_id, pr=target["id"],
                      host=target["host"], sha=target["sha"], posted=now_iso(), review=name)
             done.append(d)
-            posted["posts"].append({k: d[k] for k in POSTED_KEYS})
+            posted["posts"].append({k: d.get(k) for k in POSTED_KEYS})
             runstatus.write_atomic(posted_path(dir_), posted)
             print(f"posted {it['label']} as thread {thread}", file=out)
     finally:
@@ -699,8 +1068,49 @@ def cmd_post(args, profile=None, ask=None, out=None, interactive=None):
         it, e = failed
         print(f"posting {it['label']} failed: {e}. {len(done)} posted and recorded; run it again to post the rest.", file=out)
         return 1
-    print(f"{len(done)} comment(s) posted to PR {target['id']}; RECORD.md updated", file=out)
-    return 0
+    sent, rfailed = send_replies(dir_, name, setup, target, replies, posted, out)
+    print(f"{len(done)} comment(s) posted" + (f", {sent} earlier thread(s) answered" if replies else "")
+          + f" on PR {target['id']}; RECORD.md updated", file=out)
+    return 1 if rfailed else 0
+
+
+def send_replies(dir_, name, setup, target, replies, posted, out):
+    """Each approved settlement: reply, then resolve when fixed, all through thread_action. Every sent one is recorded
+    in posted.json's replies at once. A refused or failed one is reported and the rest go on. Returns (sent, failed)."""
+    sent, failed, statuses = 0, 0, {}
+    date = review_date(name)
+    try:
+        for it in replies:
+            try:
+                replied, resolved, notes = send_settlement(target, it, posted)
+            except NotOurThread as e:
+                failed += 1
+                print(f"{it['label']}: {e}", file=out)
+                continue
+            except Exception as e:
+                failed += 1
+                print(f"replying on thread {it['thread']} ({it['label']}) failed: {e}; run it again to send the rest", file=out)
+                continue
+            prev = next((r for r in posted["replies"] if same_review_reply(r, target["id"], it["thread"], name)), None)
+            rec = prev or {"label": it["label"], "thread": it["thread"], "pr": target["id"], "host": target["host"],
+                           "review": name, "key": review_key(name), "date": date, "status": it["status"], "sha": target["sha"],
+                           "replied": now_iso(), "resolved": False}
+            rec["resolved"] = rec.get("resolved") or resolved
+            if prev is None:
+                posted["replies"].append(rec)
+            runstatus.write_atomic(posted_path(dir_), posted)
+            statuses[it["thread"]] = ("fixed" if resolved else "active") + f", replied: {it['status']} ({date})"
+            sent += 1
+            print(f"replied on thread {it['thread']} ({it['label']}, {it['status']})" + (", marked fixed" if resolved else "")
+                  + (f"; note: {'; '.join(notes)}" if notes else ""), file=out)
+    finally:
+        if statuses:
+            update_thread_rows(dir_, target["id"], statuses)
+            for t in setup.get("threads") or []:
+                if str(t.get("id")) in statuses and statuses[str(t.get("id"))].startswith("fixed"):
+                    t["status"] = "fixed"
+            rv.save_setup(setup)
+    return sent, failed
 
 
 def add_parsers(rvsub):
@@ -709,7 +1119,8 @@ def add_parsers(rvsub):
     v.add_argument("--date", help="the review's date (YYYY-MM-DD) or file name; default: the newest")
     v.add_argument("--repo")
     v.set_defaults(fn=lambda a, p: cmd_verdicts(a, p))
-    p = rvsub.add_parser("post", help="post the approved findings to the PR as inline comments (asks once)")
+    p = rvsub.add_parser("post", help="post the approved findings as inline comments and the approved settlements as "
+                                      "replies on this tool's earlier threads (asks once)")
     p.add_argument("key")
     p.add_argument("--date", help="the review's date (YYYY-MM-DD) or file name; default: the newest")
     p.add_argument("--dry-run", action="store_true", help="print every comment; post nothing")

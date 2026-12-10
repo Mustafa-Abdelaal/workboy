@@ -5,6 +5,7 @@ repo, and a whole run writing CHANGES.md, REVIEW-<date>.md and RECORD.md. No rea
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -436,7 +437,7 @@ class Agents:
     """The stubbed call_agent: canned JSON by the kind of prompt; records every call."""
 
     def __init__(self, test):
-        self.t, self.calls = test, []
+        self.t, self.calls, self.settle = test, [], {}
         self.review_findings = [finding(), finding(title="Refund button shows the wrong label", severity="Minor",
                                                    rule=None, where={"line": 18}, steps=[],
                                                    whats_wrong="the button says Return instead of Refund")]
@@ -445,8 +446,16 @@ class Agents:
         first = prompt.lstrip().split("\n", 1)[0]
         kind = ("map" if first.startswith("You are drafting") else "plan" if first.startswith("You decide") else
                 "review" if first.startswith("You are reviewing") else "deep" if first.startswith("You are the deep check") else
-                "fix" if first.startswith("Some findings") else "sweep")
+                "fix" if first.startswith("Some findings") else "settle" if first.startswith("You are settling") else "sweep")
         self.calls.append((kind, model, prompt))
+        if kind == "settle":
+            refs = len(re.findall(r"^### Thread ref \d+", prompt, re.M))
+            ans = [dict({"ref": i, "status": "not fixed", "reason": "WalletService::debit() still writes the balance without a lock.",
+                         "missing": "lock the wallet row before the write",
+                         "why_it_matters": "two refunds at once can take a pharmacy below zero"}, **self.settle.get(i, {}))
+                   for i in range(1, refs + 1)]
+            return {"text": "```json\n" + json.dumps({"settlements": ans}) + "\n```", "cost": 0.1, "error": False,
+                    "model": model, "seconds": 1}
         out = {"map": {"summary": "Adds refunds to orders.", "files": [
                            {"path": "app/Services/WalletService.php", "layer": "services", "what": "debit changed", "why": "refunds"}],
                        "routes": [{"route": "POST /api/refunds", "what_changed": "new", "risk": "high", "risk_reason": "money",
@@ -469,7 +478,25 @@ class Agents:
         return {"text": "```json\n" + json.dumps(out) + "\n```", "cost": 0.25, "error": False, "model": model, "seconds": 1}
 
 
+def live(tid, author, text, status="active", file="app/Services/WalletService.php", line=10, replies=()):
+    return {"id": str(tid), "status": status, "open": status in ("active", "pending"), "file": file, "line": line,
+            "system": False, "deleted": False, "node": None,
+            "comments": [{"id": 1, "author": author, "text": text}] + [{"id": i + 2, "author": a, "text": t}
+                                                                        for i, (a, t) in enumerate(replies)]}
+
+
 class WholeRun(Repo):
+    live_threads = None     # None: the setup's threads, as the PR would return them now
+
+    def fetch(self, setup):
+        if isinstance(self.live_threads, Exception):
+            raise self.live_threads
+        threads = self.live_threads
+        if threads is None:
+            threads = [live(t["id"], t["author"], t["text"], t["status"] or "active", (t["file"] or "").lstrip("/") or None,
+                            t["line"]) for t in self.setup["threads"] if not t["system"]]
+        return {"host": "azure", "id": "12", "sha": self.head}, threads
+
     def go(self, agents, setup=None):
         phases = []
         real = rv.set_phase
@@ -482,7 +509,8 @@ class WholeRun(Repo):
                    {"file": "app/Services/WalletService.php", "line": 10, "rule": "TX3", "quote": "made up", "problem": "x"}]
         setup = setup or copy.deepcopy(self.setup)
         with mock.patch.object(rs, "call_agent", agents), mock.patch.object(rv, "set_phase", spy), \
-                mock.patch.object(rs, "offload_sweep", return_value=(offload, "offload")):
+                mock.patch.object(rs, "offload_sweep", return_value=(offload, "offload")), \
+                mock.patch.object(rs, "fetch_threads", side_effect=self.fetch):
             self.assertEqual(rs.run_stages(setup), 0)
         return setup, phases
 
@@ -614,6 +642,153 @@ class WholeRun(Repo):
         with mock.patch.object(rv.runstatus, "write") as w:
             rv.write_status(setup)
         self.assertEqual(w.call_args[0][0]["status"], "parked")
+
+
+MARK = "<!-- workboy:0123456789abcdef -->"
+WALLET_TITLE = "Wallet goes negative when two refunds run at once"
+
+
+class Settle(WholeRun):
+    """A rerun: this tool's thread 501 on the wallet line (the author replied), Rev R's open thread 101, and a resolved
+    thread 103 that is skipped."""
+
+    def second_round(self, agents, posted_title=WALLET_TITLE):
+        self.go(Agents(self))                                   # round one: RECORD.md with F2 (the wallet race)
+        dir_ = rv.review_dir(self.key)
+        with open(os.path.join(dir_, "posted.json"), "w") as f:
+            json.dump({"posts": [{"label": "F2", "pr": "12", "thread": "501", "sha": self.base, "host": "azure",
+                                  "file": "app/Services/WalletService.php", "text": "$balance = $balance - $amount;",
+                                  "title": posted_title, "summary": f"Major · TX3 {posted_title}"}]}, f)
+        self.live_threads = [
+            live(501, "Owner", f"**Major · TX3** {WALLET_TITLE}\n\n**What's wrong:** no lock\n\n{MARK}",
+                 replies=[("Author A", "I think the queue serialises refunds, so no lock is needed.")]),
+            live(101, "Rev R", "Why is there no lock here? It looks risky."),
+            live(103, "Rev R", "Typo in the label", status="fixed", line=3)]
+        setup, _ = self.go(agents)
+        return setup, self.read(setup["review"]["file"])
+
+    def settle_prompt(self, agents):
+        return next(c[2] for c in agents.calls if c[0] == "settle")
+
+    def test_prompt_holds_comments_code_and_diff(self):
+        agents = Agents(self)
+        agents.review_findings = [finding(title="Refunds list has no paging", severity="Minor", rule=None,
+                                          where={"line": 4}, whats_wrong="all refunds load at once")]
+        setup, review = self.second_round(agents)
+        kinds = [c[0] for c in agents.calls]
+        self.assertEqual(kinds[0], "settle")                    # before the change map and the reviewers
+        self.assertEqual(agents.calls[0][1], "sonnet")
+        p = self.settle_prompt(agents)
+        self.assertIn("### Thread ref 1", p)
+        self.assertIn("### Thread ref 2", p)
+        self.assertNotIn("### Thread ref 3", p)                 # the resolved thread is skipped
+        self.assertNotIn("Typo in the label", p)
+        self.assertIn("I think the queue serialises refunds", p)
+        self.assertIn("this review tool, in an earlier round", p)
+        self.assertNotIn("workboy:0123", p)                      # markers are not shown to the model
+        self.assertIn("$balance = $balance - $amount;", p)       # the code now, around the line
+        self.assertIn(f"`{self.base[:10]}` to now", p)           # the diff since the thread was posted
+        self.assertIn("+$balance = $balance - $amount;", p)
+        # REVIEW: the settlements section before the findings, ours with a Verdict line, others without
+        self.assertLess(review.index("## Earlier comment threads"), review.index("## Summary"))
+        self.assertIn("| Thread | What the comment says | File and line | Who posted it | Settlement |", review)
+        self.assertIn("| T1 | Major · TX3 Wallet goes negative when two refunds run at once | app/Services/WalletService.php:10 | "
+                      "Owner (this tool) | not fixed |", review)
+        self.assertIn("| T2 | Why is there no lock here? | app/Services/WalletService.php:10 | Rev R | not fixed |", review)
+        t1 = review[review.index("### T1 ·"):review.index("### T2 ·")]
+        t2 = review[review.index("### T2 ·"):review.index("## Summary")]
+        self.assertIn("Verdict: approve | reject · reason:", t1)
+        self.assertIn("> This is not fixed yet. Still missing: lock the wallet row before the write", t1)
+        self.assertNotIn("Verdict:", t2)
+        self.assertIn("never replies to it or resolves it", t2)
+        with open(os.path.join(rv.review_dir(self.key), setup["review"]["file"][:-3] + ".json")) as f:
+            saved = json.load(f)["settlements"]
+        self.assertEqual([(x["id"], x["thread"], x["ours"], x["status"]) for x in saved],
+                         [("T1", "501", True, "not fixed"), ("T2", "101", False, "not fixed")])
+        self.assertEqual(saved[0]["written_by"]["model"], "sonnet")
+        self.assertTrue(saved[0]["sha"])                         # the commit it was judged at, checked again by post
+        record = self.read("RECORD.md")
+        self.assertIn("| 12 | 101 | Why is there no lock here? | app/Services/WalletService.php:10 | Rev R | active; settled "
+                      f"{rs.datetime.date.today().isoformat()}: not fixed (for the record only) |", record)
+        self.assertIn("| 12 | 501 |", record)                   # a thread posted since round one joins the table
+        self.assertRegex(record, r"\| F2 \| Major \| TX3 \| [^|]+ \| [^|]+ \| open \| 501 \|")
+        self.assertNotIn("- F2 (Major)", review)                 # F2 is settled through its thread, not listed as unraised
+
+    def test_new_finding_folds_into_open_thread(self):
+        agents = Agents(self)                                   # the reviewers raise the wallet race again
+        setup, review = self.second_round(agents)
+        self.assertNotIn("### F2 ·", review)
+        t1 = review[review.index("### T1 ·"):review.index("### T2 ·")]
+        self.assertIn("Raised again this round, kept here instead of as a new finding", t1)
+        self.assertIn(f"Major: {WALLET_TITLE} at `app/Services/WalletService.php:10`", t1)
+        with open(os.path.join(rv.review_dir(self.key), setup["review"]["file"][:-3] + ".json")) as f:
+            data = json.load(f)
+        self.assertNotIn("F2", [x["id"] for x in data["findings"]])
+        self.assertEqual(data["settlements"][0]["folded"][0]["id"], "F2")
+
+    def test_folds_by_title_and_line_text_without_record_id(self):
+        s = {"ours": True, "label": None, "file": "a.php", "text": "x = 1;", "title": "Total ignores the discount",
+             "summary": "", "status": "not fixed", "id": "T1", "folded": [], "raised_again": []}
+        same_text = finding(title="Something else entirely", where={"file": "a.php", "line": 3})
+        same_text["where"]["code_block"] = {"before": [], "lines": ["x = 1;"], "after": []}
+        same_title = finding(title="Total ignores the discount", where={"file": "a.php", "line": 40})
+        other_file = finding(title="Total ignores the discount", where={"file": "b.php", "line": 3})
+        kept = rs.fold_into_threads([same_text, same_title, other_file], [s])
+        self.assertEqual(kept, [other_file])
+        self.assertEqual(len(s["folded"]), 2)
+        theirs = dict(s, ours=False, folded=[])
+        self.assertEqual(len(rs.fold_into_threads([same_title], [theirs])), 1)   # never into someone else's thread
+
+    def test_fixed_thread_raised_again_stays_with_a_note(self):
+        agents = Agents(self)
+        agents.settle = {1: {"status": "fixed", "what_changed": "debit() now locks the wallet row", "missing": ""}}
+        setup, review = self.second_round(agents)
+        self.assertIn("### F2 ·", review)
+        self.assertIn("was settled as fixed this round", review)
+        self.assertIn("raised the same problem again this round as F2", review)
+        self.assertIn("> Thanks, this is fixed: debit() now locks the wallet row", review)
+        self.assertRegex(self.read("RECORD.md"), r"\| F2 \| Major \| TX3 \| [^|]+ \| [^|]+ \| open \| 501 \|")   # raised again, so not marked fixed
+
+    def test_fixed_thread_marks_its_finding_fixed(self):
+        agents = Agents(self)
+        agents.review_findings = [finding(title="Refunds list has no paging", severity="Minor", rule=None,
+                                          where={"line": 4}, whats_wrong="all refunds load at once")]
+        agents.settle = {1: {"status": "fixed", "what_changed": "debit() now locks the wallet row", "missing": ""},
+                         2: {"status": "disputed", "author_point": "x", "holds": False, "answer": "y"}}
+        setup, review = self.second_round(agents)
+        self.assertRegex(self.read("RECORD.md"), r"\| F2 \| Major \| TX3 \| [^|]+ \| [^|]+ \| fixed \| 501 \|")
+        self.assertIn("2 open thread(s) checked: 1 fixed, 1 disputed", review)
+
+    def test_failed_settle_is_incomplete_never_fixed(self):
+        agents = Agents(self)
+        orig = agents.__call__
+
+        def flaky(prompt, *a):
+            if prompt.lstrip().startswith("You are settling"):
+                return {"text": "", "cost": 0.1, "error": True, "model": "sonnet"}
+            return orig(prompt, *a)
+        setup, review = self.second_round(flaky)
+        self.assertIn("**Result:** INCOMPLETE: settling the earlier comment threads failed (2 of 2 not settled)", review)
+        self.assertIn("| T1 | ", review)
+        self.assertIn("| unsettled |", review)
+        self.assertNotIn("| fixed |", review)
+        t1 = review[review.index("### T1 ·"):review.index("### T2 ·")]
+        self.assertNotIn("Verdict:", t1)                         # nothing to approve, nothing will be sent
+        self.assertNotIn("### F2 ·", review)                     # still folded: the open thread is ours, never post twice
+        self.assertIn("Not settled, so nothing will be sent on this thread", t1)
+        self.assertEqual(setup["status"], "reviewed-incomplete")
+
+    def test_unreadable_threads_are_incomplete(self):
+        self.go(Agents(self))
+        self.live_threads = rv.ReviewError("az could not read the comment threads")
+        setup, _ = self.go(Agents(self))
+        review = self.read(setup["review"]["file"])
+        self.assertIn("INCOMPLETE: the earlier comment threads were not settled", review)
+
+    def test_first_run_settles_nothing(self):
+        agents = Agents(self)
+        self.go(agents)
+        self.assertNotIn("settle", [c[0] for c in agents.calls])
 
 
 if __name__ == "__main__":

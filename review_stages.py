@@ -3,6 +3,10 @@
     workboy review run <key>        (re)run the stages on an existing setup; `review start` and `resume` go on into them
 
 Stages, in order (the plan's "workboy review" section):
+0. settle (Sonnet, a rerun only): every open thread on the PR, read live, is fixed, not fixed, partly fixed or disputed.
+   Threads this tool posted get a T label with a Verdict line (an approved one is replied to by `review post`); others'
+   threads are settled for the record only. A new finding matching an open, not-fixed thread of this tool is folded
+   into its settlement instead of being raised again.
 1. change map (Haiku): CHANGES.md, drafted as JSON and rendered by the script, so later corrections apply per entry.
 2. planner (Sonnet): slices of files, each with its rule files and model; the script holds it to 1-4 slices.
 3. mechanical sweep (`offload ask --task review`, Haiku when offload declines or fails): candidates the script checks
@@ -33,9 +37,9 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 PROMPTS = os.path.join(HERE, "prompts", "review")
 
 STAGE_MODELS = {"change-map": "haiku", "planner": "sonnet", "reviewer": "sonnet", "sweep": "haiku",
-                "deep-check": "opus"}   # defaults; models.toml [review] wins
-BUDGET = {"change-map": 1.0, "planner": 1.0, "reviewer": 6.0, "sweep": 0.5, "deep-check": 12.0}
-TIMEOUT = {"change-map": 900, "planner": 600, "reviewer": 2700, "sweep": 900, "deep-check": 3600}
+                "deep-check": "opus", "settle": "sonnet"}   # defaults; models.toml [review] wins
+BUDGET = {"change-map": 1.0, "planner": 1.0, "reviewer": 6.0, "sweep": 0.5, "deep-check": 12.0, "settle": 3.0}
+TIMEOUT = {"change-map": 900, "planner": 600, "reviewer": 2700, "sweep": 900, "deep-check": 3600, "settle": 1500}
 SLICE_MODELS = ("sonnet", "opus")
 MAX_SLICES = 4
 SMALL_PR_LINES = 400            # fewer changed lines than this: always one reviewer
@@ -969,6 +973,214 @@ def split_deep(places, to_rule, flags):
     return [g for g in (g1, g2) if any(g)]
 
 
+# ---------------------------------------------------------------- stage 0: settle the earlier threads (a rerun only)
+
+SETTLE_STATUSES = ("fixed", "not fixed", "partly fixed", "disputed")
+SETTLE_BATCH = 15               # threads per settle agent
+CODE_AROUND = 15                # lines each side of a thread's line, at the PR's latest commit
+SINCE_DIFF_LINES = 200          # cap on the diff of a thread's file since it was posted
+FINDING_STATUS = {"fixed": "fixed", "not fixed": "open", "partly fixed": "open", "disputed": "disputed"}
+
+
+def fetch_threads(setup):
+    """(target, live threads): the PR's source commit and every thread with all its comments, read now. The tests
+    replace this function."""
+    import review_post as rp
+    target = rp.pr_target(setup)
+    return target, rp.read_threads(target)
+
+
+def strip_markers(text):
+    return re.sub(r"<!-- workboy(?:-reply)?:[^>]*-->", "", text or "").strip()
+
+
+def have_commit(wt, sha):
+    return bool(sha) and git_out(wt, "cat-file", "-t", sha).strip() == "commit"
+
+
+def code_around(run, sha, path, line):
+    if not path:
+        return "(a comment on the whole PR, not on a file)"
+    used, text = sha, git_out(run.wt, "show", f"{sha}:{path}")
+    if not text:
+        return f"`{path}` is not in the PR's latest commit (deleted or renamed)."
+    lines = text.splitlines()
+    if isinstance(line, int) and line >= 1:
+        first, last = max(1, line - CODE_AROUND), min(len(lines), line + CODE_AROUND)
+    else:
+        first, last = 1, min(len(lines), 2 * CODE_AROUND)
+    body = "\n".join(f"{n:>5}  {lines[n - 1]}" for n in range(first, last + 1))
+    return f"`{path}` lines {first}-{last} at `{used[:10]}` (the thread's line may have moved since it was posted):\n```\n{body}\n```"
+
+
+def diff_since(run, sha, now, path):
+    """The file's diff from the commit a thread was posted on to now, or None when that commit is unknown here."""
+    if not (path and sha and re.match(r"^[0-9a-f]{6,40}$", str(sha)) and have_commit(run.wt, sha)):
+        return None
+    lines = git_out(run.wt, "diff", sha, now, "--", path).splitlines()
+    if not lines:
+        return "(no change to this file since then)"
+    if len(lines) > SINCE_DIFF_LINES:
+        lines = lines[:SINCE_DIFF_LINES] + [f"... ({len(lines) - SINCE_DIFF_LINES} more lines; read them with git)"]
+    return "```diff\n" + "\n".join(lines) + "\n```"
+
+
+def thread_block(run, ref, e, now):
+    t, post = e["thread"], e["post"] or {}
+    first = t["comments"][0]
+    where = f"`{t['file']}:{t['line']}`" if t.get("file") else "the whole PR"
+    who = "this review tool, in an earlier round" if e["ours"] else "a person on the team"
+    out = [f"### Thread ref {ref}", "", f"Posted by {first.get('author') or 'unknown'} ({who}), on {where}.", "",
+           "Comments, oldest first:", ""]
+    for i, c in enumerate(t["comments"], 1):
+        out.append(f"{i}. **{c.get('author') or 'unknown'}:** " + strip_markers(c.get("text")).replace("\n", "\n   "))
+    out += ["", "The code now:", "", code_around(run, now, t.get("file"), t.get("line")), ""]
+    since = diff_since(run, post.get("sha"), now, t.get("file"))
+    if since:
+        out += [f"How `{t['file']}` changed since the thread was posted (`{post['sha'][:10]}` to now):", "", since]
+    else:
+        out.append("The commit the thread was posted on is not known here, so there is no diff since then; compare with "
+                   "the code above.")
+    return "\n".join(out)
+
+
+def make_settlement(e, a, target, model, stage, sha=None):
+    t, post = e["thread"], e["post"] or {}
+    first = t["comments"][0]
+    a = a if isinstance(a, dict) else {}
+    status = _pick(a.get("status"), SETTLE_STATUSES) if a else None
+    status = status if status in SETTLE_STATUSES else "unsettled"
+    s = {"thread": t["id"], "pr": str(target["id"]), "host": target["host"], "ours": e["ours"],
+         "author": first.get("author") or "", "file": t.get("file"), "line": t.get("line"),
+         "summary": thread_summary(strip_markers(first.get("text"))), "label": post.get("label"),
+         "title": post.get("title"), "text": post.get("text"), "status": status,
+         "reason": norm(a.get("reason")), "what_changed": norm(a.get("what_changed")), "missing": norm(a.get("missing")),
+         "why_it_matters": norm(a.get("why_it_matters")), "author_point": norm(a.get("author_point")),
+         "holds": a.get("holds") if isinstance(a.get("holds"), bool) else None, "answer": norm(a.get("answer")),
+         "replies": max(0, len(t["comments"]) - 1), "folded": [], "raised_again": [],
+         "sha": sha or target.get("sha"),       # the commit it was judged at: post refuses it once the PR moves
+         "written_by": {"model": model, "stage": stage}}
+    gaps = []
+    if status == "unsettled":
+        s["reason"] = "not settled: the step that checks earlier threads gave no answer for it"
+    elif not s["reason"]:
+        gaps.append("reason")
+    if status in ("not fixed", "partly fixed") and not s["missing"]:
+        gaps.append("what is still missing")
+    if status == "fixed" and not (s["what_changed"] or s["reason"]):
+        gaps.append("what changed")
+    if status == "disputed" and (s["holds"] is None or not s["answer"]):
+        gaps.append("whether the author's argument holds, and the answer to them")
+    if gaps:
+        s["incomplete"] = gaps
+    return s
+
+
+def sync_threads(setup, live):
+    """setup.json's thread list takes the live statuses and reply counts, and gains threads posted since."""
+    threads = setup.setdefault("threads", [])
+    have = {str(t.get("id")): t for t in threads}
+    for t in live:
+        first = t["comments"][0] if t["comments"] else {}
+        rec = have.get(t["id"])
+        if rec is None:
+            rec = {"id": t["id"], "author": first.get("author"), "file": "/" + t["file"] if t.get("file") else None,
+                   "line": t.get("line"), "text": (first.get("text") or "").strip(), "system": t.get("system", False)}
+            threads.append(rec)
+        rec["status"], rec["replies"] = t["status"], max(0, len(t["comments"]) - 1)
+
+
+def settle_threads(run, record):
+    """On a rerun (RECORD.md exists, or posted.json holds posts): every open thread on the PR, read live, settled as
+    fixed, not fixed, partly fixed or disputed by a Sonnet agent. Returns {"settlements", "ran", "failed"}; each
+    settlement gets a T label. A failed agent leaves its threads "unsettled" and the review INCOMPLETE."""
+    import review_post as rp
+    out = {"settlements": [], "ran": False, "failed": False}
+    posted = rp.load_json(rp.posted_path(run.dir), {"posts": []})
+    if not (record.get("exists") or posted.get("posts")):
+        return out
+    run.phase("settling the earlier comment threads")
+    try:
+        target, live = fetch_threads(run.setup)
+    except Exception as e:
+        run.warn(f"the PR's comment threads could not be read ({e}); no earlier thread is settled")
+        run.fail("the earlier comment threads were not settled (the PR's threads could not be read)")
+        out["failed"] = True
+        return out
+    sync_threads(run.setup, live)
+    open_ = [t for t in live if t.get("open") and not t.get("system") and not t.get("deleted") and t.get("comments")]
+    if not open_:
+        return out
+    out["ran"] = True
+    by_post = {str(p.get("thread")): p for p in posted.get("posts") or [] if str(p.get("pr")) == str(target["id"])}
+    entries = [{"thread": t, "ours": rp.ours(target, t, posted)[0], "post": by_post.get(t["id"])} for t in open_]
+    entries.sort(key=lambda e: not e["ours"])           # this tool's threads first: those are the ones it can answer
+    now = target["sha"] if have_commit(run.wt, target["sha"]) else run.head
+    if now != target["sha"]:
+        run.warn(f"the PR's latest commit {target['sha'][:10]} is not in the review worktree; earlier threads were "
+                 f"settled against the reviewed commit {run.head[:10]} (run `workboy review resume` to fetch it)")
+    model, effort = model_for("settle")
+    batches = [entries[i:i + SETTLE_BATCH] for i in range(0, len(entries), SETTLE_BATCH)]
+    for bi, batch in enumerate(batches):
+        label = "settle threads" + (f" ({bi + 1} of {len(batches)})" if len(batches) > 1 else "")
+        prompt = prompt_text("settle", sha=now, spec=spec_block(run.setup),
+                             threads="\n\n".join(thread_block(run, i + 1, e, now) for i, e in enumerate(batch)))
+        res = run.ask("settle", label, prompt, model, effort)
+        data = extract_json(res["text"]) if not res.get("error") else None
+        answers = {}
+        if isinstance(data, dict) and isinstance(data.get("settlements"), list):
+            for a in data["settlements"]:
+                if isinstance(a, dict) and isinstance(a.get("ref"), int) and not isinstance(a.get("ref"), bool):
+                    answers.setdefault(a["ref"], a)
+        else:
+            run.warn(f"the {label} step gave no usable answer; {len(batch)} earlier thread(s) are not settled")
+        for i, e in enumerate(batch):
+            out["settlements"].append(make_settlement(e, answers.get(i + 1), target, res.get("model") or model, label, now))
+    for i, s in enumerate(out["settlements"], 1):
+        s["id"] = f"T{i}"
+    left = [s for s in out["settlements"] if s["status"] == "unsettled"]
+    if left:
+        out["failed"] = True
+        run.fail(f"settling the earlier comment threads failed ({len(left)} of {len(out['settlements'])} not settled)")
+    return out
+
+
+def thread_match(f, s):
+    """True when a new finding is the problem this tool's earlier thread raised: the same record id, or the same file
+    with the same lines of code or a close title."""
+    import review_post as rp
+    w = f.get("where") or {}
+    if s.get("label") and f.get("id") == s["label"]:
+        return True
+    if not s.get("file") or w.get("file") != s["file"]:
+        return False
+    text = rp.block_text(w.get("code_block")) if isinstance(w.get("code_block"), dict) else (w.get("code_line") or "")
+    if (s.get("text") or "").strip() and text.strip() == s["text"].strip():
+        return True
+    title = s.get("title") or re.sub(r"^(Critical|Major|Minor)(\s*·\s*\S+)?\s+", "", s.get("summary") or "")
+    return similar(f.get("title"), title) >= 0.6
+
+
+def fold_into_threads(findings, settlements):
+    """A new finding matching an open, not-fixed thread this tool posted is not a new finding: it goes into that
+    thread's settlement (`folded`), so it is never posted twice. One matching a thread settled as fixed stays, with a
+    note, and the settlement lists it under `raised_again` (after numbering)."""
+    kept = []
+    for f in findings:
+        s = next((x for x in settlements if x.get("ours") and thread_match(f, x)), None)
+        if s is None:
+            kept.append(f)
+        elif s["status"] == "fixed":
+            kept.append(dict(f, raised_again_of=s["id"],
+                             note=((f.get("note") + "; ") if f.get("note") else "")
+                             + f"an earlier thread on this problem ({s['id']} in this file) was settled as fixed this round"))
+        else:
+            w = f.get("where") or {}
+            s["folded"].append({"id": f.get("id"), "title": f.get("title"), "severity": f.get("severity"),
+                                "where": f"{w.get('file')}:{w.get('line')}"})
+    return kept
+
+
 # ---------------------------------------------------------------- stage 6: merge (script only)
 
 SEV_RANK = {s: i for i, s in enumerate(SEVERITIES)}
@@ -1232,7 +1444,7 @@ def thread_summary(text, limit=110):
     return s or "(empty comment)"
 
 
-def write_record(run, record, findings, outcome, review_name):
+def write_record(run, record, findings, outcome, review_name, settlements=()):
     s, path = run.setup, os.path.join(run.dir, "RECORD.md")
     pr = s.get("pr") or {}
     head7 = (s["shas"].get("feature") or run.head)[:10]
@@ -1249,6 +1461,15 @@ def write_record(run, record, findings, outcome, review_name):
                          "where": f"{w.get('file')}:{w.get('line')}", "title": f.get("title"), "status": f.get("status", "open"),
                          "thread": old.get("thread") or "—", "found_by": ", ".join(f.get("found_by", [])),
                          "last_checked": head7}
+    raised = {f["id"] for f in findings}
+    for x in settlements:            # a finding this tool posted takes its thread's settlement, unless raised again
+        st = FINDING_STATUS.get(x.get("status"))
+        if x.get("ours") and x.get("label") in rows and st:
+            row = rows[x["label"]]
+            row = dict(row, thread=row.get("thread") if row.get("thread") not in (None, "", "—") else x["thread"])
+            if x["label"] not in raised:     # raised again this round: the ledger match already set its status
+                row = dict(row, status=st, last_checked=head7)
+            rows[x["label"]] = row
     def fkey(i):
         m = re.match(r"^F(\d+)$", i)
         return (0, int(m.group(1))) if m else (1, i)
@@ -1275,12 +1496,18 @@ def write_record(run, record, findings, outcome, review_name):
             "Azure DevOps does not show thread ids, so each is listed with what its first comment says.", "",
             "| PR | Thread | What the comment says | File and line | Author | Status |", "|---|---|---|---|---|---|"]
     trows = [r for r in record["threads"] if str(r.get("pr")) != str(pr.get("id"))]
+    settled = {str(x["thread"]): x for x in settlements if x.get("status") in FINDING_STATUS}
+    today = datetime.date.today().isoformat()
     for t in s.get("threads") or []:
         if t.get("system"):
             continue
         where = f"{(t.get('file') or '').lstrip('/')}:{t.get('line')}" if t.get("file") else "the whole PR"
+        status = str(t.get("status") or "")
+        x = settled.get(str(t.get("id")))
+        if x:
+            status += f"; settled {today}: {x['status']}" + ("" if x.get("ours") else " (for the record only)")
         trows.append({"pr": str(pr.get("id")), "thread": str(t.get("id")), "what the comment says": thread_summary(t.get("text")),
-                      "file and line": where, "author": t.get("author") or "", "status": t.get("status") or ""})
+                      "file and line": where, "author": t.get("author") or "", "status": status})
     out += [f"| {cell(r.get('pr'))} | {cell(r.get('thread'))} | {cell(r.get('what the comment says'))} | {cell(r.get('file and line'))} | "
             f"{cell(r.get('author'))} | {cell(r.get('status'))} |" for r in trows]
     if not trows:
@@ -1344,6 +1571,63 @@ def render_finding(f):
     return "\n".join(out)
 
 
+def settle_words(settlements):
+    counts = {}
+    for x in settlements:
+        counts[x["status"]] = counts.get(x["status"], 0) + 1
+    return f"{len(settlements)} open thread(s) checked: " + ", ".join(
+        f"{counts[k]} {k}" for k in SETTLE_STATUSES + ("unsettled",) if k in counts)
+
+
+def render_settlements(settlements):
+    import review_post as rp
+    out = ["", "## Earlier comment threads", "",
+           "The PR's open comment threads, checked against the PR's latest commit before the new review. T1, T2 and so on "
+           "name them in this file only. Threads this tool posted end with a Verdict line: approve one and `workboy "
+           "review post` replies on the thread with the text shown (and marks it fixed when it is fixed). Threads other "
+           "people posted are settled for the record only; this tool never replies to them or resolves them.", "",
+           "| Thread | What the comment says | File and line | Who posted it | Settlement |", "|---|---|---|---|---|"]
+    for x in settlements:
+        where = f"{x['file']}:{x['line']}" if x.get("file") else "the whole PR"
+        who = f"{x.get('author')} (this tool)" if x.get("ours") else x.get("author")
+        out.append(f"| {x['id']} | {cell(x.get('summary'))} | {cell(where)} | {cell(who)} | {cell(x['status'])} |")
+    out.append("")
+    for x in settlements:
+        where = f"`{x['file']}:{x['line']}`" if x.get("file") else "the whole PR"
+        who = f"{x.get('author')}, through this tool" if x.get("ours") else f"{x.get('author')} (not this tool)"
+        out += [f"### {x['id']} · {x['status']} · {x.get('summary')}", "",
+                f"**Thread:** on {where}, posted by {who}; thread {x['thread']} on PR {x['pr']}, {x.get('replies', 0)} "
+                "repl" + ("y" if x.get("replies") == 1 else "ies") + " so far.", ""]
+        if x.get("incomplete"):
+            out += [f"> **Incomplete:** the settlement left out: {', '.join(x['incomplete'])}.", ""]
+        out += [f"**Why:** {x.get('reason') or 'not stated'}", ""]
+        if x.get("what_changed"):
+            out += [f"**What changed:** {x['what_changed']}", ""]
+        if x.get("missing"):
+            out += [f"**Still missing:** {x['missing']}" + (f" {x['why_it_matters']}" if x.get("why_it_matters") else ""), ""]
+        if x["status"] == "disputed":
+            holds = {True: "yes, the concern can be dropped", False: "no, the concern stands"}.get(x.get("holds"), "not said")
+            out += [f"**The author's point:** {x.get('author_point') or 'not stated'}", f"**Does it hold:** {holds}", ""]
+        if x.get("folded"):
+            out += ["**Raised again this round, kept here instead of as a new finding** (so it is not posted twice):", ""]
+            out += [f"- {f_.get('severity')}: {cell(f_.get('title'))} at `{f_.get('where')}`" for f_ in x["folded"]]
+            out.append("")
+        if x.get("raised_again"):
+            out += [f"> **Check:** a reviewer raised the same problem again this round as {', '.join(x['raised_again'])}, "
+                    "though this thread looks fixed. Read that finding before approving the reply below.", ""]
+        if x.get("ours") and x["status"] in SETTLE_STATUSES:
+            then = "then the thread is marked fixed" if x["status"] == "fixed" else "the thread stays open"
+            out += [f"**Reply that will be posted** ({then}):", ""]
+            out += ["> " + ln if ln else ">" for ln in rp.reply_text(x).split("\n")]
+            out += ["", "Verdict: approve | reject · reason:", ""]
+        elif x.get("ours"):
+            out += ["Not settled, so nothing will be sent on this thread. Run the review again to settle it.", ""]
+        else:
+            out += ["Settled for the record only: someone else posted this thread, so this tool never replies to it or "
+                    "resolves it.", ""]
+    return out
+
+
 def outcome_words(findings):
     if not findings:
         return "no findings"
@@ -1381,8 +1665,14 @@ def render_review(run, name, findings, ctx):
            f"> - **Cost:** ${s.get('cost_usd', 0):.2f} for the whole review so far.",
            "> - **Next step:** read each finding and fill in its `Verdict:` line (approve or reject, with a reason). "
            "Only approved findings will be posted to the PR."]
+    settlements = ctx.get("settlements") or []
+    if settlements:
+        out.append(f"> - **Earlier threads:** {settle_words(settlements)}. Approve a settlement of a thread this tool "
+                   "posted to have `workboy review post` reply on it (and resolve it when fixed).")
     for w_ in warns:
         out.append(f"> - **Warning:** {w_}")
+    if settlements:
+        out += render_settlements(settlements)
     out += ["", "## Summary", ""]
     if findings:
         out += ["| Finding | Title | Severity | How likely | Where it came from |", "|---|---|---|---|---|"]
@@ -1451,6 +1741,10 @@ def _run(run):
     record_path = os.path.join(run.dir, "RECORD.md")
     record = read_record(record_path)
 
+    settled = settle_threads(run, record)
+    settlements = settled["settlements"]
+    rv.save_setup(s)
+
     cmap = change_map(run)
     changes_md = render_changes(s, cmap)
     runstatus_write_text(os.path.join(run.dir, "CHANGES.md"), changes_md)
@@ -1490,7 +1784,12 @@ def _run(run):
     cache = {}
     merged = [decide_origin(run, f, cache) for f in merged]
     add_code_lines(run, merged)
+    merged = fold_into_threads(merged, settlements)
     number(merged, record)
+    for f in merged:
+        for x in settlements:
+            if f.get("raised_again_of") == x["id"]:
+                x["raised_again"].append(f["id"])
     merged.sort(key=lambda f: sort_key(f) + (int(f["id"][1:]) if f["id"][1:].isdigit() else 0,))
 
     run.phase("writing the review files")
@@ -1501,17 +1800,19 @@ def _run(run):
     rulings = {x["id"]: x for r in results for x in r["sweep"] if x.get("id")}
     mechanical = [dict(c, note=rulings[c["id"]].get("note")) for c in candidates
                   if norm(rulings.get(c["id"], {}).get("ruling")).lower().startswith("confirm")]
-    raised = {f["id"] for f in merged}
+    raised = {f["id"] for f in merged} | {x["label"] for x in settlements if x.get("label")}
     ctx = {"warnings": list(dict.fromkeys(s["warnings"] + run.warnings)), "who": who, "failures": run.failures, "mechanical": mechanical, "rejected": rejected,
            "dropped": dropped, "not_verified": [x for r in results for x in r["not_verified"]] + deep["not_verified"],
-           "not_raised": [r for r in record["findings"] if r["status"] in ("open", "regressed") and r["id"] not in raised]}
+           "not_raised": [r for r in record["findings"] if r["status"] in ("open", "regressed") and r["id"] not in raised],
+           "settlements": settlements, "settle_ran": settled["ran"]}
     name = review_name(run.dir)
     text = render_review(run, name, merged, ctx)
     runstatus_write_text(os.path.join(run.dir, name), text)
     with open(os.path.join(run.dir, name[:-3] + ".json"), "w") as f:
         json.dump({"key": s["key"], "pr": s.get("pr"), "reviewed_through": s["shas"].get("feature"), "head": run.head,
-                   "base": run.base, "findings": merged, "rejected": rejected, "mechanical": mechanical}, f, indent=2)
-    write_record(run, record, merged, result_words(merged, run.failures), name)
+                   "base": run.base, "findings": merged, "rejected": rejected, "mechanical": mechanical,
+                   "settlements": settlements}, f, indent=2)
+    write_record(run, record, merged, result_words(merged, run.failures), name, settlements)
     s["review"] = {"file": name, "findings": len(merged), "date": datetime.date.today().isoformat(),
                    "failures": list(run.failures)}
     s["park_reason"] = incomplete_words(run.failures)

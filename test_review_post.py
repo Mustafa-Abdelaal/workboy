@@ -275,7 +275,7 @@ SRC_FILE = "\n".join(["<?php", "class WalletService {", "  // moved down", "    
 OTHER = "\n".join(f"line {i}" for i in range(1, 30)) + "\n"
 
 
-class Post(Folder):
+class PostBase(Folder):
     """`review post` with az and git mocked: one Azure PR, the source commit holding the wallet line at line 4."""
 
     def setUp(self):
@@ -357,6 +357,8 @@ class Post(Folder):
             rc = rp.cmd_post(args, None, ask=lambda n, pr, o: answer == "yes", out=out, interactive=True)
         return rc, out.getvalue(), off
 
+
+class Post(PostBase):
     def test_dry_run_posts_nothing(self):
         rc, out, off = self.post(dry=True)
         self.assertEqual(rc, 0)
@@ -465,6 +467,374 @@ class Post(Folder):
         rc = rp.cmd_post(mock.Mock(key=self.KEY, date=None, dry_run=False, repost=[]), None, out=out, interactive=False)
         self.assertEqual((rc, self.posts), (1, []))
         self.assertIn("not asking without a terminal", out.getvalue())
+
+
+MARK = "<!-- workboy:0123456789abcdef -->"
+MARKS = {601: "<!-- workboy:aaaa000000000601 -->", 602: "<!-- workboy:aaaa000000000602 -->"}
+
+
+def az_thread(tid, author, text, status="active", line=10, replies=()):
+    comments = [{"id": 1, "author": {"displayName": author, "id": f"acct-{author}"}, "content": text, "commentType": "text"}]
+    comments += [{"id": i + 2, "author": {"displayName": a, "id": f"acct-{a}"}, "content": t, "commentType": "text"}
+                 for i, (a, t) in enumerate(replies)]
+    return {"id": tid, "status": status, "threadContext": {"filePath": "/app/Services/WalletService.php",
+                                                           "rightFileStart": {"line": line, "offset": 1}},
+            "comments": comments}
+
+
+def settlement(tid, label, ours, status, sha="srcsha", **answer):
+    live = rp.azure_live(az_thread(tid, "Owner" if ours else "Rev R",
+                                   (f"**Major · TX3** Thread {tid} problem\n\n{MARKS.get(tid, MARK)}" if ours else f"Question {tid}?")))
+    a = {"status": status, "reason": f"reason {tid}", "what_changed": "debit() now locks the wallet row",
+         "missing": "the refund path still writes without a lock", "why_it_matters": "a pharmacy can end below zero"}
+    a.update(answer)
+    s = rs.make_settlement({"thread": live, "post": {}, "ours": ours}, a, {"id": "77", "host": "azure", "sha": sha},
+                           "sonnet", "settle threads")
+    s["id"] = label
+    return s
+
+
+class Replies(PostBase):
+    """`review post` with approved settlements: 601 and 602 are this tool's threads, 603 is Rev R's, 604 is this tool's
+    but carries no marker (listed in posted.json)."""
+
+    def setUp(self):
+        super().setUp()
+        self.threads = {
+            601: az_thread(601, "Owner", f"**Major · TX3** Thread 601 problem\n\n{MARKS[601]}"),
+            602: az_thread(602, "Owner", f"**Major · TX3** Thread 602 problem\n\n{MARKS[602]}",
+                           replies=[("Author A", "I disagree")]),
+            603: az_thread(603, "Rev R", "Question 603?"),
+            604: az_thread(604, "Owner", "Old comment posted before the marker existed"),
+        }
+        self.writes = []
+        self.gets = []
+        record = self.text("RECORD.md").replace(
+            "| — | — | no comment threads yet | — | — | — |",
+            "| 77 | 601 | Thread 601 problem | app/Services/WalletService.php:10 | Owner via workboy | active |\n"
+            "| 77 | 602 | Thread 602 problem | app/Services/WalletService.php:10 | Owner via workboy | active |\n"
+            "| 77 | 603 | Question 603? | app/Services/WalletService.php:10 | Rev R | active |")
+        with open(os.path.join(self.dir, "RECORD.md"), "w") as f:
+            f.write(record)
+        # posted.json knows 601 and 602 by their markers' fingerprints only (as after a recovery by marker)
+        with open(rp.posted_path(self.dir), "w") as f:
+            json.dump({"posts": [{"pr": "77", "host": "azure", "fingerprint": "aaaa000000000601", "author_id": "acct-Owner"},
+                                 {"pr": "77", "host": "azure", "fingerprint": "aaaa000000000602"}]}, f)
+
+    def write_settled(self, settlements, verdicts, findings=(), name="REVIEW-2026-12-11.md"):
+        md = "# Review\n" + "\n".join(rs.render_settlements(settlements)) + "\n## Findings\n\n" + \
+             "\n".join(rs.render_finding(f) for f in findings)
+        for label, line in verdicts.items():
+            head, _, tail = md.partition(f"### {label} ·")
+            md = head + f"### {label} ·" + tail.replace(TEMPLATE, line, 1)
+        with open(os.path.join(self.dir, name), "w") as f:
+            f.write(md)
+        with open(os.path.join(self.dir, name[:-3] + ".json"), "w") as f:
+            json.dump({"key": self.KEY, "head": "headsha", "findings": list(findings), "settlements": settlements}, f)
+
+    def az(self, args, what):
+        if args[:3] == ["repos", "pr", "show"]:
+            return super().az(args, what)
+        tid = next((int(a.split("=", 1)[1]) for a in args if a.startswith("threadId=")), None)
+        if "--http-method" not in args:
+            self.gets.append(args)
+            if tid is not None:
+                return json.loads(json.dumps(self.threads.get(tid) or {}))
+            return {"value": list(self.threads.values())}
+        with open(args[args.index("--in-file") + 1]) as f:
+            body = json.load(f)
+        self.writes.append((args, body))
+        resource = args[args.index("--resource") + 1]
+        method = args[args.index("--http-method") + 1]
+        if resource == "pullRequestThreadComments":
+            t = self.threads[tid]
+            t["comments"].append({"id": len(t["comments"]) + 1, "author": {"displayName": "Owner"},
+                                  "content": body["content"], "commentType": "text"})
+            return {"id": len(t["comments"])}
+        if method == "PATCH":
+            self.threads[tid]["status"] = "fixed"
+            return self.threads[tid]
+        self.next_id += 1                    # a new thread
+        self.threads[self.next_id] = {"id": self.next_id, "status": "active", "comments": [
+            {"id": 1, "author": {"displayName": "Owner Name"}, "content": body["comments"][0]["content"]}]}
+        return {"id": self.next_id, "comments": [{"id": 1, "author": {"displayName": "Owner Name"}}]}
+
+    def target(self):
+        return rp.pr_target(self.setup)
+
+    def writes_on(self, tid):
+        return [(a[a.index("--resource") + 1], a[a.index("--http-method") + 1], b) for a, b in self.writes
+                if f"threadId={tid}" in a]
+
+    def standard(self, **verdicts):
+        sets = [settlement(601, "T1", True, "fixed"), settlement(602, "T2", True, "not fixed"),
+                settlement(603, "T3", False, "not fixed")]
+        v = {"T1": "Verdict: approve · reason: ok", "T2": "Verdict: approve · reason: ok"}
+        v.update(verdicts)
+        self.write_settled(sets, v, [finding("F1")], )
+        return sets
+
+    # the guard
+
+    def test_guard_refuses_others_thread_and_reads_it_live(self):
+        target = self.target()
+        body = "hello\n\n" + rp.reply_marker("603", "2026-12-11")
+        for action, b in (("reply", body), ("resolve", None)):
+            with self.assertRaises(rp.NotOurThread):
+                rp.thread_action(target, "603", action, {"posts": []}, b)
+        self.assertEqual(self.writes, [])
+        get = self.gets[-1]
+        self.assertIn("threadId=603", get)
+        self.assertLess(get.index("threadId=603"), get.index("--api-version"))
+        # someone else's thread listed in posted.json for another PR is still refused
+        with self.assertRaises(rp.NotOurThread):
+            rp.thread_action(target, "603", "resolve", {"posts": [{"pr": "78", "thread": "603"}]})
+        self.assertEqual(self.writes, [])
+
+    def test_guard_accepts_posted_json_without_marker(self):
+        target = self.target()
+        r = rp.thread_action(target, "604", "reply", {"posts": [{"pr": "77", "thread": "604"}]},
+                             "ok\n\n" + rp.reply_marker("604", "2026-12-11"))
+        self.assertEqual(r, "done")
+        self.assertEqual([(r_, m) for r_, m, _ in self.writes_on(604)], [("pullRequestThreadComments", "POST")])
+
+    def test_reply_without_marker_is_refused(self):
+        with self.assertRaises(rp.PostError):
+            rp.thread_action(self.target(), "601", "reply", {"posts": []}, "no marker here")
+        self.assertEqual(self.writes, [])
+
+    def test_forged_ours_in_json_is_refused_at_send_time(self):
+        forged = settlement(603, "T3", False, "fixed")
+        forged["ours"] = True                    # the json claims this tool posted Rev R's thread
+        self.write_settled([forged], {"T3": "Verdict: approve · reason: ok"})
+        rc, out, _ = self.post()
+        self.assertEqual(rc, 1)
+        self.assertIn("T3: refused to reply on thread 603", out)
+        self.assertEqual(self.writes_on(603), [])
+        self.assertEqual(self.threads[603]["status"], "active")
+        self.assertEqual(rp.load_json(rp.posted_path(self.dir), {}).get("replies") or [], [])
+
+    def test_pasted_marker_is_refused(self):
+        # Rev R pasted a workboy marker into their own comment: unknown fingerprint, not this tool's account
+        self.threads[605] = az_thread(605, "Rev R", "Please look\n\n<!-- workboy:fedcba9876543210 -->")
+        posted = rp.load_json(rp.posted_path(self.dir), {})
+        with self.assertRaises(rp.NotOurThread) as e:
+            rp.thread_action(self.target(), "605", "resolve", posted)
+        self.assertIn("carries a workboy marker, but posted.json has no record of it", str(e.exception))
+        forged = settlement(605, "T5", True, "fixed")
+        self.write_settled([forged], {"T5": "Verdict: approve · reason: ok"})
+        rc, out, _ = self.post()
+        self.assertEqual(rc, 1)
+        self.assertIn("T5: refused to reply on thread 605", out)
+        self.assertEqual(self.writes_on(605), [])
+        # the settle stage's split uses the same check
+        live = rp.azure_live(self.threads[605])
+        self.assertFalse(rp.ours({"id": "77", "host": "azure"}, live, posted)[0])
+
+    def test_marker_by_this_tools_account_counts(self):
+        self.threads[606] = az_thread(606, "Owner", "Older comment\n\n<!-- workboy:bbbb000000000606 -->")
+        posted = rp.load_json(rp.posted_path(self.dir), {})
+        live = rp.azure_live(self.threads[606])
+        self.assertTrue(rp.ours({"id": "77", "host": "azure"}, live, posted)[0])
+        self.assertFalse(rp.ours({"id": "77", "host": "azure"}, live, {"posts": []})[0])
+
+    def test_post_stores_author_id(self):
+        self.standard(F1="Verdict: approve · reason: real", T1=TEMPLATE, T2=TEMPLATE)
+        real = self.az
+
+        def with_id(args, what):
+            res = real(args, what)
+            if "--http-method" in args and "pullRequestThreads" in args and "POST" in args:
+                res["comments"][0]["author"]["id"] = "acct-Owner Name"
+            return res
+        with mock.patch.object(rv, "az_json", side_effect=with_id):
+            rc, out, _ = self.post()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.load("posted.json")["posts"][-1]["author_id"], "acct-Owner Name")
+
+    def test_two_reviews_one_day(self):
+        # morning: 602 not fixed, replied
+        self.write_settled([settlement(602, "T1", True, "not fixed")], {"T1": "Verdict: approve · reason: ok"})
+        rc, out, _ = self.post()
+        self.assertEqual(rc, 0, out)
+        # afternoon, same day: the author fixed it; the new review's reply is sent, then the thread resolved
+        self.write_settled([settlement(602, "T1", True, "fixed")], {"T1": "Verdict: approve · reason: ok"},
+                           name="REVIEW-2026-12-11-2.md")
+        rc, out, _ = self.post()
+        self.assertEqual(rc, 0, out)
+        w = self.writes_on(602)
+        self.assertEqual([(r, m) for r, m, _ in w], [("pullRequestThreadComments", "POST"),
+                                                     ("pullRequestThreadComments", "POST"), ("pullRequestThreads", "PATCH")])
+        self.assertIn("<!-- workboy-reply:602:REVIEW-2026-12-11 -->", w[0][2]["content"])
+        self.assertTrue(w[1][2]["content"].startswith("Thanks, this is fixed"))
+        self.assertIn("<!-- workboy-reply:602:REVIEW-2026-12-11-2 -->", w[1][2]["content"])
+        self.assertEqual([r["review"] for r in self.load("posted.json")["replies"]],
+                         ["REVIEW-2026-12-11.md", "REVIEW-2026-12-11-2.md"])
+        # a partly-fixed third round that day is sent too, not skipped as "already replied"
+        self.write_settled([settlement(602, "T1", True, "partly fixed")], {"T1": "Verdict: approve · reason: ok"},
+                           name="REVIEW-2026-12-11-3.md")
+        self.threads[602]["status"] = "active"
+        rc, out, _ = self.post()
+        self.assertTrue(self.writes_on(602)[-1][2]["content"].startswith("Thanks, this is partly fixed"))
+
+    def test_old_date_only_marker_still_dedupes_first_review_only(self):
+        self.threads[602]["comments"].append({"id": 9, "author": {"displayName": "Owner"},
+                                              "content": "old\n\n<!-- workboy-reply:602:2026-12-11 -->"})
+        self.write_settled([settlement(602, "T1", True, "partly fixed")], {"T1": "Verdict: approve · reason: ok"},
+                           name="REVIEW-2026-12-11-2.md")
+        self.post()
+        self.assertEqual(len(self.writes_on(602)), 1)          # the -2 review never wrote a date-only marker
+
+    def test_settled_at_an_older_commit_is_not_sent(self):
+        for status in ("not fixed", "fixed"):                   # a fix pushed since, or a fix reverted since
+            self.write_settled([settlement(602, "T1", True, status, sha="oldsha")], {"T1": "Verdict: approve · reason: ok"})
+            rc, out, _ = self.post()
+            self.assertEqual(self.writes_on(602), [])
+            self.assertIn("the PR moved since this was settled; run the review again", out)
+        s = settlement(602, "T1", True, "fixed")
+        s.pop("sha")
+        self.write_settled([s], {"T1": "Verdict: approve · reason: ok"})
+        rc, out, _ = self.post()
+        self.assertEqual(self.writes_on(602), [])
+        self.assertIn("settled at commit unknown", out)
+
+    def test_others_settlement_never_planned(self):
+        sets = [settlement(603, "T3", False, "fixed")]
+        items, skipped = rp.plan_replies("REVIEW-2026-12-11.md", {"T3": sets[0]},
+                                         {"T3": {"verdict": "approve"}}, {"id": "77"}, {"posts": []})
+        self.assertEqual(items, [])
+        self.assertIn("was posted by Rev R, not this tool; never replied to", skipped[0])
+        self.assertNotIn("T3", rp.settlements_of({"settlements": sets}))   # no Verdict asked of others' threads
+
+    # sending
+
+    def test_replies_then_resolves_only_fixed(self):
+        self.standard()
+        rc, out, _ = self.post()
+        self.assertEqual(rc, 0, out)
+        t1 = self.writes_on(601)
+        self.assertEqual([(r, m) for r, m, _ in t1], [("pullRequestThreadComments", "POST"), ("pullRequestThreads", "PATCH")])
+        reply = t1[0][2]
+        self.assertEqual((reply["parentCommentId"], reply["commentType"]), (1, 1))
+        self.assertTrue(reply["content"].startswith("Thanks, this is fixed: debit() now locks the wallet row"))
+        self.assertIn("<!-- workboy-reply:601:REVIEW-2026-12-11 -->", reply["content"])
+        self.assertEqual(t1[1][2], {"status": 2})
+        patch = next(a for a, b in self.writes if "PATCH" in a)
+        self.assertEqual(patch[:6], ["devops", "invoke", "--area", "git", "--resource", "pullRequestThreads"])
+        self.assertLess(patch.index("threadId=601"), patch.index("--api-version"))
+        self.assertIn("pullRequestId=77", patch)
+        t2 = self.writes_on(602)
+        self.assertEqual([(r, m) for r, m, _ in t2], [("pullRequestThreadComments", "POST")])   # not fixed: reply only
+        self.assertTrue(t2[0][2]["content"].startswith("This is not fixed yet. Still missing: the refund path"))
+        self.assertIn("Why it matters: a pharmacy can end below zero", t2[0][2]["content"])
+        self.assertEqual(self.writes_on(603), [])
+        self.assertEqual(self.threads[602]["status"], "active")
+        replies = self.load("posted.json")["replies"]
+        self.assertEqual([(r["label"], r["thread"], r["status"], r["resolved"]) for r in replies],
+                         [("T1", "601", "fixed", True), ("T2", "602", "not fixed", False)])
+        record = self.text("RECORD.md")
+        self.assertIn("| 77 | 601 | Thread 601 problem | app/Services/WalletService.php:10 | Owner via workboy | fixed, replied: fixed (2026-12-11) |", record)
+        self.assertIn("active, replied: not fixed (2026-12-11) |", record)
+        self.assertIn("| 77 | 603 | Question 603? | app/Services/WalletService.php:10 | Rev R | active |", record)
+        # never twice
+        before = len(self.writes)
+        rc, out, _ = self.post()
+        self.assertEqual(len(self.writes), before)
+        self.assertIn("T1: already replied on thread 601", out)
+
+    def test_marker_on_thread_dedupes_without_posted_json(self):
+        self.standard()
+        self.threads[602]["comments"].append({"id": 9, "author": {"displayName": "Owner"},
+                                              "content": "earlier\n\n<!-- workboy-reply:602:2026-12-11 -->"})
+        rc, out, _ = self.post()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.writes_on(602), [])
+        self.assertIn("already replied (its hidden marker is on the thread)", out)
+
+    def test_resolve_left_after_failed_patch(self):
+        self.standard(T2=TEMPLATE)
+        real = self.az
+
+        def flaky(args, what):
+            if "PATCH" in args:
+                raise rv.ReviewError("boom")
+            return real(args, what)
+        with mock.patch.object(rv, "az_json", side_effect=flaky):
+            rc, out, _ = self.post()
+        self.assertEqual(rc, 1)
+        self.assertIn("replying on thread 601 (T1) failed: boom", out)
+        rc, out, _ = self.post()                 # the reply is found by its marker, only the resolve is sent
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([(r, m) for r, m, _ in self.writes_on(601)],
+                         [("pullRequestThreadComments", "POST"), ("pullRequestThreads", "PATCH")])
+
+    def test_dry_run_previews_replies_with_comments(self):
+        self.standard(F1="Verdict: approve · reason: real")
+        rc, out, _ = self.post(dry=True)
+        self.assertEqual((rc, self.writes), (0, []))
+        self.assertIn("--- comment 1 of 1 (F1)", out)
+        self.assertIn("--- reply 1 of 2 (T1) on app/Services/WalletService.php:10", out)
+        self.assertIn("it will be marked fixed (resolved) after the reply", out)
+        self.assertIn("--- reply 2 of 2 (T2)", out)
+        self.assertIn("1 comment(s) and 2 reply(ies) on earlier threads to post", out)
+        self.assertLess(out.index("--- comment 1"), out.index("--- reply 1"))
+
+    def test_pr_moved_sends_no_replies(self):
+        self.standard()
+        self.shas = ["srcsha", "newsha"]
+        rc, out, _ = self.post()
+        self.assertEqual((rc, self.writes), (1, []))
+        self.assertIn("the PR moved from commit srcsha", out)
+
+    def test_rejected_settlement_adds_evidence_once(self):
+        self.standard(T1="Verdict: reject · reason: the lock is in the controller", T2=TEMPLATE)
+        calls = 0
+        for _ in range(2):
+            rc, out, off = self.post()
+            calls += off.call_count
+            if off.call_count:
+                cmd = off.call_args[0][0]
+                self.assertIn("pr-review", cmd)
+                self.assertIn("sonnet", " ".join(cmd))
+        self.assertEqual(calls, 1)
+        self.assertEqual(self.writes_on(601), [])
+
+    def test_reply_texts(self):
+        self.assertEqual(rp.reply_text({"status": "fixed", "what_changed": "x now locks"}), "Thanks, this is fixed: x now locks")
+        self.assertEqual(rp.reply_text({"status": "partly fixed", "what_changed": "a", "missing": "b", "why_it_matters": "c"}),
+                         "Thanks, this is partly fixed: a\n\nStill missing: b\n\nWhy it matters: c")
+        self.assertTrue(rp.reply_text({"status": "disputed", "holds": True, "answer": "ok"}).startswith("You're right"))
+        self.assertTrue(rp.reply_text({"status": "disputed", "holds": False, "answer": "no"}).startswith(
+            "Thanks for explaining. The concern still stands"))
+
+
+class GitHubResolve(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.target = {"host": "github", "loc": {"host": "github", "owner": "o", "repo": "r", "id": 5}, "id": "5", "sha": "x"}
+
+    def gh(self, args, what):
+        self.calls.append(args)
+        q = next((a for a in args if a.startswith("query=")), "")
+        if q.startswith("query=mutation"):
+            return {"data": {"resolveReviewThread": {"thread": {"id": "PRRT_1", "isResolved": True}}}}
+        if q:
+            return {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [
+                {"id": "PRRT_1", "isResolved": False, "comments": {"nodes": [{"databaseId": 900}]}},
+                {"id": "PRRT_2", "isResolved": False, "comments": {"nodes": [{"databaseId": 901}]}}]}}}}}
+        return [{"id": 900, "body": f"x\n\n{MARK}", "path": "a.php", "line": 3, "user": {"login": "me"}},
+                {"id": 901, "body": "someone's question", "path": "a.php", "line": 4, "user": {"login": "rev"}}]
+
+    def test_resolve_by_graphql_mutation_and_guard(self):
+        with mock.patch.object(rv, "gh_json", side_effect=self.gh):
+            posted = {"posts": [{"pr": "5", "host": "github", "fingerprint": "0123456789abcdef"}]}
+            self.assertEqual(rp.thread_action(self.target, "900", "resolve", posted), "done")
+            with self.assertRaises(rp.NotOurThread):
+                rp.thread_action(self.target, "901", "resolve", posted)
+        mutations = [a for a in self.calls if any(x.startswith("query=mutation") for x in a)]
+        self.assertEqual(len(mutations), 1)
+        self.assertIn("resolveReviewThread", " ".join(mutations[0]))
+        self.assertIn("id=PRRT_1", mutations[0])
 
 
 class LooseEnds(unittest.TestCase):
