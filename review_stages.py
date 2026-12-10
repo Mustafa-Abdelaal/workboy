@@ -790,6 +790,7 @@ def review_slices(run, slices, changes_md, record, candidates):
         findings = complete_findings(run, data.get("findings") or [], "reviewer", f"reviewer: {name}", model, effort)
         for f in findings:
             f["found_by"] = [f"reviewer ({name})"]
+            f["written_by"] = {"model": model, "stage": f"reviewer ({name})"}   # rejected verdicts become evidence on it
         out.append({"slice": sl, "ok": True, "findings": findings, "corrections": data.get("corrections") or [],
                     "sweep": [x for x in data.get("sweep") or [] if isinstance(x, dict)],
                     "flags": [x for x in data.get("flags") or [] if isinstance(x, dict)],
@@ -917,6 +918,7 @@ def deep_check(run, changes_md, findings, flags, high_risk=()):
         new = complete_findings(run, data.get("findings") or [], "deep-check", label, model, effort)
         for f in new:
             f["found_by"] = ["deep check"]
+            f["written_by"] = {"model": model, "stage": "deep check"}
         out["findings"] += new
         out["corrections"] += data.get("corrections") or []
         out["cleared"] += [str(x) for x in data.get("cleared") or []]
@@ -1103,6 +1105,23 @@ def number(findings, record):
     return findings
 
 
+def add_code_lines(run, findings):
+    """where.code_block: the finding's lines at head with up to 2 lines of context each side, so posting can find them
+    in the PR's own commit (where.code_line, the first line alone, is kept for readers of older reviews)."""
+    cache = {}
+    for f in findings:
+        w = f.get("where") or {}
+        if not (w.get("file") and isinstance(w.get("line"), int)):
+            continue
+        lines = head_lines(run, w["file"], cache)
+        if not 1 <= w["line"] <= len(lines):
+            continue
+        last = min(w["line_end"] if isinstance(w.get("line_end"), int) and w["line_end"] >= w["line"] else w["line"], len(lines))
+        w["code_line"] = lines[w["line"] - 1]
+        w["code_block"] = {"before": lines[max(0, w["line"] - 3):w["line"] - 1], "lines": lines[w["line"] - 1:last],
+                           "after": lines[last:last + 2]}
+
+
 def sort_key(f):
     return (SEV_RANK.get(f.get("severity"), 9), LIKELIHOODS.index(f["likelihood"]) if f.get("likelihood") in LIKELIHOODS else 9)
 
@@ -1196,7 +1215,18 @@ def read_record(path):
 
 
 def thread_summary(text, limit=110):
-    t = norm(re.sub(r"[*_`#>]", "", text or ""))
+    # the first line that says something: not inside or opening a code block, not markup alone. A posted finding's
+    # first line is its severity and title.
+    first_line, fenced = "", False
+    for x in (text or "").splitlines():
+        if re.match(r"^\s*(```|~~~)", x):
+            fenced = not fenced
+            continue
+        if fenced or not re.sub(r"[*_`#>|\-=~\s]", "", x) or re.match(r"^\s*<!--.*-->\s*$", x):
+            continue
+        first_line = x
+        break
+    t = norm(re.sub(r"[*_`#>]", "", first_line))
     first = re.split(r"(?<=[.!?])\s", t)[0] if t else ""
     s = first if len(first) <= limit else first[:limit - 1].rstrip() + "…"
     return s or "(empty comment)"
@@ -1459,6 +1489,7 @@ def _run(run):
     merged, dropped = match_ledger(merged, record, run.wt, run.head, old_paths)
     cache = {}
     merged = [decide_origin(run, f, cache) for f in merged]
+    add_code_lines(run, merged)
     number(merged, record)
     merged.sort(key=lambda f: sort_key(f) + (int(f["id"][1:]) if f["id"][1:].isdigit() else 0,))
 

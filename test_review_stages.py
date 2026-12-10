@@ -527,6 +527,13 @@ class WholeRun(Repo):
         self.assertIn("whether the queue retries refunds", review)
         self.assertIn("example with placeholders", review)
         self.assertTrue(os.path.isfile(os.path.join(rv.review_dir(self.key), name[:-3] + ".json")))
+        with open(os.path.join(rv.review_dir(self.key), name[:-3] + ".json")) as f:
+            saved = {x["id"]: x for x in json.load(f)["findings"]}
+        self.assertTrue(all((x.get("written_by") or {}).get("model") for x in saved.values()))   # for verdict evidence
+        self.assertIn("stage", saved["F2"]["written_by"])
+        self.assertTrue(all(isinstance(x["where"].get("code_line"), str) and len(x["where"]["code_block"]["before"]) == 2
+                            and x["where"]["code_block"]["lines"] for x in saved.values()
+                            if x["where"]["file"] == "app/Services/WalletService.php"))
 
         record = self.read("RECORD.md")
         self.assertIn("| 101 | Why is there no lock here? | app/Services/WalletService.php:10 | Rev R | active |", record)

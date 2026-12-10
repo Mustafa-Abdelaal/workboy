@@ -44,13 +44,14 @@ def _expand(value):
 
 
 def _review(rv, errs):
-    """The [review] table: kinds, rule_keywords and deep_words are tables of string lists, rules_index a path."""
+    """The [review] table: kinds, rule_keywords and deep_words are tables of string lists; rules_index and skill (the
+    repo's own review skill) are paths relative to the repo."""
     out = {}
     if not isinstance(rv, dict):
         errs.append("review must be a table")
         return out
     for k in rv:
-        if k not in ("kinds", "rule_keywords", "rules_index", "deep_words"):
+        if k not in ("kinds", "rule_keywords", "rules_index", "deep_words", "skill"):
             errs.append(f"review: unknown key '{k}'")
     for key in ("kinds", "rule_keywords", "deep_words"):
         if key not in rv:
@@ -72,6 +73,14 @@ def _review(rv, errs):
             errs.append("review.rules_index must be a path")
         else:
             out["rules_index"] = rv["rules_index"]
+    if "skill" in rv:
+        sk = rv["skill"]
+        if not isinstance(sk, str) or not sk.strip():
+            errs.append("review.skill must be a path")
+        elif os.path.isabs(sk) or ".." in sk.replace("\\", "/").split("/"):
+            errs.append("review.skill must be a path inside the repo (relative, no '..')")
+        else:
+            out["skill"] = sk.strip()
     return out
 
 

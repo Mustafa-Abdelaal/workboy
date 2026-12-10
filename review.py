@@ -400,7 +400,9 @@ def load_setup(key):
 
 
 def resume_cmd(setup):
-    if setup.get("agent_stages"):   # the setup finished; the agent stages (review_stages.py) stopped
+    # the setup finished; the agent stages (review_stages.py) stopped or left some stage failed. `review run` runs them
+    # all again: part 2 has no per-stage retry, and a later stage needs the earlier ones' output anyway.
+    if setup.get("agent_stages"):
         return f"workboy review run {setup['key']}"
     return f"workboy review resume {setup['key']}"
 
@@ -417,7 +419,7 @@ def write_status(setup):
           "history": [{"cost": setup.get("cost_usd") or 0.0}],
           "vars": {"ticket_slug": f"review {setup['key']}: {(setup.get('pr') or {}).get('title', '')}"[:120]},
           "park_reason": setup.get("park_reason"), "park_kind": "engine_error" if setup["status"] == "failed" else "review",
-          "resume_command": resume_cmd(setup) if setup["status"] in ("parked", "failed") else None}
+          "resume_command": resume_cmd(setup) if setup["status"] in ("parked", "failed", "reviewed-incomplete") else None}
     return runstatus.write(st)
 
 
@@ -1371,7 +1373,7 @@ def then_agents(setup, rc, args):
 
 
 def add_parser(sub):
-    """`workboy review start|resume`, registered by workboy.build_parser."""
+    """`workboy review start|resume|run|verdicts|post`, registered by workboy.build_parser."""
     rv = sub.add_parser("review", help="set up a PR review in a fresh worktree").add_subparsers(dest="cmd", required=True)
     s = rv.add_parser("start", help="read the PR, make the worktree, merge the target, sort the changed files")
     s.add_argument("branch", help="the feature branch to review (may differ from the PR's source branch)")
@@ -1395,4 +1397,6 @@ def add_parser(sub):
     n.add_argument("key")
     n.add_argument("--repo")
     n.set_defaults(fn=lambda a, p: review_stages.cmd_run(a, p))
+    import review_post
+    review_post.add_parsers(rv)   # `review verdicts` and `review post`
     return rv
