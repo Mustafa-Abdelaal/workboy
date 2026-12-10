@@ -11,7 +11,8 @@ Keys (all optional):
   worker_hooks       true: workers run with the repo's own Claude Code hooks (default false: hooks disabled)
   land_push          true (default) or false: whether `land` fetches and pushes (a publish stage's `push` key wins)
   review             table for `workboy review`: kinds (kind = ["path pattern", ...], replaces the defaults),
-                     rule_keywords (kind = ["word", ...]), rules_index ("docs/rules/index.md" by default)
+                     rule_keywords (kind = ["word", ...]), rules_index ("docs/rules/index.md" by default),
+                     deep_words (kind = ["regex", ...]: changed lines matching one go to the deep check)
 """
 
 import os
@@ -43,15 +44,15 @@ def _expand(value):
 
 
 def _review(rv, errs):
-    """The [review] table: kinds and rule_keywords are tables of string lists, rules_index a path."""
+    """The [review] table: kinds, rule_keywords and deep_words are tables of string lists, rules_index a path."""
     out = {}
     if not isinstance(rv, dict):
         errs.append("review must be a table")
         return out
     for k in rv:
-        if k not in ("kinds", "rule_keywords", "rules_index"):
+        if k not in ("kinds", "rule_keywords", "rules_index", "deep_words"):
             errs.append(f"review: unknown key '{k}'")
-    for key in ("kinds", "rule_keywords"):
+    for key in ("kinds", "rule_keywords", "deep_words"):
         if key not in rv:
             continue
         t = rv[key]
@@ -60,6 +61,12 @@ def _review(rv, errs):
             errs.append(f"review.{key} must be a table of name = [\"...\", ...]")
         else:
             out[key] = {n: list(v) for n, v in t.items()}
+            for v in (t.values() if key == "deep_words" else []):
+                for x in v:
+                    try:
+                        re.compile(x)
+                    except re.error as e:
+                        errs.append(f"review.deep_words: bad pattern '{x}': {e}")
     if "rules_index" in rv:
         if not isinstance(rv["rules_index"], str) or not rv["rules_index"].strip():
             errs.append("review.rules_index must be a path")

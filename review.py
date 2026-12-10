@@ -411,7 +411,7 @@ def write_status(setup):
     if not rp.get("common") or not setup.get("run_slug"):
         return None
     status = {"running": "running", "parked": "parked", "ready": "done", "failed": "parked", "reviewing": "running",
-              "reviewed": "done"}.get(setup["status"], "running")
+              "reviewed": "done", "reviewed-incomplete": "parked"}.get(setup["status"], "running")   # never done
     st = {"slug": setup["run_slug"], "common": rp["common"], "kind": "review", "status": status,
           "stage": setup.get("phase"), "created": setup.get("created_epoch"),
           "history": [{"cost": setup.get("cost_usd") or 0.0}],

@@ -46,6 +46,13 @@ SLICE_DIFF_CHARS = 60_000       # diffs embedded in one reviewer's prompt (it re
 SWEEP_DIFF_CHARS = 150_000
 OFFLOAD_DECLINED = 12
 DEEP_KINDS = ("money", "auth", "migration", "sync")
+# Changed lines matching one of these (case-insensitive regex) send their hunk to the deep check whatever the file's path.
+# .workboy.toml [review].deep_words or a profile's REVIEW_DEEP_WORDS replaces this table.
+DEEP_WORDS = {
+    "money": [r"price", r"total", r"amount", r"discount", r"co_?pay", r"balance", r"wallet", r"commission",
+              r"DB::transaction", r"lockForUpdate"],
+    "auth": [r"authori[sz]e", r"Gate::", r"->can(not)?\(", r"middleware\(", r"\bcan:"],
+}
 SYNC_PATTERNS = ["**/*Sync*", "**/*Tenant*", "**/*Landlord*", "**/Kafka/**", "**/*Kafka*"]
 MAX_PARALLEL = 3                # WORKBOY_REVIEW_PARALLEL
 
@@ -84,7 +91,8 @@ def _raw(name):
 
 
 def extract_json(text):
-    """The JSON value in a model's reply: the last ```json block, else the outermost {...} or [...]. None if none."""
+    """The JSON value in a model's reply: the last ```json block, else the outermost {...} or [...] (the one that opens
+    first). None if none."""
     if not text:
         return None
     blocks = re.findall(r"```(?:json)?\s*\n(.*?)```", text, re.S)
@@ -93,7 +101,11 @@ def extract_json(text):
             return json.loads(b)
         except json.JSONDecodeError:
             pass
-    for open_c, close_c in (("{", "}"), ("[", "]")):
+    pairs = [("{", "}"), ("[", "]")]
+    firsts = [text.find(o) for o, _ in pairs]
+    if firsts[1] != -1 and (firsts[0] == -1 or firsts[1] < firsts[0]):
+        pairs.reverse()   # whichever bracket opens first: a one-item array is not read as its only object
+    for open_c, close_c in pairs:
         s, e = text.find(open_c), text.rfind(close_c)
         if s != -1 and e > s:
             try:
@@ -154,7 +166,11 @@ class Run:
         self.base, self.head = diff_range(setup)
         self.steps = os.path.join(self.dir, "steps")
         setup["stages"] = {}
-        setup.setdefault("warnings", [])
+        setup.setdefault("warnings", [])   # part 1's setup warnings; kept as they are
+        self.warnings = []                 # this pass's stage warnings, reset every run
+        self.failures = []                 # stages that failed this pass: the review is incomplete when any
+        setup["stage_warnings"] = self.warnings
+        self.offload = None                # {"id", "total", "found", "ids"} of an offload sweep, rated after the reviewers
 
     def phase(self, words):
         rv.set_phase(self.setup, words, "reviewing")
@@ -180,8 +196,16 @@ class Run:
         rv.write_status(self.setup)
 
     def warn(self, msg):
-        self.setup["warnings"].append(msg)
+        self.warnings.append(msg)
         rv.say(f"warning: {msg}")
+
+    def fail(self, what):
+        """A stage that failed: named in the review's Result line, RECORD.md and the status."""
+        self.failures.append(what)
+
+    def old_path(self, path):
+        f = next((x for x in self.setup["changed_files"] or [] if x["path"] == path), None)
+        return (f or {}).get("old_path") or None
 
 
 # ---------------------------------------------------------------- diffs and hunks
@@ -189,19 +213,26 @@ class Run:
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
 
 
-def hunks(wt, base, head, path):
+def diff_args(base, head, path, old_path=None):
+    """Diff arguments for one file: a renamed one is diffed against its old path (-M), so only real changes show."""
+    if old_path and old_path != path:
+        return ["-M", f"{base}...{head}", "--", old_path, path]
+    return [f"{base}...{head}", "--", path]
+
+
+def hunks(wt, base, head, path, old_path=None):
     """New-side line ranges [[first, last]] the PR adds or changes in `path`. A pure deletion is [[c, c]]: the line
     after which lines were removed (its neighbours count as touched too)."""
     out = []
-    for m in HUNK_RE.finditer(git_out(wt, "diff", "-U0", "--no-color", f"{base}...{head}", "--", path)):
+    for m in HUNK_RE.finditer(git_out(wt, "diff", "-U0", "--no-color", *diff_args(base, head, path, old_path))):
         c, d = int(m.group(3)), int(m.group(4)) if m.group(4) is not None else 1
         out.append([c, c + d - 1] if d > 0 else [max(c, 1), c + 1])
     return out
 
 
-def file_diff(wt, base, head, path, cap=FILE_DIFF_LINES):
+def file_diff(wt, base, head, path, cap=FILE_DIFF_LINES, old_path=None):
     """(text, cut): the file's diff, or its stats and hunk headers when longer than `cap` lines."""
-    text = git_out(wt, "diff", "--no-color", f"{base}...{head}", "--", path)
+    text = git_out(wt, "diff", "--no-color", *diff_args(base, head, path, old_path))
     lines = text.splitlines()
     if len(lines) <= cap:
         return text, False
@@ -216,7 +247,7 @@ def diffs_block(run, files, total_cap):
         if f.get("status") == "D":
             parts.append(f"### {f['path']} (deleted)\n")
             continue
-        text, was_cut = file_diff(run.wt, run.base, run.head, f["path"])
+        text, was_cut = file_diff(run.wt, run.base, run.head, f["path"], old_path=f.get("old_path"))
         if used + len(text) > total_cap:
             heads = [l for l in text.splitlines() if l.startswith("@@")]
             text, was_cut = "(not shown: the total size limit was reached; hunk headers only)\n" + "\n".join(heads[:80]) + "\n", True
@@ -302,6 +333,7 @@ def change_map(run):
     cmap = normalise_map(data if isinstance(data, dict) else {}, files)
     if not isinstance(data, dict):
         run.warn("the change map model gave no usable answer; CHANGES.md lists the files from git only")
+        run.fail("the change map failed (CHANGES.md lists the files from git only)")
         cmap["drafted_by"] = None
     else:
         cmap["drafted_by"] = res.get("model")
@@ -318,9 +350,11 @@ def normalise_map(data, files):
     for f in files:
         e = by_path.get(f["path"], {})
         layer = e.get("layer") if e.get("layer") in LAYER_ORDER else guess_layer(f)
+        risk = norm(e.get("risk")).lower()
         out_files.append({"path": f["path"], "status": status_word(f["status"]), "layer": layer,
                           "what": e.get("what") or "(no summary from the change map)", "why": e.get("why") or "",
-                          "unusual": e.get("unusual") or None, "corrected": False})
+                          "unusual": e.get("unusual") or None, "risk": risk if risk in ("high", "medium", "low") else None,
+                          "corrected": False})
     routes = [dict(r, corrected=False) for r in data.get("routes") or [] if isinstance(r, dict) and r.get("route")]
     return {"summary": data.get("summary") or "(no summary from the change map)", "files": out_files, "routes": routes,
             "unusual": [u for u in data.get("unusual") or [] if isinstance(u, str) and u.strip()],
@@ -435,6 +469,7 @@ def plan_slices(run, changes_md):
     data = extract_json(res["text"]) if not res.get("error") else None
     if not isinstance(data, dict):
         run.warn("the planner gave no usable answer; one reviewer reads the whole PR")
+        run.fail("the planner failed (one reviewer read the whole PR)")
         data = {}
     return bound_slices(data.get("slices") or [], files)
 
@@ -467,8 +502,8 @@ def bound_slices(raw, files):
             slices = [{"name": "the whole PR", "files": left, "why": "one reviewer", "model": "sonnet"}]
     total = sum((f.get("added") or 0) + (f.get("deleted") or 0) for f in files)
     if len(slices) > 1 and total < SMALL_PR_LINES:
-        slices = [{"name": "the whole PR", "files": [p for x in slices for p in x["files"]],
-                   "why": f"a small PR ({total} changed lines): one reviewer", "model": max((x["model"] for x in slices), key=SLICE_MODELS.index)}]
+        slices = [{"name": "the whole PR", "files": [p for x in slices for p in x["files"]],   # Sonnet: the deep check
+                   "why": f"a small PR ({total} changed lines): one reviewer", "model": "sonnet"}]   # covers risky code
     for x in slices:
         x["rule_files"] = sorted({r for p in x["files"] for r in rules_of.get(p, [])})
     return slices
@@ -498,8 +533,9 @@ def sweep(run):
         return [], "no usable answer"
     confirmed = confirm_candidates(run, raw)
     note = f"{how}: {len(raw)} candidate(s), {len(confirmed)} found at the line they named"
-    if run.setup.get("_offload_id"):
-        rate_offload(run.setup.pop("_offload_id"), len(raw), len(confirmed))
+    if run.setup.get("_offload_id"):   # rated once the reviewers have ruled on the candidates
+        run.offload = {"id": run.setup.pop("_offload_id"), "total": len(raw), "found": len(confirmed),
+                       "ids": [c["id"] for c in confirmed]}
     return confirmed, note
 
 
@@ -520,16 +556,32 @@ def offload_sweep(run, brief, rule_files, diff):
     return (data, "offload") if isinstance(data, list) else (None, None)
 
 
-def rate_offload(oid, total, confirmed):
-    result = "good" if total and confirmed == total else ("partial" if confirmed else "bad")
-    if not total:
-        result = "good"
+def offload_result(total, confirmed, ruled):
+    """The offload model's rating from the reviewers' rulings: good when every candidate it gave was confirmed, bad when
+    none was, partial otherwise. An empty answer, or one nobody ruled on, is partial: there is nothing to judge."""
+    if not total or not ruled:
+        return "partial"
+    if confirmed == total:
+        return "good"
+    return "partial" if confirmed else "bad"
+
+
+def rate_offload(run, results):
+    """Rate the offload sweep after the reviewers ruled on its candidates. Never raises."""
+    o = run.offload
+    if not o:
+        return None
+    rulings = {x["id"]: norm(x.get("ruling")).lower() for r in results for x in r["sweep"] if x.get("id") in o["ids"]}
+    confirmed = sum(1 for v in rulings.values() if v.startswith("confirm"))
+    result = offload_result(o["total"], confirmed, len(rulings))
     try:
-        subprocess.run(["offload", "feedback", oid, result,
-                        f"workboy review sweep: {confirmed} of {total} candidates matched the line at head"],
+        subprocess.run(["offload", "feedback", o["id"], result,
+                        f"workboy review sweep: {o['total']} candidate(s), {o['found']} at the line they named, "
+                        f"{confirmed} confirmed and {len(rulings) - confirmed} rejected by the reviewers"],
                        capture_output=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         pass
+    return result
 
 
 def head_lines(run, path, cache):
@@ -563,7 +615,7 @@ def confirm_candidates(run, raw):
         if hit is None:
             continue
         if c["file"] not in hcache:
-            hcache[c["file"]] = hunks(run.wt, run.base, run.head, c["file"])
+            hcache[c["file"]] = hunks(run.wt, run.base, run.head, c["file"], run.old_path(c["file"]))
         if not in_ranges(hit, hit, hcache[c["file"]]):
             continue
         out.append({"id": f"S{len(out) + 1}", "file": c["file"], "line": hit, "rule": c.get("rule") or "",
@@ -657,12 +709,20 @@ def complete_findings(run, findings, stage, label, model, effort):
     res = run.ask(stage, f"{label} (fixing findings)", prompt_text("fix-findings", problems=problems), model, effort)
     data = extract_json(res["text"]) if not res.get("error") else None
     fixed = data.get("findings") if isinstance(data, dict) else None
+    by_index = {}
+    for x in fixed if isinstance(fixed, list) else []:   # paired by the index each answer carries, not by position
+        if isinstance(x, dict) and isinstance(x.get("index"), int) and not isinstance(x.get("index"), bool):
+            by_index.setdefault(x["index"], {k: v for k, v in x.items() if k != "index"})
     for n, (i, _) in enumerate(bad):
-        cand = normalise_finding(fixed[n]) if isinstance(fixed, list) and n < len(fixed) else None
-        if cand is not None and not finding_problems(cand):
+        cand = by_index.get(n + 1)
+        if cand is None:
+            out[i]["incomplete"] = finding_problems(out[i])
+            continue
+        cand = normalise_finding(dict(out[i], **cand))   # the retried version, over the fields it left out
+        if not finding_problems(cand):
             out[i] = cand
         else:
-            out[i]["incomplete"] = finding_problems(cand if isinstance(cand, dict) else out[i])
+            out[i] = dict(cand, incomplete=finding_problems(cand))
     return out
 
 
@@ -722,6 +782,8 @@ def review_slices(run, slices, changes_md, record, candidates):
         if not isinstance(data, dict):
             run.warn(f"the reviewer of {name} gave no usable answer; its files were not reviewed: "
                      + ", ".join(sl["files"][:10]))
+            run.fail(f"the reviewer of {name} failed (not reviewed: " + ", ".join(sl["files"][:10])
+                     + (f" and {len(sl['files']) - 10} more" if len(sl["files"]) > 10 else "") + ")")
             out.append({"slice": sl, "ok": False, "findings": [], "corrections": [], "sweep": [], "flags": [], "not_verified": []})
             continue
         run.phase(f"checking the findings of: {name}")
@@ -737,33 +799,93 @@ def review_slices(run, slices, changes_md, record, candidates):
 
 # ---------------------------------------------------------------- stage 5: the deep check
 
-def deep_files(run):
-    out = []
+def deep_words(setup):
+    """{kind: [compiled regex]}: changed lines matching one send their hunk to the deep check. From .workboy.toml
+    [review].deep_words, else the profile's REVIEW_DEEP_WORDS, else DEEP_WORDS."""
+    table = review_cfg(setup).get("deep_words") or profile_attr(setup, "REVIEW_DEEP_WORDS") or DEEP_WORDS
+    out = {}
+    for kind, pats in table.items():
+        for pat in pats:
+            try:
+                out.setdefault(kind, []).append(re.compile(pat, re.I))
+            except re.error:
+                out.setdefault(kind, []).append(re.compile(re.escape(pat), re.I))
+    return out
+
+
+def review_cfg(setup):
+    import workboy as fm
+    try:
+        return (fm.repo_config((setup.get("repo") or {}).get("path")) or {}).get("review") or {}
+    except Exception:   # a broken .workboy.toml was reported by the setup; the defaults do here
+        return {}
+
+
+def profile_attr(setup, name):
+    pname = (setup.get("repo") or {}).get("profile")
+    if not pname:
+        return None
+    try:
+        import workboy as fm
+        return getattr(fm.load_profile(pname), name, None)
+    except Exception:
+        return None
+
+
+def hunk_bodies(wt, base, head, path, old_path=None):
+    """[(first, last, changed lines)] per hunk: the new-side range as in hunks(), with its added and removed lines."""
+    out, cur = [], None
+    for line in git_out(wt, "diff", "-U0", "--no-color", *diff_args(base, head, path, old_path)).splitlines():
+        m = HUNK_RE.match(line)
+        if m:
+            c, d = int(m.group(3)), int(m.group(4)) if m.group(4) is not None else 1
+            cur = [c, c + d - 1] if d > 0 else [max(c, 1), c + 1]
+            out.append((cur[0], cur[1], []))
+        elif line.startswith("diff --git"):
+            cur = None
+        elif cur is not None and line[:1] in "+-" and not line.startswith(("+++", "---")):
+            out[-1][2].append(line[1:])
+    return out
+
+
+def deep_places(run, high_risk=()):
+    """Changed places the deep check reads: every hunk of a money, permission, sync or migration file (by path) or of a
+    file the change map rated high risk, and any other hunk whose changed lines match a money or permission word
+    (a route dropping `->middleware('can:...')`, a cart total). Test files are left out."""
+    words, places = deep_words(run.setup), []
     for f in run.setup["changed_files"] or []:
         if f["status"] == "D":
             continue
         kinds = set(f.get("kinds") or [])
+        if "test" in kinds:
+            continue
         if any(rv.glob_match(p, f["path"]) for p in SYNC_PATTERNS):
             kinds.add("sync")
-        if kinds & set(DEEP_KINDS) and "test" not in kinds:
-            out.append((f, sorted(kinds & set(DEEP_KINDS))))
-    return out
+        base_kinds = kinds & set(DEEP_KINDS)
+        if f["path"] in high_risk:
+            base_kinds.add("high risk")
+        for first, last, body in hunk_bodies(run.wt, run.base, run.head, f["path"], f.get("old_path")):
+            hk = set(base_kinds)
+            for kind, regs in words.items():
+                if any(r.search(l) for r in regs for l in body):
+                    hk.add(kind)
+            if hk:
+                places.append({"file": f["path"], "start": first, "end": last, "kinds": sorted(hk)})
+    return places
 
 
-def deep_check(run, changes_md, findings, flags):
+def deep_check(run, changes_md, findings, flags, high_risk=()):
     """Rulings on Critical and Major findings (by their position in `findings`), new findings, corrections."""
-    places = []
-    for f, kinds in deep_files(run):
-        for s_, e in hunks(run.wt, run.base, run.head, f["path"]):
-            places.append({"file": f["path"], "start": s_, "end": e, "kinds": kinds})
+    places = deep_places(run, high_risk)
+    by_path = {f["path"]: f for f in run.setup["changed_files"] or []}
     to_rule = [(i, f) for i, f in enumerate(findings) if f.get("severity") in ("Critical", "Major")]
     empty = {"rulings": {}, "findings": [], "corrections": [], "cleared": [], "not_verified": [], "ran": False}
     if not places and not to_rule and not flags:
         return empty
     groups = split_deep(places, to_rule, flags)
-    rules = sorted({r for f, _ in deep_files(run) for r in f.get("rule_files") or []} |
+    rules = sorted({r for p in places for r in by_path[p["file"]].get("rule_files") or []} |
                    {r for _, f in to_rule for r in rule_files_of(run, f)})
-    out = dict(empty, ran=True)
+    out = dict(empty, ran=True, unchecked=[])
     for gi, (pl, tr, fl) in enumerate(groups):
         label = "deep check" + (f" ({gi + 1} of {len(groups)})" if len(groups) > 1 else "")
         what = sorted({k for p in pl for k in p["kinds"]})
@@ -783,6 +905,7 @@ def deep_check(run, changes_md, findings, flags):
             run.warn(f"the {label} gave no usable answer; its Critical and Major findings are not confirmed and its "
                      "money, permission, sync and migration changes were not checked")
             out["failed"] = True
+            out["unchecked"] += [p["file"] for p in pl if p["file"] not in out["unchecked"]]
             continue
         for r in data.get("rulings") or []:
             try:
@@ -799,10 +922,14 @@ def deep_check(run, changes_md, findings, flags):
         out["cleared"] += [str(x) for x in data.get("cleared") or []]
         out["not_verified"] += [str(x) for x in data.get("not_verified") or []]
     out["unruled"] = [i for i, _ in to_rule if i not in out["rulings"]]
+    if out.get("failed"):
+        run.fail("the deep check failed (" + (f"not checked: {', '.join(out['unchecked'][:10])}; " if out["unchecked"] else "")
+                 + "its Critical and Major findings are not confirmed)")
     return out
 
 
-KIND_WORDS = {"money": "money", "auth": "permission", "migration": "migration", "sync": "landlord-tenant sync"}
+KIND_WORDS = {"money": "money", "auth": "permission", "migration": "migration", "sync": "landlord-tenant sync",
+              "high risk": "high-risk"}
 
 
 def rule_files_of(run, finding):
@@ -916,15 +1043,37 @@ def file_changed_since(wt, sha, head, path):
     return p.returncode == 1
 
 
-def match_ledger(findings, record, wt, head):
+LEDGER_NEAR_LINES = 30
+
+
+def ledger_match(f, row, old_paths=None):
+    """True when a finding is the record row's problem: same file (or the file it was renamed from), and a close title,
+    or the same rule together with a fairly close title or a line within LEDGER_NEAR_LINES. The same rule alone is not
+    enough: one file can break one rule in two places."""
+    w = f.get("where") or {}
+    path = w.get("file")
+    if row.get("file") not in {path, (old_paths or {}).get(path)} or not row.get("file"):
+        return False
+    title = similar(f.get("title"), row.get("title"))
+    if title >= 0.6:
+        return True
+    if not (f.get("rule") and f.get("rule") == row.get("rule")):
+        return False
+    try:
+        near = abs(int(w.get("line")) - int(row.get("line"))) <= LEDGER_NEAR_LINES
+    except (TypeError, ValueError):
+        near = False
+    return title >= 0.4 or near
+
+
+def match_ledger(findings, record, wt, head, old_paths=None):
     """Each finding against the record's rows. Returns (kept, dropped): a match on a disputed or won't-fix row is
     dropped unless the file changed since that row was last checked; a match on a fixed row is regressed and keeps its
-    id; a match on an open or regressed row keeps its id."""
+    id; a match on an open or regressed row keeps its id. `old_paths` maps a renamed file to its path on the target."""
     kept, dropped, used = [], [], set()
     for f in findings:
         w = f.get("where") or {}
-        row = next((r for r in record["findings"] if r["id"] not in used and r.get("file") == w.get("file") and (
-            (f.get("rule") and f.get("rule") == r.get("rule")) or similar(f.get("title"), r.get("title")) >= 0.6)), None)
+        row = next((r for r in record["findings"] if r["id"] not in used and ledger_match(f, r, old_paths)), None)
         if row is None:
             kept.append(f)
             continue
@@ -983,7 +1132,7 @@ def decide_origin(run, f, cache=None):
     if files[path]["status"] == "A":
         return dict(f, origin="introduced", origin_checked="script", origin_note="the file is new in this PR")
     if path not in cache:
-        cache[path] = hunks(run.wt, run.base, run.head, path)
+        cache[path] = hunks(run.wt, run.base, run.head, path, files[path].get("old_path"))
     if in_ranges(first, last, cache[path]):
         return dict(f, origin="made worse" if claim == "made worse" else "introduced", origin_checked="script",
                     origin_note="the lines are among those this PR adds or changes")
@@ -1173,16 +1322,31 @@ def outcome_words(findings):
     return f"{len(findings)} finding(s): " + ", ".join(parts)
 
 
+def incomplete_words(failures):
+    """"INCOMPLETE: ..." naming the failed stages and the files they left unread, or None when nothing failed."""
+    return ("INCOMPLETE: " + "; ".join(failures)) if failures else None
+
+
+def result_words(findings, failures):
+    """The Result line and RECORD.md round outcome: a failed stage is never reported as "no findings"."""
+    inc = incomplete_words(failures)
+    if not inc:
+        return outcome_words(findings)
+    return inc + (f". From the stages that ran: {outcome_words(findings)}" if findings else
+                  ". The stages that ran found nothing, but that is not a clean review")
+
+
 def render_review(run, name, findings, ctx):
     s, pr = run.setup, run.setup.get("pr") or {}
     head = (s["shas"].get("feature") or run.head)[:10]
     serious = [f for f in findings if f["severity"] in ("Critical", "Major")]
     warns = ctx["warnings"]
+    failures = ctx.get("failures") or []
     out = [f"# Review of PR {pr.get('id')}: {pr.get('title', '')}", "",
            "> **Read this first.**",
            f"> - **What was reviewed:** {pr.get('source_branch')} into {pr.get('target_branch')}, up to commit `{head}`, "
            f"{len(s.get('changed_files') or [])} changed files. The map of what changed is in CHANGES.md.",
-           f"> - **Result:** {outcome_words(findings)}" + (f"; {len(serious)} of them Critical or Major." if serious else "."),
+           f"> - **Result:** {result_words(findings, failures)}" + (f"; {len(serious)} of them Critical or Major." if serious else "."),
            f"> - **Who looked:** " + "; ".join(ctx["who"]) + ".",
            f"> - **Cost:** ${s.get('cost_usd', 0):.2f} for the whole review so far.",
            "> - **Next step:** read each finding and fill in its `Verdict:` line (approve or reject, with a reason). "
@@ -1194,6 +1358,8 @@ def render_review(run, name, findings, ctx):
         out += ["| Finding | Title | Severity | How likely | Where it came from |", "|---|---|---|---|---|"]
         out += [f"| {f['id']} | {cell(f.get('title'))}{' (incomplete)' if f.get('incomplete') else ''} | {f.get('severity')} | "
                 f"{cell(f.get('likelihood'))} | {ORIGIN_WORDS.get(f.get('origin'), 'not known')} |" for f in findings]
+    elif failures:
+        out.append("No findings from the stages that ran, but the review is incomplete: " + "; ".join(failures) + ".")
     else:
         out.append("No findings: the reviewers found nothing that would go wrong for users.")
     out += ["", "## Findings", ""]
@@ -1267,25 +1433,30 @@ def _run(run):
     run.setup["stages"].setdefault("sweep", {"model": "offload or haiku", "cost_usd": 0.0, "status": "done"})["note"] = sweep_note
 
     results = review_slices(run, slices, changes_md, record, candidates)
+    rate_offload(run, results)
     findings = [f for r in results for f in r["findings"]]
     flags = [x for r in results for x in r["flags"]]
     who = [f"{sl['model'].capitalize()} reviewed {sl['name']} ({len(sl['files'])} files)" for sl in slices]
     for r in results:
         apply_corrections(cmap, r["corrections"], "reviewer")
 
-    deep = deep_check(run, changes_md, findings, flags)
+    high_risk = {f["path"] for f in cmap["files"] if f.get("risk") == "high"}
+    deep = deep_check(run, changes_md, findings, flags, high_risk)
     kept, rejected = apply_rulings(findings, deep["rulings"])
     for i in deep.get("unruled", []):
         f = findings[i]
         if f in kept:
             f["ruling"] = "the deep check gave no ruling on it"
     apply_corrections(cmap, deep["corrections"], "deep check")
-    if deep["ran"]:
+    if deep["ran"] and not deep.get("failed"):
         who.append("Opus ran the deep check on money, permission, sync and migration changes and on the serious findings")
+    elif deep["ran"]:
+        who.append("the Opus deep check failed, so money, permission, sync and migration changes were not checked by it")
 
     run.phase("merging the findings")
     merged = dedupe(kept + deep["findings"])
-    merged, dropped = match_ledger(merged, record, run.wt, run.head)
+    old_paths = {f["path"]: f["old_path"] for f in s["changed_files"] or [] if f.get("old_path")}
+    merged, dropped = match_ledger(merged, record, run.wt, run.head, old_paths)
     cache = {}
     merged = [decide_origin(run, f, cache) for f in merged]
     number(merged, record)
@@ -1300,7 +1471,7 @@ def _run(run):
     mechanical = [dict(c, note=rulings[c["id"]].get("note")) for c in candidates
                   if norm(rulings.get(c["id"], {}).get("ruling")).lower().startswith("confirm")]
     raised = {f["id"] for f in merged}
-    ctx = {"warnings": list(dict.fromkeys(s["warnings"])), "who": who, "mechanical": mechanical, "rejected": rejected,
+    ctx = {"warnings": list(dict.fromkeys(s["warnings"] + run.warnings)), "who": who, "failures": run.failures, "mechanical": mechanical, "rejected": rejected,
            "dropped": dropped, "not_verified": [x for r in results for x in r["not_verified"]] + deep["not_verified"],
            "not_raised": [r for r in record["findings"] if r["status"] in ("open", "regressed") and r["id"] not in raised]}
     name = review_name(run.dir)
@@ -1309,17 +1480,18 @@ def _run(run):
     with open(os.path.join(run.dir, name[:-3] + ".json"), "w") as f:
         json.dump({"key": s["key"], "pr": s.get("pr"), "reviewed_through": s["shas"].get("feature"), "head": run.head,
                    "base": run.base, "findings": merged, "rejected": rejected, "mechanical": mechanical}, f, indent=2)
-    write_record(run, record, merged, outcome_words(merged), name)
-    s["review"] = {"file": name, "findings": len(merged), "date": datetime.date.today().isoformat()}
-    s["park_reason"] = None
-    rv.set_phase(s, "review written", "reviewed")
-    rv.say(f"review: {os.path.join(run.dir, name)} ({outcome_words(merged)}; ${s.get('cost_usd', 0):.2f})")
+    write_record(run, record, merged, result_words(merged, run.failures), name)
+    s["review"] = {"file": name, "findings": len(merged), "date": datetime.date.today().isoformat(),
+                   "failures": list(run.failures)}
+    s["park_reason"] = incomplete_words(run.failures)
+    rv.set_phase(s, "review written", "reviewed-incomplete" if run.failures else "reviewed")
+    rv.say(f"review: {os.path.join(run.dir, name)} ({result_words(merged, run.failures)}; ${s.get('cost_usd', 0):.2f})")
     return 0
 
 
 def cmd_run(args, profile):
     setup = rv.load_setup(args.key)
-    ok = setup.get("status") in ("ready", "reviewed") or (setup.get("status") == "failed" and setup.get("agent_stages"))
+    ok = setup.get("status") in ("ready", "reviewed", "reviewed-incomplete") or (setup.get("status") == "failed" and setup.get("agent_stages"))
     if not ok or not (setup.get("shas") or {}).get("head"):
         raise StageError(f"review {args.key} is {setup.get('status')}; its setup must finish first "
                          f"(`workboy review resume {args.key}`)")

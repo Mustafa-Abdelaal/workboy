@@ -681,3 +681,27 @@ def rule_files(changed, added=()):
     want("e2e.md", any(_under(c, "tests/e2e/") for c in changed))
     want("exemplars.md", any(c.startswith("app/") and c.endswith(".php") for c in added))
     return [RULES_DIR + r for r in rules]
+
+
+# `workboy review`: PMS money code has names the default kinds miss (the POS cart in app/Livewire/CartHandler.php,
+# promotion discount forms, Cart and Promotion DTOs). Built on first use from review.DEFAULT_KINDS and
+# review_stages.DEEP_WORDS, so this file imports neither at load time. `.workboy.toml` [review] still wins.
+REVIEW_MONEY_PATTERNS = ["**/*Cart*", "**/*Sale*", "**/*Promotion*", "**/*Discount*", "**/*Insurance*", "**/*Wallet*",
+                         "**/*Statement*", "**/*Invoice*", "**/*Settlement*", "**/*Copay*", "**/*CoPay*",
+                         "**/*Commission*"]
+REVIEW_EXTRA_DEEP_WORDS = {"money": [r"insurance", r"promotion", r"refund", r"settle"]}
+
+
+def __getattr__(name):
+    if name == "REVIEW_KINDS":
+        import review
+        kinds = {k: list(v) for k, v in review.DEFAULT_KINDS.items()}
+        kinds["money"] += [p for p in REVIEW_MONEY_PATTERNS if p not in kinds["money"]]
+        return kinds
+    if name == "REVIEW_DEEP_WORDS":
+        import review_stages
+        words = {k: list(v) for k, v in review_stages.DEEP_WORDS.items()}
+        for k, v in REVIEW_EXTRA_DEEP_WORDS.items():
+            words.setdefault(k, []).extend(x for x in v if x not in words.get(k, []))
+        return words
+    raise AttributeError(name)

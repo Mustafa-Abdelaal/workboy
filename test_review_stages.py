@@ -124,13 +124,24 @@ class Slices(unittest.TestCase):
         out = rs.bound_slices([{"name": "a", "files": ["f0.php"], "model": "opus"}, {"name": "b", "files": ["f1.php"]}],
                               self.files(2, lines=10))
         self.assertEqual(len(out), 1)
-        self.assertEqual(out[0]["model"], "opus")
+        self.assertEqual(out[0]["model"], "sonnet")   # a small PR stays on Sonnet; the deep check covers risky code
         self.assertEqual(sorted(out[0]["files"]), ["f0.php", "f1.php"])
 
     def test_no_answer_is_one_slice(self):
         out = rs.bound_slices("garbage", self.files(3))
         self.assertEqual(len(out), 1)
         self.assertEqual(len(out[0]["files"]), 3)
+
+
+# ---------------------------------------------------------------- JSON in a reply
+
+class ExtractJson(unittest.TestCase):
+    def test_one_item_array_is_not_read_as_its_object(self):
+        text = 'Found one:\n[{"file": "a.php", "line": 3, "rule": "L1"}]\nDone.'
+        self.assertEqual(rs.extract_json(text), [{"file": "a.php", "line": 3, "rule": "L1"}])
+
+    def test_object_holding_a_list_stays_an_object(self):
+        self.assertEqual(rs.extract_json('ok {"findings": [{"a": 1}]}'), {"findings": [{"a": 1}]})
 
 
 # ---------------------------------------------------------------- schema and the one retry
@@ -156,17 +167,37 @@ class Schema(unittest.TestCase):
 
     def test_retry_fixes_it(self):
         bad = finding(steps=[])
-        run = self.stub_run({"findings": [finding(title="fixed one")]})
+        run = self.stub_run({"findings": [dict(finding(title="fixed one"), index=1)]})
         out = rs.complete_findings(run, [finding(), bad], "reviewer", "reviewer: x", "sonnet", None)
         self.assertEqual(run.ask.call_count, 1)
         self.assertEqual(out[1]["title"], "fixed one")
         self.assertNotIn("incomplete", out[1])
+        self.assertNotIn("index", out[1])
         self.assertIn("Finding 1 is missing: steps", run.ask.call_args[0][2])
 
     def test_still_bad_after_one_retry_is_incomplete(self):
-        run = self.stub_run({"findings": [finding(steps=[])]})
+        run = self.stub_run({"findings": [dict(finding(steps=[]), index=1)]})
         out = rs.complete_findings(run, [finding(steps=[])], "reviewer", "reviewer: x", "sonnet", None)
         self.assertEqual(run.ask.call_count, 1)
+        self.assertEqual(out[0]["incomplete"], ["steps"])
+
+    def test_answers_paired_by_index_not_position(self):
+        a, b = finding(title="first", steps=[]), finding(title="second", steps=[])
+        run = self.stub_run({"findings": [dict(finding(title="second fixed"), index=2),
+                                          dict(finding(title="first fixed"), index=1)]})
+        out = rs.complete_findings(run, [a, b], "reviewer", "reviewer: x", "sonnet", None)
+        self.assertEqual([f["title"] for f in out], ["first fixed", "second fixed"])
+
+    def test_still_incomplete_is_labelled_from_the_retried_version(self):
+        run = self.stub_run({"findings": [dict(finding(confidence="maybe"), index=1)]})   # steps fixed, confidence broken
+        out = rs.complete_findings(run, [finding(steps=[])], "reviewer", "reviewer: x", "sonnet", None)
+        self.assertEqual(len(out[0]["incomplete"]), 1)
+        self.assertIn("confidence", out[0]["incomplete"][0])
+        self.assertEqual(out[0]["steps"], ["open two tabs", "refund in both"])
+
+    def test_an_answer_without_index_is_not_paired(self):
+        run = self.stub_run({"findings": [finding(title="no index")]})
+        out = rs.complete_findings(run, [finding(steps=[])], "reviewer", "reviewer: x", "sonnet", None)
         self.assertEqual(out[0]["incomplete"], ["steps"])
 
     def test_complete_findings_make_no_call(self):
@@ -212,7 +243,7 @@ class Ledger(Repo):
         rec = {"findings": [
             {"id": "F1", "file": "app/Http/Controllers/OrderController.php", "rule": None, "title": "Controller skips the check",
              "status": "disputed", "last_checked": self.base, "where": "x"},
-            {"id": "F2", "file": "app/Services/WalletService.php", "rule": "TX3", "title": "old title",
+            {"id": "F2", "file": "app/Services/WalletService.php", "rule": "TX3", "title": "old title", "line": 12,
              "status": "fixed", "last_checked": self.base, "where": "x"},
             {"id": "F3", "file": "app/Services/WalletService.php", "rule": "L9", "title": "Balance name is wrong",
              "status": "won't fix", "last_checked": self.base, "where": "x"}]}
@@ -223,6 +254,31 @@ class Ledger(Repo):
         self.assertEqual([d["ledger_id"] for d in dropped], ["F1"])
         self.assertEqual(dropped[0]["drop_note"], "the code is unchanged")
         self.assertEqual([(f["id"], f["status"]) for f in kept], [("F2", "regressed"), ("F3", "open")])
+
+    def test_same_rule_elsewhere_in_the_file_is_a_new_finding(self):
+        rec = {"findings": [{"id": "F2", "file": "app/Services/WalletService.php", "rule": "TX3", "line": 90,
+                             "title": "Export totals skip cancelled orders", "status": "won't fix",
+                             "last_checked": self.head, "where": "x"}]}
+        kept, dropped = rs.match_ledger([finding()], rec, self.repo, self.head)   # TX3 at line 10, another problem
+        self.assertEqual(dropped, [])
+        self.assertNotIn("id", kept[0])
+
+    def test_same_rule_close_title_or_near_line_matches(self):
+        row = {"id": "F2", "file": "app/Services/WalletService.php", "rule": "TX3", "line": 200,
+               "title": "Wallet goes negative on two refunds", "status": "open"}
+        self.assertTrue(rs.ledger_match(finding(), row))                      # title close enough with the rule
+        far = dict(row, title="Something else entirely", line=35)
+        self.assertTrue(rs.ledger_match(finding(), far))                     # line 10 vs 35: within 30 lines
+        self.assertFalse(rs.ledger_match(finding(rule="TX4"), far))          # no rule match, no title match
+
+    def test_renamed_file_matches_through_its_old_path(self):
+        rec = {"findings": [{"id": "F5", "file": "app/Services/OldWallet.php", "rule": "TX3", "line": 10,
+                             "title": "Wallet goes negative when two refunds run at once", "status": "open", "where": "x"}]}
+        kept, _ = rs.match_ledger([finding()], rec, self.repo, self.head)
+        self.assertNotIn("id", kept[0])
+        kept, _ = rs.match_ledger([finding()], rec, self.repo, self.head,
+                                  {"app/Services/WalletService.php": "app/Services/OldWallet.php"})
+        self.assertEqual((kept[0]["id"], kept[0]["status"]), ("F5", "open"))
 
     def test_record_round_trip(self):
         path = os.path.join(self.tmp, "RECORD.md")
@@ -274,6 +330,106 @@ class Origin(Repo):
         self.assertEqual([(c["id"], c["line"]) for c in got], [("S1", 10)])
 
 
+class Rename(Repo):
+    """The feature also renames the controller and changes one line of it."""
+
+    def setUp(self):
+        super().setUp()
+        r = self.repo
+        git("mv", "app/Http/Controllers/OrderController.php", "app/Http/Controllers/OrdersController.php", cwd=r)
+        path = os.path.join(r, "app/Http/Controllers/OrdersController.php")
+        write(path, CONTROLLER.replace("// controller 5\n", "$this->middleware('auth');\n"))
+        git("add", "-A", cwd=r)
+        git("commit", "-q", "-m", "rename", cwd=r)
+        self.head = git("rev-parse", "HEAD", cwd=r)
+        self.setup["shas"].update(head=self.head, feature=self.head)
+        files = rv.changed_files(r, self.base)
+        for f in files:
+            f["kinds"] = rv.kinds_of(f["path"], rv.DEFAULT_KINDS)
+            f["rule_files"] = []
+        self.setup["changed_files"] = files
+
+    def test_rename_is_diffed_against_its_old_path(self):
+        f = next(x for x in self.setup["changed_files"] if x["path"].endswith("OrdersController.php"))
+        self.assertEqual(f.get("old_path"), "app/Http/Controllers/OrderController.php")
+        self.assertEqual(rs.hunks(self.repo, self.base, self.head, f["path"], f["old_path"]), [[5, 5]])
+        text, _ = rs.file_diff(self.repo, self.base, self.head, f["path"], old_path=f["old_path"])
+        self.assertNotIn("+// controller 3", text)
+
+    def test_untouched_lines_of_a_renamed_file_are_already_on_main(self):
+        where = {"file": "app/Http/Controllers/OrdersController.php"}
+        o = rs.decide_origin(self.run_obj(), finding(where=dict(where, line=3), origin="introduced"))
+        self.assertEqual((o["origin"], o["origin_checked"]), ("already on main", "script"))
+        o = rs.decide_origin(self.run_obj(), finding(where=dict(where, line=5), origin="already on main"))
+        self.assertEqual((o["origin"], o["origin_checked"]), ("introduced", "script"))
+
+
+class DeepPlaces(Repo):
+    def commit(self, path, text):
+        write(os.path.join(self.repo, path), text)
+        git("add", "-A", cwd=self.repo)
+        git("commit", "-q", "-m", "more", cwd=self.repo)
+        self.head = git("rev-parse", "HEAD", cwd=self.repo)
+        self.setup["shas"].update(head=self.head, feature=self.head)
+        files = rv.changed_files(self.repo, self.base)
+        for f in files:
+            f["kinds"] = rv.kinds_of(f["path"], rv.DEFAULT_KINDS)
+            f["rule_files"] = []
+        self.setup["changed_files"] = files
+
+    def places(self, high_risk=()):
+        return {(p["file"], p["start"]): p["kinds"] for p in rs.deep_places(self.run_obj(), high_risk)}
+
+    def test_money_and_permission_words_send_a_hunk(self):
+        routes = "<?php\nRoute::get('/a', A::class);\nRoute::post('/sales', S::class)->middleware('can:sell');\n"
+        write(os.path.join(self.repo, "routes/web.php"), routes)
+        git("add", "-A", cwd=self.repo)
+        git("commit", "-q", "-m", "routes", cwd=self.repo)
+        self.base = git("rev-parse", "HEAD", cwd=self.repo)
+        self.setup["shas"]["target"] = self.base
+        self.commit("routes/web.php", routes.replace("->middleware('can:sell')", ""))   # the permission is dropped
+        self.commit("app/Livewire/CartHandler.php", "<?php\nclass CartHandler {\n  public $label = 'x';\n"
+                    "  function sum() { return $this->total - $this->discount; }\n}\n")
+        got = self.places()
+        self.assertEqual(got[("routes/web.php", 3)], ["auth"])
+        self.assertIn("money", got[("app/Livewire/CartHandler.php", 1)])
+        self.assertNotIn(("app/Services/NewThing.php", 1), got)          # no money or permission words in it
+
+    def test_high_risk_file_from_the_change_map(self):
+        got = self.places(high_risk={"app/Services/NewThing.php"})
+        self.assertEqual(got[("app/Services/NewThing.php", 1)], ["high risk"])
+
+    def test_words_come_from_the_profile(self):
+        run = self.run_obj()
+        with mock.patch.object(rs, "profile_attr", return_value={"money": ["NewThing"]}):
+            got = {(p["file"], p["start"]) for p in rs.deep_places(run)}
+        self.assertIn(("app/Services/NewThing.php", 1), got)
+
+    def test_pms_profile_kinds_catch_the_pos_cart(self):
+        import workboy as fm
+        pms = fm.load_profile("pms")
+        self.assertIn("money", rv.kinds_of("app/Livewire/CartHandler.php", pms.REVIEW_KINDS))
+        self.assertIn("money", rv.kinds_of("app/DTOs/PromotionData.php", pms.REVIEW_KINDS))
+        self.assertTrue(any(p.search("$copay") for p in rs.deep_words({"repo": {"profile": "pms", "path": self.tmp}})["money"]))
+
+
+class OffloadRating(unittest.TestCase):
+    def test_result_words(self):
+        self.assertEqual(rs.offload_result(0, 0, 0), "partial")      # an empty answer proves nothing
+        self.assertEqual(rs.offload_result(2, 2, 2), "good")
+        self.assertEqual(rs.offload_result(2, 1, 2), "partial")
+        self.assertEqual(rs.offload_result(2, 0, 2), "bad")
+        self.assertEqual(rs.offload_result(2, 0, 0), "partial")      # nobody ruled
+
+    def test_rated_from_the_reviewers_rulings(self):
+        run = mock.Mock()
+        run.offload = {"id": "abc", "total": 3, "found": 2, "ids": ["S1", "S2"]}
+        results = [{"sweep": [{"id": "S1", "ruling": "confirmed"}, {"id": "S2", "ruling": "rejected"}]}]
+        with mock.patch.object(rs.subprocess, "run") as sp:
+            self.assertEqual(rs.rate_offload(run, results), "partial")
+        self.assertEqual(sp.call_args[0][0][:4], ["offload", "feedback", "abc", "partial"])
+
+
 # ---------------------------------------------------------------- a whole run
 
 class Agents:
@@ -307,7 +463,8 @@ class Agents:
                         "corrections": [{"summary": "Adds refunds; the wallet debit changes too."}], "cleared": [],
                         "not_verified": []},
                "fix": {"findings": [dict(finding(title="Refund button shows the wrong label", severity="Minor", rule=None,
-                                                 where={"line": 18}, whats_wrong="the button says Return instead of Refund"))]},
+                                                 where={"line": 18}, whats_wrong="the button says Return instead of Refund"),
+                                         index=1)]},
                "sweep": []}[kind]
         return {"text": "```json\n" + json.dumps(out) + "\n```", "cost": 0.25, "error": False, "model": model, "seconds": 1}
 
@@ -363,6 +520,7 @@ class WholeRun(Repo):
         self.assertEqual(review.count("Verdict: approve | reject · reason:"), 3)
         self.assertIn("### F1 · Critical · DB2 · Migration drops", review)
         self.assertIn("### F2 · Major · TX3", review)
+        self.assertNotIn("**Incomplete:**", review)                              # the retry was paired by its index
         self.assertIn("confirmed by the deep check: traced both tabs", review)
         self.assertIn("introduced by this PR (checked against the diff by the script", review)
         self.assertIn("## Rule notes with no user impact", review)
@@ -377,6 +535,8 @@ class WholeRun(Repo):
         self.assertIn("## Review rounds", record)
 
         self.assertEqual(setup["status"], "reviewed")
+        self.assertIn("Opus ran the deep check", review)
+        self.assertNotIn("INCOMPLETE", review)
         self.assertAlmostEqual(setup["cost_usd"], 1.25)
         self.assertEqual(setup["stages"]["deep check"]["model"], "opus")
         self.assertIn("reviewer: refunds flow", setup["stages"])
@@ -415,6 +575,38 @@ class WholeRun(Repo):
         setup, _ = self.go(flaky)
         review = self.read(setup["review"]["file"])
         self.assertIn("the reviewer of refunds flow gave no usable answer", review)
+        self.assertIn("**Result:** INCOMPLETE: the reviewer of refunds flow failed (not reviewed: "
+                      "app/Services/WalletService.php", review)
+        self.assertNotIn("No findings: the reviewers found nothing", review)
+        self.assertEqual(setup["status"], "reviewed-incomplete")
+        self.assertIn("INCOMPLETE: the reviewer of refunds flow failed", self.read("RECORD.md"))
+        self.assertFalse(any("reviewer of refunds flow" in w for w in setup["warnings"]))   # stage warnings stay per run
+        self.go(Agents(self), setup)                                     # a clean rerun: last run's warning is gone
+        review = self.read(setup["review"]["file"])
+        self.assertNotIn("gave no usable answer", review)
+        self.assertEqual(setup["status"], "reviewed")
+
+    def test_a_failed_deep_check_is_not_reported_as_done(self):
+        agents = Agents(self)
+        orig = agents.__call__
+
+        def flaky(prompt, *a):
+            if prompt.lstrip().startswith("You are the deep check"):
+                return {"text": "", "cost": 0.1, "error": True, "model": "opus"}
+            return orig(prompt, *a)
+        setup, _ = self.go(flaky)
+        review = self.read(setup["review"]["file"])
+        self.assertIn("**Result:** INCOMPLETE: the deep check failed (not checked: app/Services/WalletService.php", review)
+        self.assertNotIn("Opus ran the deep check", review)
+        self.assertIn("the Opus deep check failed", review)
+        self.assertEqual(setup["status"], "reviewed-incomplete")
+
+    def test_incomplete_status_is_never_done(self):
+        setup = dict(self.setup, status="reviewed-incomplete", run_slug="r1", park_reason="INCOMPLETE: x",
+                     repo=dict(self.setup["repo"], common=os.path.join(self.repo, ".git")))
+        with mock.patch.object(rv.runstatus, "write") as w:
+            rv.write_status(setup)
+        self.assertEqual(w.call_args[0][0]["status"], "parked")
 
 
 if __name__ == "__main__":

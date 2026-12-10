@@ -34,7 +34,8 @@ Reply with one JSON object and nothing else (a ```json block is fine):
     {"path": "app/Services/OrderService.php", "layer": "services",
      "what": "what changed in it: methods added, changed or removed",
      "why": "why, as far as the diff and the PR text show it",
-     "unusual": "unusual code worth a look in this file (like a status check skipped for drafts), or null"}
+     "unusual": "unusual code worth a look in this file (like a status check skipped for drafts), or null",
+     "risk": "high | medium | low: high when a mistake here could lose money, leak data or let the wrong user act"}
   ],
   "routes": [
     {"route": "the route or screen (like POST /api/orders, or the Orders > New order screen)",
