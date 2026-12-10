@@ -170,7 +170,27 @@ blockers all exist and are closed, in file name order. A missing blocker file is
 fast-forward; it starts a run for the first frontier ticket (run slug from the file name, `-2`, `-3` if taken; vars
 `ticket`, `ticket_slug`, `map`, `category`; the ticket is the `--spec`); polls the run every 30 s
 (`WORKBOY_QUEUE_POLL` overrides); and when it is done checks the ticket is closed on main. A run that parks, fails,
-stops or waits ends the queue and writes `~/Projects/workboy/data/parked/<repo>-<ticket>.md` (`WORKBOY_PARKED_DIR`
+stops or waits ends the queue and writes `<data folder>/parked/<repo>-<ticket>.md` (`WORKBOY_PARKED_DIR`
 overrides) with the stage, the last report and the resume command. It also stops at `--max` runs, at `--budget-usd`,
 or when no ticket is left (the owner's tickets are listed). One queue per repo (a lock in the state dir); `--detach`
 runs it in the background and prints the log path. `--dry-run` lists what would run and starts nothing.
+
+## Every run's status in one place (`data/runs/`)
+
+Each run keeps its full state inside the repo it runs on (`.git/workboy/runs/<run>/`). So that one place shows every
+run on the machine, each run also writes a small summary into the data folder whenever its state changes:
+
+    <data folder>/runs/<repo>-<run>/status.json
+
+The data folder is `WORKBOY_DATA_DIR`, or `~/Projects/workboy/data` when that is not set. Parked notes from
+`workboy queue` go to `<data folder>/parked/` too.
+
+`status.json` says which repo and run it is, what kind of run (`build` for now), the ticket, the current stage in
+plain words, the state (`running`, `waiting`, `parked`, `failed`, `done` or `stopped`), the question when the run waits
+for you, when it started and last changed, the cost so far, the worktree, the log of the current stage and the
+command that resumes it. A run that crashed (engine error, or a step that died twice) shows as `failed`; one paused
+by a usage limit shows as `running`, since it goes on by itself.
+
+The file is replaced in one step, so a reader never sees half of it. If it cannot be written (a full disk, a missing
+folder), the run goes on and one line is logged. The tests point `WORKBOY_DATA_DIR` at a temp folder (`testenv.py`,
+imported first by every test file), so they never touch your real data.

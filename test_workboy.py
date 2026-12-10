@@ -4,6 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import testenv  # noqa: E402,F401  (first: tests write into a temp data folder, never the real one)
 import workboy  # noqa: E402
 
 PROFILE = workboy.load_profile("pms")

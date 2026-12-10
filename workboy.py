@@ -32,6 +32,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import repoconfig  # noqa: E402
 import runsdoc  # noqa: E402  (after the path fix: workboy.py may run from anywhere)
+import runstatus  # noqa: E402
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
 DB_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
@@ -742,6 +743,7 @@ def cmd_rm(args, profile):
         load_profile(rec["profile"]).teardown(sys.modules[__name__], rec, args.force, args.delete_branch)
         say(f"run '{slug}' closed")
         runsdoc.refresh(common)
+        runstatus.write_from_disk(common, slug)
         return 0
     wt, branch = rec["path"], rec["branch"]
     wt_exists = os.path.isdir(wt)
@@ -780,6 +782,7 @@ def cmd_rm(args, profile):
     save_run(common, rec)
     say(f"run '{slug}' closed (record kept in {run_json_path(common, slug)})")
     runsdoc.refresh(common)
+    runstatus.write_from_disk(common, slug)
     return 0
 
 

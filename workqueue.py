@@ -27,6 +27,7 @@ import time
 import argparse
 
 import engine
+import runstatus
 import tooling
 import workboy as fm
 
@@ -259,7 +260,7 @@ def take_lock(main_dir):
 
 
 def parked_dir():
-    return os.environ.get("WORKBOY_PARKED_DIR") or os.path.expanduser("~/Projects/workboy/data/parked")
+    return os.environ.get("WORKBOY_PARKED_DIR") or os.path.join(runstatus.data_dir(), "parked")
 
 
 def last_report(common, slug, st):

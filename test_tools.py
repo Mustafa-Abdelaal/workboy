@@ -14,6 +14,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import testenv  # noqa: E402,F401  (first: tests write into a temp data folder, never the real one)
 import workboy  # noqa: E402
 import tooling  # noqa: E402
 

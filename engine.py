@@ -29,6 +29,7 @@ import traceback
 import adapters
 import claude_adapter
 import runsdoc
+import runstatus
 import workboy as fm
 import tooling
 import landing
@@ -188,6 +189,7 @@ def load_state(common, slug):
 def save_state(st):
     write_json(state_path(st["common"], st["slug"]), st)
     runsdoc.refresh(st["common"])   # WORKBOY-RUNS.md in the main checkout; never raises
+    runstatus.write(st)             # <data dir>/runs/<repo>-<slug>/status.json; never raises
 
 
 def event(st, msg):
@@ -1736,6 +1738,7 @@ def loop_main(common, slug):
                 save_state(st)      # also rewrites WORKBOY-RUNS.md
             else:
                 write_json(state_path(st["common"], st["slug"]), st)   # only the health numbers of the running step
+                runstatus.write(st)   # keeps the cost so far current; never raises
             last, last_core = dumped, core
         if not go:
             return 0
