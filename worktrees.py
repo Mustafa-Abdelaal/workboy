@@ -301,7 +301,8 @@ def run_records(main):
         info = {"slug": rec.get("slug") or slug, "state": state or "made by hand, no pipeline",
                 "active": (not closed) and st.get("status") in ACTIVE_RUN_STATES,
                 "closed": closed, "profile": rec.get("profile", "pms"),
-                "ticket": (st.get("vars") or {}).get("ticket_slug")}
+                "ticket": (st.get("vars") or {}).get("ticket_slug"),
+                "project": rec.get("project"), "container": rec.get("container")}
         key = os.path.realpath(rec["path"])
         if key not in out or not closed:   # an open run wins over an old closed one at the same path
             out[key] = info
@@ -314,9 +315,83 @@ def running_containers():
     return [x.strip() for x in out.splitlines() if x.strip()] if rc == 0 else None
 
 
-def containers_for(path, names):
+def containers_for(path, names, run=None):
+    """Running containers that belong to the worktree: its folder name is in the container's name, or the container
+    is its workboy run's own (the recorded container name, or any container of the run's compose project)."""
     folder = os.path.basename(path.rstrip("/")).lower()
-    return [n for n in names or [] if folder and folder in n.lower()]
+    own = (run or {}).get("container")
+    project = (run or {}).get("project")
+    return [n for n in names or [] if (folder and folder in n.lower()) or (own and n == own)
+            or (project and (n.startswith(project + "-") or n.startswith(project + "_")))]
+
+
+def unreachable(main, head):
+    """How many commits of head are on no local branch and no remote branch; None when git could not say."""
+    n = git_ok(main, "rev-list", "--count", head, "--not", "--branches", "--remotes")
+    return int(n) if n and n.isdigit() else None
+
+
+def rescue(main, head):
+    """Keep head's commits on a new branch `workboy/rescued-<short sha>` (a suffix when taken): (name, error)."""
+    short = git_ok(main, "rev-parse", "--short", head) or head[:7]
+    base = name = f"workboy/rescued-{short}"
+    i = 2
+    while git_ok(main, "rev-parse", "-q", "--verify", f"refs/heads/{name}") is not None:
+        name, i = f"{base}-{i}", i + 1
+    rc, _, err = git(main, "branch", name, head)
+    return (name, None) if rc == 0 else (None, err.strip() or "git branch failed")
+
+
+def prune_plan(main):
+    """[{name, path, lost}] for every entry plain `git worktree prune` would clear in this repo right now (path None
+    when git's record does not say where the folder was; lost: commits on no branch or remote, None when unknown, 0
+    for a worktree that had a branch). None when git could not say."""
+    rc, out, err = git(main, "worktree", "prune", "--dry-run", "-v")
+    common = common_dir(main)
+    if rc != 0 or not common:
+        return None
+    plan = []
+    for line in (out + "\n" + err).splitlines():
+        m = re.match(r"^Removing worktrees/(.+?): ", line)
+        if not m:
+            continue
+        adm = os.path.join(common, "worktrees", m.group(1))
+        path = head = None
+        try:
+            with open(os.path.join(adm, "gitdir")) as f:
+                gd = f.read().strip()
+            path = os.path.dirname(gd) if gd else None
+        except OSError:
+            pass
+        try:
+            with open(os.path.join(adm, "HEAD")) as f:
+                head = f.read().strip()
+        except OSError:
+            pass
+        lost = None
+        if head and head.startswith("ref:"):
+            lost = 0
+        elif head:
+            lost = unreachable(main, head)
+        plan.append({"name": m.group(1), "path": path, "lost": lost})
+    return plan
+
+
+def prune_blockers(main, allowed):
+    """(plan, [reasons not to run plain `git worktree prune` in this repo]): it would clear an entry not in allowed
+    (real paths the owner confirmed for deletion), or a detached one whose commits would be lost."""
+    plan = prune_plan(main)
+    if plan is None:
+        return None, ["git could not list what `git worktree prune` would clear"]
+    why = []
+    for p in plan:
+        where = f"`{tilde(p['path'])}`" if p["path"] else f"git's record `{p['name']}`"
+        if not p["path"] or os.path.realpath(p["path"]) not in allowed:
+            why.append(f"{where} is not marked delete")
+        elif p["lost"] is None or p["lost"] > 0:
+            n = "some commits" if p["lost"] is None else plural(p["lost"], "commit")
+            why.append(f"{where} has no branch and {n} on no branch or remote")
+    return plan, why
 
 
 def notes(data_dir):
@@ -366,6 +441,8 @@ def facts_for(wt, name, main, listed, ref, stale, runs, containers, parked, cfg)
         e["last_date"], e["last_author"], e["last_subject"] = log.split("\x00")
     n = git_ok(main, "rev-list", "--count", head, "--not", "--remotes") if head else None
     e["unpushed"] = int(n) if n and n.isdigit() else None
+    e["detached"] = not branch
+    e["lost"] = unreachable(main, head) if (not branch and head) else 0
     e["on_remote"] = bool(branch) and git_ok(main, "rev-parse", "-q", "--verify", f"refs/remotes/origin/{branch}") is not None
     e["merged"] = None
     e["ahead"] = e["behind"] = None
@@ -384,7 +461,7 @@ def facts_for(wt, name, main, listed, ref, stale, runs, containers, parked, cfg)
     e["real_files"] = [x for x in e["files"] if not is_leftover(x)]
     e["diffstat"] = (git_ok(path, "diff", "--shortstat", "HEAD") or "") if e["files"] else ""
     e["run"] = runs.get(os.path.realpath(path))
-    e["containers"] = [] if prunable else containers_for(path, containers)
+    e["containers"] = [] if prunable else containers_for(path, containers, e["run"])
     e["docker_unknown"] = containers is None
     e["parked"] = notes_pointing_at(path, branch, cfg["projects_dir"], parked)
     e["reviews"] = reviews_for(branch, path, cfg["data_dir"])
@@ -719,7 +796,9 @@ def render(entries, meta):
         out.append(f"> {meta['cleaned']}")
     out.append("> To change a verdict, edit the word in the Verdict column (`delete`, `check first` or `keep`), then "
                "run `workboy worktrees clean`: it checks every `delete` row again, asks you, and deletes those folders.")
-    out.append("> Deleting a worktree removes only the folder; its branch and commits stay in the repo.")
+    out.append("> Deleting a worktree removes only the folder; its branch and commits stay in the repo. A worktree with "
+               "no branch (detached) whose commits are on no branch or remote first gets a new branch "
+               "`workboy/rescued-<commit>` holding them, so they stay in the repo too.")
     out += ["", "## Words used here", "",
             "- **Worktree**: a second (third, ...) working folder of the same repo, each with its own branch checked "
             "out. The main clone is the original folder.",
@@ -850,6 +929,8 @@ def recheck(e_old, owner_set, cfg, containers, parked, do_fetch=True, fetched=No
         return e, "it changed since the report (new commits or uncommitted files); run `workboy worktrees report` again"
     if e["prunable"]:
         return e, None
+    if containers is None:
+        return e, "could not ask Docker whether a container is still using it"
     if e["files"]:
         return e, f"it now has uncommitted work ({plural(len(e['files']), 'file')})"
     if e.get("status_failed"):
@@ -877,12 +958,29 @@ def confirm(n, out):
 def remove(e, out):
     """Delete one worktree. Returns None, or the error text."""
     main = e["main_clone"]
+    wts = {os.path.realpath(w["path"]): w for w in list_worktrees(main)}
     if e.get("prunable"):
+        if os.path.realpath(e["path"]) not in wts:
+            return None   # an earlier prune of this repo already cleared it
+        _, why = prune_blockers(main, set(e.get("prune_ok") or ()))
+        if why:
+            return "not pruning: " + "; ".join(why)
         rc, _, err = git(main, "worktree", "prune")
         if rc != 0:
             return err.strip() or "git worktree prune failed"
         still = {os.path.realpath(w["path"]) for w in list_worktrees(main)}
         return "git still lists it after prune" if os.path.realpath(e["path"]) in still else None
+    cur = wts.get(os.path.realpath(e["path"])) or {}
+    head = cur.get("head") or e.get("head")
+    if not cur.get("branch") and head:
+        lost = unreachable(main, head)
+        if lost is None or lost > 0:
+            name, err = rescue(main, head)
+            if err:
+                return "could not keep its commits on a new branch first: " + err
+            e["rescued"] = name
+            n = "its commits" if lost is None else f"its {plural(lost, 'commit')}"
+            print(f"kept {n} (no branch) on new branch {name}", file=out)
     run = e.get("run")
     if run and not run.get("closed"):
         import argparse
@@ -926,7 +1024,23 @@ def clean(cfg=None, yes=False, do_fetch=True, out=None, interactive=None, ask=No
         if why:
             skipped.append((old, why))
         else:
-            ready.append(dict(old, **{k: fresh[k] for k in ("prunable", "run", "head", "fingerprint")}))
+            ready.append(dict(old, **{k: fresh[k] for k in ("prunable", "run", "head", "fingerprint", "branch",
+                                                            "detached", "lost")}))
+    # plain `git worktree prune` clears every prunable entry of a repo: only run it where all of them are confirmed
+    prunes = {}
+    for main in dict.fromkeys(e["main_clone"] for e in ready if e.get("prunable")):
+        allowed = {os.path.realpath(e["path"]) for e in ready if e["main_clone"] == main and e.get("prunable")}
+        plan, why = prune_blockers(main, allowed)
+        if why:
+            for e in [x for x in ready if x["main_clone"] == main and x.get("prunable")]:
+                ready.remove(e)
+                skipped.append((e, "`git worktree prune` would also clear what it should not: " + "; ".join(why)
+                                + f". Prune by hand once you are sure: `git -C {tilde(main)} worktree prune`"))
+        else:
+            prunes[main] = plan
+            for e in ready:
+                if e["main_clone"] == main and e.get("prunable"):
+                    e["prune_ok"] = sorted(allowed)
     for old, why in skipped:
         print(f"skipped {tilde(old['path'])} ({old['repo']}): {why}", file=out)
     if not ready:
@@ -934,7 +1048,13 @@ def clean(cfg=None, yes=False, do_fetch=True, out=None, interactive=None, ask=No
         return 0
     print("", file=out)
     for e in ready:
-        print(f"  {e['repo']}  {tilde(e['path'])}  {e.get('branch') or '(detached)'}", file=out)
+        extra = ""
+        if not e.get("prunable") and not e.get("branch") and (e.get("lost") is None or e.get("lost")):
+            extra = "  (its commits are on no branch: they will be kept on a new branch workboy/rescued-<commit>)"
+        print(f"  {e['repo']}  {tilde(e['path'])}  {e.get('branch') or '(detached)'}{extra}", file=out)
+    for main, plan in prunes.items():
+        print(f"  `git worktree prune` in {tilde(main)} will clear: "
+              + ", ".join(tilde(p["path"]) for p in plan), file=out)
     print(f"{plural(len(ready), 'worktree')} to delete.", file=out)
     if not yes:
         interactive = sys.stdin.isatty() if interactive is None else interactive
@@ -969,6 +1089,10 @@ def clean(cfg=None, yes=False, do_fetch=True, out=None, interactive=None, ask=No
     if deleted:
         today = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         meta["cleaned"] = f"`workboy worktrees clean` deleted {plural(len(deleted), 'worktree')} on {today}."
+    rescued = [e["rescued"] for e in ready if e.get("rescued")]
+    if rescued:
+        meta["cleaned"] = ((meta.get("cleaned") or "") + " Commits of detached worktrees were kept on new branches: "
+                           + ", ".join(f"`{r}`" for r in rescued) + ".").strip()
     save(cfg, remaining, meta, st.get("model_cache") or {})
     print(f"{plural(len(deleted), 'worktree')} deleted; {md_path(cfg)} updated", file=out)
     return 0 if len(deleted) == len(ready) else 1

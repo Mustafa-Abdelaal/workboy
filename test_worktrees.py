@@ -386,5 +386,106 @@ class Clean(WorktreesCase):
         self.assertEqual(workboy.load_run(common, "z")["status"], "closed")
 
 
+class SafetyGaps(WorktreesCase):
+    def detached(self, name, commits=1):
+        path = os.path.join(self.projects, name)
+        git("worktree", "add", "-q", "--detach", path, "main", cwd=self.main)
+        for i in range(commits):
+            write(os.path.join(path, f"{name}{i}.txt"), "work\n")
+            git("add", "-A", cwd=path)
+            git("commit", "-q", "-m", f"detached work {i}", cwd=path)
+        return path, git("rev-parse", "HEAD", cwd=path)
+
+    def test_owner_delete_of_a_detached_worktree_keeps_its_commits_on_a_rescue_branch(self):
+        path, head = self.detached("lone", commits=2)
+        short = git("rev-parse", "--short", head, cwd=self.main)
+        git("branch", f"workboy/rescued-{short}", "main", cwd=self.main)   # the plain name is taken
+        self.report(use_model=False)
+        self.assertIn("workboy/rescued-<commit>", self.md())
+        self.set_md_verdict(path, "delete")
+        rc, out = self.clean(yes=True)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(os.path.exists(path))
+        name = f"workboy/rescued-{short}-2"
+        self.assertIn("will be kept on a new branch", out)
+        self.assertIn(f"on new branch {name}", out)
+        self.assertEqual(git("rev-parse", name, cwd=self.main), head)
+        self.assertIn(f"`{name}`", self.md())
+
+    def test_detached_worktree_whose_commits_are_on_a_branch_gets_no_rescue_branch(self):
+        path, head = self.detached("lone2", commits=1)
+        git("branch", "feat/has-it", head, cwd=self.main)
+        self.report(use_model=False)
+        self.set_md_verdict(path, "delete")
+        rc, out = self.clean(yes=True)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(git("branch", "--list", "workboy/rescued-*", cwd=self.main), "")
+
+    def test_docker_that_cannot_be_asked_blocks(self):
+        a = self.wt("a", "feat/a")
+        self.report(use_model=False)
+        with mock.patch.object(worktrees, "running_containers", lambda: None):
+            rc, out = self.clean(yes=True)
+        self.assertTrue(os.path.isdir(a))
+        self.assertIn("could not ask Docker whether a container is still using it", out)
+
+    def test_the_run_container_is_matched_by_its_recorded_name(self):
+        path = self.wt("pms-run-z", "feat/z")
+        common = os.path.join(self.main, ".git")
+        runs = os.path.join(common, "workboy", "runs")
+        write(os.path.join(runs, "z", "run.json"), json.dumps({
+            "slug": "z", "status": "running", "path": path, "profile": "pms", "project": "rx-run-z",
+            "container": "rx-run-z-laravel.test-1"}))
+        write(os.path.join(runs, "z", "state.json"), json.dumps({"status": "done"}))
+        self.report(use_model=False)
+        self.containers = ["rx-run-z-laravel.test-1", "rx-run-other-laravel.test-1"]
+        rc, out = self.clean(yes=True)
+        self.assertTrue(os.path.isdir(path))
+        self.assertIn("Docker container is running for it: rx-run-z-laravel.test-1", out)
+        self.assertEqual(worktrees.containers_for(path, ["rx-run-z_mysql_1", "x"], {"project": "rx-run-z"}),
+                         ["rx-run-z_mysql_1"])
+
+    def test_prune_runs_only_when_it_clears_nothing_else(self):
+        gone = self.wt("gone", "feat/gone")
+        kept = self.wt("kept", "feat/kept")
+        self.report(use_model=False)
+        shutil.rmtree(gone)
+        shutil.rmtree(kept)
+        self.set_md_verdict(kept, "keep")
+        rc, out = self.clean(yes=True)
+        self.assertIn(f"skipped {gone}", out)
+        self.assertIn(f"`{kept}` is not marked delete", out)
+        listed = git("worktree", "list", cwd=self.main)
+        self.assertIn(gone, listed)
+        self.assertIn(kept, listed)
+        # once the other one is marked delete too, both go in one prune, shown before asking
+        self.report(use_model=False)
+        self.set_md_verdict(kept, "delete")
+        rc, out = self.clean(yes=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("`git worktree prune` in", out)
+        line = next(x for x in out.splitlines() if "will clear:" in x)
+        self.assertIn(gone, line)
+        self.assertIn(kept, line)
+        listed = git("worktree", "list", cwd=self.main)
+        self.assertNotIn(gone, listed)
+        self.assertNotIn(kept, listed)
+
+    def test_prune_never_drops_a_detached_record_with_lost_commits(self):
+        gone = self.wt("gone", "feat/gone")
+        lone, head = self.detached("lone", commits=1)
+        self.report(use_model=False)
+        shutil.rmtree(gone)
+        shutil.rmtree(lone)
+        self.report(use_model=False)
+        self.set_md_verdict(lone, "delete")
+        rc, out = self.clean(yes=True)
+        self.assertIn(f"`{lone}` has no branch and 1 commit on no branch or remote", out)
+        listed = git("worktree", "list", cwd=self.main)
+        self.assertIn(gone, listed)
+        self.assertIn(lone, listed)
+
+
 if __name__ == "__main__":
     unittest.main()
