@@ -57,8 +57,10 @@ When you are done, reply with one JSON object and nothing else (a ```json block 
 {
   "rulings": [{"ref": 1, "ruling": "confirm | downgrade | reject", "severity": "the new severity when downgraded", "reason": "why"}],
   "findings": [ <new finding objects the reviewers missed, in the format above> ],
-  "corrections": [ <corrections to the change map, same shapes as the reviewers use: {"file", "what", "why", "unusual"}, {"route", ...} or {"summary"}> ],
+  "corrections": [ <corrections to the change map: {"file", "what", "why", "methods", "watch_out", "dropped"}, {"route", "what_changed", "risk", "risk_reason", "qc"} or {"summary"}> ],
   "cleared": ["file:lines · why it is safe, one line each"],
   "not_verified": ["what you could not settle and what would settle it"]
 }
 ```
+
+{{corrections_rules}}

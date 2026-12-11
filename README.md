@@ -365,7 +365,7 @@ All in `data/reviews/<key>/`.
 | `setup.json` | Everything the setup found: the PR, its threads, changed files, kinds, rule files, entry points, costs |
 | `SETUP.md` | A plain summary of the setup, and why it parked if it did |
 | `spec.md` | The `--spec` text, when given |
-| `CHANGES.md` | The change map: what the PR does, files by layer, routes and screens, what QC should test |
+| `CHANGES.md` | The change map: what the PR does, the top things to look at, one block per file (by layer) with its methods, why and watch-out points, and one section per route or screen with its risk and a numbered list of QC tests. A correction from a reviewer or the deep check replaces the entry and takes any point it disproves out of every other place that repeats it |
 | `REVIEW-<date>.md` | The review you read and fill in; a second one the same day is `REVIEW-<date>-2.md` |
 | `REVIEW-<date>.json` | The same findings as data, used for posting |
 | `RECORD.md` | Every round, every finding's status and every PR thread, across reviews |

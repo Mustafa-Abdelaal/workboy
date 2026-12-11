@@ -536,7 +536,8 @@ class WholeRun(Repo):
             self.assertIn(p, phases)
 
         changes = self.read("CHANGES.md")
-        self.assertIn("debit now subtracts refunds without a lock Why: refunds *(corrected)*", changes)
+        self.assertIn("#### `WalletService.php` · changed · +1 / -1 lines *(corrected)*\n`app/Services/`\n\n"
+                      "debit now subtracts refunds without a lock\n\n**Why:** refunds\n", changes)
         self.assertIn("Adds refunds; the wallet debit changes too. *(corrected)*", changes)
         self.assertIn("| POST /api/refunds |", changes)
         self.assertIn("(no summary from the change map)", changes)              # NewThing.php was left out by Haiku
@@ -797,6 +798,108 @@ class Settle(WholeRun):
         agents = Agents(self)
         self.go(agents)
         self.assertNotIn("settle", [c[0] for c in agents.calls])
+
+
+class ChangeMapLayout(unittest.TestCase):
+    """CHANGES.md is laid out for scanning: one block per file, one section per route, and a correction that takes a
+    point away takes it away everywhere."""
+
+    FILES = [{"path": "app/Services/Stock/StockService.php", "status": "A", "added": 162, "deleted": 0, "kinds": ["service"]},
+             {"path": "app/Services/Stock/UpdateItemService.php", "status": "M", "added": 20, "deleted": 4, "kinds": ["service"]}]
+
+    def setup_(self):
+        return {"key": "k1", "pr": {"id": 7, "title": "Stock", "source_branch": "f", "target_branch": "main"},
+                "shas": {"feature": "abc"}, "changed_files": self.FILES}
+
+    def cmap(self, **over):
+        data = {"summary": "Checks stock.", "files": [
+                    {"path": "app/Services/Stock/StockService.php", "layer": "services", "what": "Reads stock for pharmacies.",
+                     "methods": [{"name": "pharmacyItems()", "does": "reads stock rows in one query"}, "`availableItems()`: the fill rule"],
+                     "why": "One owner of the fill rule.", "watch_out": ["A broken tenant disappears quietly.", "Nothing locks the stock."]},
+                    {"path": "app/Services/Stock/UpdateItemService.php", "layer": "services", "what": "Checks stock on update.",
+                     "why": "Refuse what no pharmacy holds.", "unusual": "The ownership check before validateStock() is not in the diff."}],
+                "routes": [{"route": "PATCH /api/items/{item} (Customer > Change quantity)", "what_changed": "Raises are checked.",
+                            "risk": "medium", "risk_reason": "A wrong check blocks a valid raise.",
+                            "qc": "1) Raise to 2.5: accepted. 2) Raise to 2.51: refused. 3) Confirm ownership is checked before validateStock() runs."}],
+                "unusual": ["A broken tenant disappears from the list with only a log line.",
+                            "The ownership check in UpdateItemService is not in the diff; confirm ownership is checked before validateStock()."]}
+        data.update(over)
+        return rs.normalise_map(data, self.FILES)
+
+    def test_file_block(self):
+        md = rs.render_changes(self.setup_(), self.cmap())
+        self.assertIn("#### `StockService.php` · new · 162 lines\n`app/Services/Stock/`\n\nReads stock for pharmacies.\n\n"
+                      "- `pharmacyItems()`: reads stock rows in one query\n- `availableItems()`: the fill rule\n\n"
+                      "**Why:** One owner of the fill rule.\n\n**Watch out:**\n\n- A broken tenant disappears quietly.\n"
+                      "- Nothing locks the stock.\n", md)
+        self.assertIn("#### `UpdateItemService.php` · changed · +20 / -4 lines\n", md)
+        self.assertNotIn("**Unusual:**", md)
+
+    def test_file_with_nothing_unusual_has_no_watch_out(self):
+        cmap = self.cmap()
+        cmap["files"][0]["watch_out"] = []
+        md = rs.render_changes(self.setup_(), cmap)
+        block = md.split("#### `StockService.php`")[1].split("####")[0]
+        self.assertNotIn("Watch out", block)
+
+    def test_route_section_has_a_real_qc_list(self):
+        md = rs.render_changes(self.setup_(), self.cmap())
+        self.assertIn("| PATCH /api/items/{item} (Customer > Change quantity) | medium |", md)
+        self.assertIn("### PATCH /api/items/{item} (Customer > Change quantity)\n\n**What changed:** Raises are checked.\n\n"
+                      "**Risk: medium.** A wrong check blocks a valid raise.\n\n**QC should test:**\n\n"
+                      "1. Raise to 2.5: accepted.\n2. Raise to 2.51: refused.\n3. Confirm ownership", md)
+        self.assertNotIn("1)", md)
+
+    def test_top_list_is_short(self):
+        cmap = self.cmap(top=[{"file": "app/Services/Stock/StockService.php", "point": f"point {i}. More words."} for i in range(8)])
+        md = rs.render_changes(self.setup_(), cmap)
+        top = md.split("## Top things to look at")[1].split("##")[0]
+        self.assertEqual(top.count("\n- "), 5)
+        self.assertIn("- `StockService.php`: point 0.", top)
+        self.assertNotIn("More words", top)
+
+    def test_correction_that_removes_a_point_removes_it_everywhere(self):
+        cmap = self.cmap()
+        rs.apply_corrections(cmap, [{"file": "app/Services/Stock/UpdateItemService.php",
+                                     "what": "The draft said the check was missing. Ownership is checked at line 53, before the stock check.",
+                                     "why": "A stranger never gets a stock answer.", "watch_out": [],
+                                     "dropped": ["ownership check before validateStock() not in the diff"]}], "deep check")
+        md = rs.render_changes(self.setup_(), cmap)
+        self.assertNotIn("not in the diff", md)                                  # gone from the file, the top list ...
+        self.assertNotIn("Confirm ownership", md)                                # ... and the route's QC steps
+        self.assertIn("A broken tenant disappears from the list", md)            # other points stay
+        self.assertIn("\n\nOwnership is checked at line 53, before the stock check.\n", md)
+        self.assertNotIn("The draft", md)                                        # no note to the drafter
+        self.assertIn("2. Raise to 2.51: refused.", md)
+
+    def test_old_style_correction_note_is_turned_into_a_drop(self):
+        cmap = self.cmap()
+        rs.apply_corrections(cmap, [{"file": "app/Services/Stock/UpdateItemService.php", "what": "Ownership is checked first.",
+                                     "unusual": "Remove the 'confirm ownership is checked before validateStock()' item from the list of unusual things."}],
+                             "reviewer")
+        md = rs.render_changes(self.setup_(), cmap)
+        self.assertNotIn("Remove the", md)
+        self.assertNotIn("not in the diff", md)
+        self.assertNotIn("Confirm ownership", md)
+
+    def test_corrected_route_keeps_its_new_qc(self):
+        cmap = self.cmap()
+        rs.apply_corrections(cmap, [{"route": "PATCH /api/items/{item} (Customer > Change quantity)",
+                                     "qc": ["Another customer's item returns 404 before any stock answer."]},
+                                    {"file": "app/Services/Stock/UpdateItemService.php", "watch_out": [],
+                                     "dropped": ["another customer's item returns 404"]}], "reviewer")
+        self.assertEqual(cmap["routes"][0]["qc"], ["Another customer's item returns 404 before any stock answer."])
+
+
+class FindingLayout(unittest.TestCase):
+    def test_labelled_parts_and_inline_lists(self):
+        f = finding(whats_wrong="Two things go wrong: 1) the lock is missing. 2) the total is rounded twice.")
+        f["id"] = "F1"
+        md = rs.render_finding(f)
+        self.assertIn("**What's wrong:** Two things go wrong:\n\n1. the lock is missing.\n2. the total is rounded twice.\n", md)
+        self.assertIn("**Where:**\n\n- File: `", md)
+        self.assertIn("\n- Reached from: ", md)
+        self.assertTrue(md.rstrip().endswith("Verdict: approve | reject · reason:"))
 
 
 if __name__ == "__main__":

@@ -85,6 +85,7 @@ def prompt_text(name, **values):
         text = f.read()
     values.setdefault("writing", _raw("writing"))
     values.setdefault("finding_format", _raw("finding-format"))
+    values.setdefault("corrections_rules", _raw("corrections"))
     for k, v in values.items():
         text = text.replace("{{" + k + "}}", str(v))
     return text
@@ -389,6 +390,8 @@ def change_map(run):
 
 
 def normalise_map(data, files):
+    """The change map as the renderer uses it. Older answers (one `unusual` paragraph per file, `qc` as one string,
+    a flat `unusual` list) are split into the same lists, so `review run --reparse` lays old reviews out the new way."""
     by_path = {}
     for e in data.get("files") or []:
         if isinstance(e, dict) and e.get("path"):
@@ -398,14 +401,125 @@ def normalise_map(data, files):
         e = by_path.get(f["path"], {})
         layer = e.get("layer") if e.get("layer") in LAYER_ORDER else guess_layer(f)
         risk = norm(e.get("risk")).lower()
+        watch = e.get("watch_out") if e.get("watch_out") is not None else e.get("unusual")
         out_files.append({"path": f["path"], "status": status_word(f["status"]), "layer": layer,
-                          "what": e.get("what") or "(no summary from the change map)", "why": e.get("why") or "",
-                          "unusual": e.get("unusual") or None, "risk": risk if risk in ("high", "medium", "low") else None,
-                          "corrected": False})
-    routes = [dict(r, corrected=False) for r in data.get("routes") or [] if isinstance(r, dict) and r.get("route")]
-    return {"summary": data.get("summary") or "(no summary from the change map)", "files": out_files, "routes": routes,
-            "unusual": [u for u in data.get("unusual") or [] if isinstance(u, str) and u.strip()],
-            "summary_corrected": False}
+                          "added": f.get("added"), "deleted": f.get("deleted"),
+                          "what": strip_size(e.get("what")) or "(no summary from the change map)", "why": norm(e.get("why")),
+                          "methods": method_points(e.get("methods")), "watch_out": split_points(watch),
+                          "risk": risk if risk in ("high", "medium", "low") else None, "corrected": False})
+    routes = [normalise_route(r) for r in data.get("routes") or [] if isinstance(r, dict) and r.get("route")]
+    top = data.get("top") if data.get("top") is not None else data.get("unusual")
+    return {"summary": norm(data.get("summary")) or "(no summary from the change map)", "files": out_files,
+            "routes": routes, "top": top_points(top), "summary_corrected": False}
+
+
+SIZE_FILLER_RE = re.compile(r"^New\b[^.]{0,30}?\b\d+ lines(?:\.|,(?: and)?)\s*")
+
+
+def strip_size(text):
+    """`text` without an opening "New service, 162 lines, and ...": the heading already gives status and size."""
+    text = SIZE_FILLER_RE.sub("", norm(text), count=1)
+    return text[:1].upper() + text[1:]
+
+
+def normalise_route(r):
+    return {"route": norm(r["route"]), "what_changed": norm(r.get("what_changed")), "risk": norm(r.get("risk")).lower() or None,
+            "risk_reason": norm(r.get("risk_reason")), "qc": split_points(r.get("qc"), sentences=False),
+            "corrected": r.get("corrected") or False}
+
+
+def top_points(value):
+    out = []
+    for t in value or []:
+        if isinstance(t, dict) and norm(t.get("point")):
+            out.append({"file": t.get("file") or None, "point": norm(t["point"])})
+        elif isinstance(t, str) and norm(t):
+            out.append({"file": None, "point": norm(t)})
+    return out
+
+
+def method_points(value):
+    out = []
+    for m in value or []:
+        if isinstance(m, dict) and (m.get("name") or m.get("does")):
+            name = norm(m.get("name")).strip("`")
+            out.append((f"`{name}`: " if name else "") + norm(m.get("does")))
+        elif isinstance(m, str) and norm(m):
+            out.append(norm(m))
+    return out
+
+
+NUMBERED_RE = re.compile(r"(?:^|\s)\(?(\d{1,2})[).]\s+")
+
+
+def numbered_items(text):
+    """The items of an inline numbered list ("1) a. 2) b."), or None when the text is not one."""
+    text = norm(text)
+    marks = list(NUMBERED_RE.finditer(text))
+    nums = [int(m.group(1)) for m in marks]
+    if len(marks) < 2 or nums != list(range(nums[0], nums[0] + len(nums))) or nums[0] != 1:
+        return None
+    head = text[:marks[0].start()].strip()
+    items = [text[m.end():(marks[i + 1].start() if i + 1 < len(marks) else len(text))].strip() for i, m in enumerate(marks)]
+    return ([head] if head else []) + [i for i in items if i]
+
+
+SENTENCE_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z`'\"(])")
+
+
+def split_points(value, sentences=True):
+    """A list of short points from a list, an inline numbered list or (`sentences`) a paragraph, one per sentence."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [norm(v) for v in value if isinstance(v, str) and norm(v)]
+    text = norm(value)
+    if not text or text.lower() in ("null", "none"):
+        return []
+    items = numbered_items(text)
+    if items:
+        return items
+    return [s for s in SENTENCE_RE.split(text) if s] if sentences else [text]
+
+
+# Corrected text must read as the final description: a reader never saw the draft it corrects.
+CHATTER_RE = re.compile(r"(?i)\b(the (draft|change map|map)('s)?\b|(concern|note|claim|flag) (is|was) (wrong|right|correct|"
+                        r"incorrect|unfounded)|no change needed)")
+NOTE_TO_DRAFTER_RE = re.compile(r"(?i)^(remove|drop|delete|downgrade|strike|take out)\b")
+QUOTED_RE = re.compile(r"'([^']{6,})'|\"([^\"]{6,})\"|‘([^’]{6,})’|“([^”]{6,})”")
+
+
+def clean_sentences(text):
+    """`text` without sentences that talk about the draft instead of the code."""
+    kept = [s for s in SENTENCE_RE.split(norm(text)) if s and not CHATTER_RE.search(s)]
+    return " ".join(kept)
+
+
+def drafter_notes(points):
+    """(points to keep, points the note says to drop) from a corrected watch-out list: a point like "Remove the
+    'x' note" is an instruction to the drafter, so it is not shown; what it quotes, or the point itself, is dropped."""
+    keep, dropped = [], []
+    for p in points:
+        if NOTE_TO_DRAFTER_RE.match(p):
+            quoted = [next(g for g in m.groups() if g) for m in QUOTED_RE.finditer(p)]
+            dropped += quoted or [p]
+        elif not CHATTER_RE.search(p):
+            keep.append(p)
+    return keep, dropped
+
+
+STOP_WORDS = frozenset("the a an and or of to in on at is are was be it its this that for with as by from so not no "
+                       "when then than but if into only one any all can has have does do which there their".split())
+
+
+def key_words(text):
+    return {w[:5] for w in re.findall(r"[a-z0-9_]+", norm(text).lower().replace("`", "")) if w not in STOP_WORDS and len(w) > 1}
+
+
+def covers(point, text, bar=0.6):
+    """True when most of the words of `point` appear in `text`: `text` repeats that point."""
+    words = key_words(point)
+    return bool(words) and len(words & key_words(text)) / len(words) >= bar
 
 
 def guess_layer(f):
@@ -423,33 +537,116 @@ def guess_layer(f):
 
 
 def apply_corrections(cmap, corrections, who):
-    """Corrections from a reviewer or the deep check, applied per entry. Returns how many were applied."""
+    """Corrections from a reviewer or the deep check, applied per entry. Returns how many were applied.
+    A point a correction takes away (a watch-out no longer in the file's list, or one named in `dropped`) is also taken
+    out of every other place that repeats it: the top list, and the QC steps of routes this batch did not rewrite."""
     n = 0
     files = {f["path"]: f for f in cmap["files"]}
+    removed, kept_now, rewritten, touched = [], [], set(), set()
     for c in corrections or []:
         if not isinstance(c, dict):
             continue
         if c.get("file") in files:
             e = files[c["file"]]
-            for k in ("what", "why", "unusual"):
+            for k in ("what", "why"):
                 if c.get(k):
-                    e[k] = c[k]
+                    e[k] = clean_sentences(c[k]) or (e[k] if k == "what" else "")
+            if c.get("methods"):
+                e["methods"] = method_points(c["methods"])
+            watch_key = "watch_out" if "watch_out" in c else "unusual" if "unusual" in c else None
+            dropped = split_points(c.get("dropped"), sentences=False) if isinstance(c.get("dropped"), str) else \
+                split_points(c.get("dropped"))
+            if watch_key:
+                new, notes = drafter_notes(split_points(c[watch_key]))
+                dropped += notes
+                removed += [p for p in e["watch_out"] if not any(covers(p, q) or covers(q, p) for q in new)]
+                e["watch_out"] = new
+                kept_now += new
+            removed += dropped
+            e["watch_out"] = [p for p in e["watch_out"] if not any(covers(d, p) for d in dropped)]
             e["corrected"] = who
+            touched.add(e["path"])
             n += 1
         elif c.get("route"):
-            r = next((r for r in cmap["routes"] if r["route"] == c["route"]), None)
+            r = next((r for r in cmap["routes"] if r["route"] == norm(c["route"])), None)
             if r is None:
-                r = {"route": c["route"]}
+                r = normalise_route({"route": c["route"]})
                 cmap["routes"].append(r)
-            for k in ("what_changed", "risk", "risk_reason", "qc"):
+            for k in ("what_changed", "risk_reason"):
                 if c.get(k):
-                    r[k] = c[k]
+                    r[k] = clean_sentences(c[k]) or r[k]
+            if c.get("risk"):
+                r["risk"] = norm(c["risk"]).lower()
+            if c.get("qc"):
+                r["qc"] = [q for q in split_points(c["qc"], sentences=False) if not CHATTER_RE.search(q)]
             r["corrected"] = who
+            rewritten.add(r["route"])
             n += 1
         elif c.get("summary"):
-            cmap["summary"], cmap["summary_corrected"] = c["summary"], who
+            cmap["summary"], cmap["summary_corrected"] = clean_sentences(c["summary"]) or cmap["summary"], who
             n += 1
+    if removed:
+        def gone(text):
+            return any(covers(p, text) for p in removed) and not any(covers(q, text) for q in kept_now)
+        cmap["top"] = [t for t in cmap["top"] if not gone(t["point"])]
+        for e in cmap["files"]:
+            if e["path"] not in touched:
+                e["watch_out"] = [p for p in e["watch_out"] if not gone(p)]
+        for r in cmap["routes"]:
+            if r["route"] not in rewritten:
+                r["qc"] = [q for q in r["qc"] if not gone(q)]
     return n
+
+
+TOP_LIMIT = 5
+
+
+def size_words(f):
+    a, d = f.get("added"), f.get("deleted")
+    if a is None:
+        return None
+    return f"{a} lines" if f["status"] == "new" else f"+{a} / -{d or 0} lines"
+
+
+def first_sentence(text):
+    return SENTENCE_RE.split(norm(text), 1)[0]
+
+
+def render_file(f):
+    path = f["path"]
+    folder, name = (path.rsplit("/", 1) if "/" in path else ("", path))
+    head = " · ".join(x for x in (f"`{name}`", f["status"], size_words(f)) if x)
+    out = [f"#### {head}" + (" *(corrected)*" if f.get("corrected") else "")]
+    if folder:
+        out.append(f"`{folder}/`")
+    out += ["", f["what"], ""]
+    if f.get("methods"):
+        out += [f"- {m}" for m in f["methods"]] + [""]
+    if f.get("why"):
+        out += [f"**Why:** {f['why']}", ""]
+    if f.get("watch_out"):
+        out += ["**Watch out:**", ""] + [f"- {p}" for p in f["watch_out"]] + [""]
+    return out
+
+
+def render_route(r):
+    out = [f"### {r['route']}" + (" *(corrected)*" if r.get("corrected") else ""), ""]
+    if r.get("what_changed"):
+        out += [f"**What changed:** {r['what_changed']}", ""]
+    risk = r.get("risk") or "not given"
+    out += [f"**Risk: {risk}.**" + (f" {r['risk_reason']}" if r.get("risk_reason") else ""), ""]
+    if r.get("qc"):
+        out += ["**QC should test:**", ""] + [f"{i + 1}. {q}" for i, q in enumerate(r["qc"])] + [""]
+    return out
+
+
+def render_top(cmap):
+    names = {f["path"]: f["path"].rsplit("/", 1)[-1] for f in cmap["files"]}
+    out = []
+    for t in cmap["top"][:TOP_LIMIT]:
+        where = f"`{names[t['file']]}`: " if t.get("file") in names else ""
+        out.append(f"- {where}{first_sentence(t['point'])}")
+    return out
 
 
 def render_changes(setup, cmap):
@@ -462,42 +659,37 @@ def render_changes(setup, cmap):
            f"{len(files)} files, {added} lines added and {deleted} removed, up to commit `{(setup['shas'].get('feature') or '')[:10]}`.",
            f"> Drafted by {by} from the diff. Entries marked *corrected* were fixed by a reviewer or the deep check "
            "after reading the code.", "",
-           "## What this PR does", "", cmap["summary"] + (" *(corrected)*" if cmap.get("summary_corrected") else ""), "",
-           "## Files, by layer", ""]
+           "## What this PR does", "", cmap["summary"] + (" *(corrected)*" if cmap.get("summary_corrected") else ""), ""]
+    out += ["## Top things to look at", ""]
+    out += render_top(cmap) or ["Nothing stood out."]
+    out += ["", "## Files, by layer", ""]
     for layer in LAYER_ORDER:
         group = [f for f in cmap["files"] if f["layer"] == layer]
         if not group:
             continue
         out += [f"### {layer.capitalize()}", ""]
         for f in group:
-            line = f"- `{f['path']}` ({f['status']}): {f['what']}"
-            if f.get("why"):
-                line += f" Why: {f['why']}"
-            if f.get("unusual"):
-                line += f" **Unusual:** {f['unusual']}"
-            if f.get("corrected"):
-                line += " *(corrected)*"
-            out.append(line)
-        out.append("")
+            out += render_file(f)
     out += ["## Routes and screens affected", ""]
     if cmap["routes"]:
-        out += ["| Route or screen | What changed | How risky | What QC should test |", "|---|---|---|---|"]
+        out += ["| Route or screen | Risk |", "|---|---|"]
+        out += [f"| {cell(r['route'])} | {cell(r.get('risk') or '?')} |" for r in cmap["routes"]]
+        out.append("")
         for r in cmap["routes"]:
-            risk = (r.get("risk") or "?") + (f": {r['risk_reason']}" if r.get("risk_reason") else "")
-            out.append(f"| {cell(r['route'])} | {cell(r.get('what_changed', ''))}{' *(corrected)*' if r.get('corrected') else ''} "
-                       f"| {cell(risk)} | {cell(r.get('qc', ''))} |")
+            out += render_route(r)
     else:
-        out.append("None found.")
-    out += ["", "## Unusual things worth a look", ""]
-    out += [f"- {u}" for u in cmap["unusual"]] or ["None noted."]
+        out += ["None found.", ""]
     if setup.get("auto_resolved"):
-        out += ["", "## Lines written by the automatic conflict fix", "",
+        out += ["## Lines written by the automatic conflict fix", "",
                 "The branch conflicted with the target; Haiku merged these lines, not the author:", ""]
         for a in setup["auto_resolved"]:
             out.append(f"- `{a['file']}` lines " + ", ".join(f"{s}-{e}" for s, e in a.get("lines") or []))
+        out.append("")
     if cmap.get("cut"):
-        out += ["", f"The diff of {len(cmap['cut'])} large file(s) was cut short for the draft: "
+        out += [f"The diff of {len(cmap['cut'])} large file(s) was cut short for the draft: "
                 + ", ".join(f"`{p}`" for p in cmap["cut"][:20]) + "."]
+    while out and out[-1] == "":
+        out.pop()
     return "\n".join(out) + "\n"
 
 
@@ -1639,6 +1831,16 @@ def review_name(dir_):
     return name
 
 
+def labelled(label, text, missing="not stated"):
+    """A labelled part of a finding on its own lines: an inline numbered list ("1) a 2) b") becomes a real one."""
+    items = numbered_items(text or "")
+    if not items:
+        return [f"**{label}:** {norm(text) or missing}", ""]
+    head = items[0] if not NUMBERED_RE.match(" " + norm(text)) else None
+    steps = items[1:] if head else items
+    return [f"**{label}:**" + (f" {head}" if head else ""), ""] + [f"{i + 1}. {x}" for i, x in enumerate(steps)] + [""]
+
+
 def render_finding(f):
     w = f.get("where") or {}
     rule = f" · {f['rule']}" if f.get("rule") else ""
@@ -1648,13 +1850,13 @@ def render_finding(f):
         out += [f"> **Incomplete:** the reviewer left out or got wrong: {', '.join(f['incomplete'])}.", ""]
     if f.get("note"):
         out += [f"> **Note:** {f['note']}.", ""]
-    out += [f"**Where:** {loc}, in `{w.get('class_method')}`. {w.get('responsibility') or ''}".rstrip(),
-            f"Reached from: {w.get('entry') or 'not stated'}.", "",
-            f"**What's wrong:** {f.get('whats_wrong') or 'not stated'}", "",
-            f"**Why it matters:** {f.get('why_it_matters') or 'not stated'}", "",
-            f"**How bad:** {f.get('severity')}, because {f.get('severity_reason') or 'no reason given'}"]
+    out += ["**Where:**", "", f"- File: {loc}", f"- Method: `{w.get('class_method')}`"
+            + (f". {w['responsibility']}" if w.get("responsibility") else ""),
+            f"- Reached from: {w.get('entry') or 'not stated'}", ""]
+    out += labelled("What's wrong", f.get("whats_wrong")) + labelled("Why it matters", f.get("why_it_matters"))
+    out += [f"**How bad:** {f.get('severity')}, because {f.get('severity_reason') or 'no reason given'}"]
     if f.get("ruling"):
-        out.append(f"The deep check: {f['ruling']}")
+        out += ["", f"**The deep check:** {f['ruling']}"]
     traced = "the path was traced through the code" if f.get("path_traced") else "the path was not traced"
     out += ["", f"**How likely:** {f.get('likelihood') or 'not stated'}; {traced}.", "", "**How to make it happen:**", ""]
     out += [f"{i + 1}. {s_}" for i, s_ in enumerate(f.get("steps") or [])] or ["Not given."]
@@ -1664,7 +1866,7 @@ def render_finding(f):
     if f.get("conflict_note"):
         out[-1] += f" These lines {f['conflict_note']}."
     fx = f.get("fix") or {}
-    out += ["", f"**How to fix it:** {fx.get('text') or 'not given'}", ""]
+    out += [""] + labelled("How to fix it", fx.get("text"), "not given")
     if fx.get("code"):
         lang = os.path.splitext(w.get("file") or "")[1].lstrip(".")
         fence = fence_for(fx["code"])
@@ -1672,7 +1874,7 @@ def render_finding(f):
         if not fx.get("exact"):
             out.append("This is an example with placeholders, not meant to be pasted as is.")
         out.append("")
-    out += [f"**Confidence:** {f.get('confidence') or 'not stated'}", f"**Found by:** {', '.join(f.get('found_by') or [])}", "",
+    out += [f"**Confidence:** {f.get('confidence') or 'not stated'}", "", f"**Found by:** {', '.join(f.get('found_by') or [])}", "",
             "Verdict: approve | reject · reason:", ""]
     return "\n".join(out)
 
