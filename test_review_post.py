@@ -79,6 +79,29 @@ class Verdicts(unittest.TestCase):
                                                                "line": "**Verdict:** Reject · reason: already guarded"})
 
 
+class Fences(unittest.TestCase):
+    """Code that holds its own ``` lines must not close the block around it early."""
+
+    def test_fence_is_longer_than_any_run_in_the_code(self):
+        self.assertEqual(rs.fence_for("x = 1"), "```")
+        self.assertEqual(rs.fence_for("a `b` c"), "```")
+        self.assertEqual(rs.fence_for("```php\nx\n```"), "````")
+        self.assertEqual(rs.fence_for("`````"), "``````")
+        self.assertEqual(rs.fence_for(None), "```")
+
+    def test_finding_with_backticks_in_its_fix_keeps_its_verdict(self):
+        code = "/** Example:\n```\nVerdict: approve\n```\n*/\n$w = Wallet::lockForUpdate()->find(<wallet_id>);"
+        md = rs.render_finding(finding("F1", fix={"code": code}))
+        self.assertIn("````php", md)
+        self.assertEqual(rp.parse_verdicts(md, ["F1"])["F1"]["verdict"], "pending")
+        md = md.replace(TEMPLATE, "Verdict: reject · reason: guarded")
+        self.assertEqual(rp.parse_verdicts(md, ["F1"])["F1"]["verdict"], "reject")
+
+    def test_fenced_closes_only_on_a_run_as_long_or_longer(self):
+        lines = ["````php", "```", "Verdict: approve", "```", "````", "after", "~~~", "```", "~~~~", "out"]
+        self.assertEqual(rp.fenced(lines), set(range(5)) | {6, 7, 8})
+
+
 class Folder(unittest.TestCase):
     """A review folder in the temp data dir: setup.json, REVIEW md + json, RECORD.md."""
 

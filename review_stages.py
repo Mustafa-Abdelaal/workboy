@@ -1093,6 +1093,13 @@ def have_commit(wt, sha):
     return bool(sha) and git_out(wt, "cat-file", "-t", sha).strip() == "commit"
 
 
+def fence_for(text):
+    """A backtick fence one longer than the longest backtick run in the text (at least three), so code that holds its own
+    ``` lines cannot close the block early. review_post.fenced() closes a block only on a run as long or longer."""
+    runs = [len(m) for m in re.findall(r"`+", text or "")]
+    return "`" * max([3] + [n + 1 for n in runs])
+
+
 def code_around(run, sha, path, line):
     if not path:
         return "(a comment on the whole PR, not on a file)"
@@ -1105,7 +1112,9 @@ def code_around(run, sha, path, line):
     else:
         first, last = 1, min(len(lines), 2 * CODE_AROUND)
     body = "\n".join(f"{n:>5}  {lines[n - 1]}" for n in range(first, last + 1))
-    return f"`{path}` lines {first}-{last} at `{used[:10]}` (the thread's line may have moved since it was posted):\n```\n{body}\n```"
+    fence = fence_for(body)
+    return (f"`{path}` lines {first}-{last} at `{used[:10]}` (the thread's line may have moved since it was posted):\n"
+            f"{fence}\n{body}\n{fence}")
 
 
 def diff_since(run, sha, now, path):
@@ -1658,7 +1667,8 @@ def render_finding(f):
     out += ["", f"**How to fix it:** {fx.get('text') or 'not given'}", ""]
     if fx.get("code"):
         lang = os.path.splitext(w.get("file") or "")[1].lstrip(".")
-        out += [f"```{lang}", fx["code"].rstrip(), "```"]
+        fence = fence_for(fx["code"])
+        out += [f"{fence}{lang}", fx["code"].rstrip(), fence]
         if not fx.get("exact"):
             out.append("This is an example with placeholders, not meant to be pasted as is.")
         out.append("")

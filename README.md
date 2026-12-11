@@ -1,276 +1,402 @@
 # workboy
 
-Runs a pipeline of stages (model workers, shell checks, a publish step) unattended in a git worktree of a repo.
-Run it as `python3 workboy.py ...` from this folder; `workboy run start`, `status`, `watch`, `report` drive a run.
+> **Read this first.** workboy is your own command for handing work to Claude agents: it builds tickets and reviews pull requests (PRs) in throwaway git worktrees, so your own checkout is never touched.
+> Its private data (backlog, plans, reviews, run status) lives in `~/Projects/workboy/data`, a separate git repo.
+> Start with `workboy dashboard`: one page that shows every run and review and lets you act on them.
 
-## Profiles
+## What workboy does
 
-A profile (a file in `profiles/`) holds everything repo-specific: how a worktree is made and removed, which
-commands exist, and what a worker may run.
+You give workboy a piece of work, and it does it in a fresh copy of the repo. A **worktree** is a second folder of the same git repo on its own branch, so a run can change files, start containers and run tests without disturbing your main checkout. Anything a script can do, a script does (the same result every time, no model cost); agents only do the thinking: reading code, judging it, writing code and findings. Each run writes a short status file into the data folder, so one place shows everything going on.
 
-- `pms`: the Laravel project (containers, databases, Sail wrappers). Never edit it for other repos.
-- `scratch`: plain git, no tools beyond `test` and `checks`. Used by the tests.
-- `scripts`: for repos whose own `scripts/` are the interface. Tools come from `.workboy.toml`.
+| Command group | What it is for |
+|---|---|
+| `run` | Build one piece of work through a **pipeline** (a list of stages) in a fresh worktree |
+| `queue` | Build a whole feature's tickets one after the other, unattended |
+| `worktree` | Make, check, list and remove the worktree of one run by hand |
+| `tool` | The safe commands an agent may run inside a run (tests, style, static analysis) |
+| `worktrees` | The list of every worktree on the machine, and cleaning up the old ones |
+| `review` | Review a PR, collect your verdicts, post the approved findings |
+| `dashboard` | A local web page over the data folder, runs and reviews |
 
-The profile is chosen in this order: `--profile` on the command line, then `profile` in the repo's
-`.workboy.toml`, then `pms`. The choices are simply the `.py` files in `profiles/`.
+There is also `python3 rulemap.py`, a helper that shows which rule files an agent reads for which folders (see "Rule-file lists" below).
 
-## `.workboy.toml` (in the repo root, all keys optional)
+## Install and setup
 
-- `profile`: profile name.
-- `pipeline`: pipeline file, relative to the repo or absolute. Used when `run start` gets no `--pipeline`.
-- `[tools]`: tool name to command, for example `check = "scripts/check"`. Each runs in the worktree. A worker
-  calls it through `<run>/bin/<name>`; a pipeline stage can call it with `workboy tool <name> <slug> -- args`.
-- `[env]`: environment variables for tools and shell stages. A leading `~` is expanded.
-- `allow`: extra permission rules for workers, for example `"Bash(cargo check*)"`.
-- `commit_trailers`: lines added to the commit made by a `land` publish stage.
-- `test_lock_tools`: tools that take the machine-wide test lock and wait for free memory (default `test`, `check`).
-  The `scripts` profile keeps its old limits here (30 minutes for the lock, 10 for memory, no load check).
-- `land_push`: `true` (default) or `false`; see below.
+### Requirements
 
-With the `scripts` profile, shell stages already run on the host in the worktree, so `host = true` is not needed.
+- **Python 3.11 or newer** (workboy reads TOML with the built-in `tomllib`; nothing else to install).
+- **`claude`**, the Claude Code command, signed in. Every agent stage runs through it.
+- **`az`**, the Azure command, with its DevOps extension (`az extension add --name azure-devops`) and signed in (`az login`, or `az devops login` with a personal access token). Needed to review Azure DevOps PRs.
+- **`gh`**, the GitHub command, signed in with `gh auth login`. Needed to review GitHub PRs.
+- **Docker**, for PMS runs and reviews (the `pms` profile starts one php container per run on the shared MySQL and Redis).
+- **`offload`** (optional). The review's rule sweep goes through `offload ask` first, and rejected findings add a line of model evidence through `offload evidence add`. Without it the sweep falls back to Haiku.
+- **`graphify`** (optional). A review refreshes the code graph of its worktree when it is installed, and skips that step when it isn't.
 
-## Publish modes
+### Where things are linked
 
-A `publish` stage has a `mode`.
+- `~/.local/bin/workboy` points at `workboy.py`, so `workboy ...` works from any folder. `python3 ~/Projects/workboy/workboy.py ...` is the same thing.
+- `~/Projects/workboard` points at `~/Projects/workboy/data` (the data folder's old name, kept for older notes).
+- `~/.claude/tools/workboy` points at `~/Projects/workboy` (the tool's old place, kept for running sessions and older docs).
 
-- `push` (default): `git push -u origin <run branch>`. Nothing else.
-- `land`: puts the work on `main`.
-  1. All commits since the run's base are squashed into one commit. Its message comes from
-     `<run dir>/commit-message.md` if a stage wrote it, else `chore(<slug>): land run <slug>`. The
-     `commit_trailers` are appended. The commit runs the repo's hooks; if a hook fails the stage is FAIL
-     and the hook output is in the report.
-  2. With push on (default): fetch, rebase onto `origin/main`, `git push origin HEAD:main` (never forced; one
-     retry after a rejection). The main checkout is fast-forwarded only if it has `main` checked out and is clean.
-  3. With push off (`push = false` on the stage, or `land_push = false` in the config; the stage wins): no fetch,
-     no push. The run is rebased onto local `main`, then local `main` is fast-forwarded. A dirty main checkout
-     or a move that is not a fast-forward is FAIL.
-  4. A rebase conflict is aborted and reported as FAIL with the conflicting paths. On any failure the run
-     branch is put back as it was. With `cleanup = true` the worktree and the run branch are then removed.
+### Which repo a command works on
 
-Default timeout for a `land` stage is 1800 seconds because hooks run inside it.
+Most commands work on the repo you are standing in: run them from the repo's folder (or one of its worktrees), or pass `--repo <path>`. Running `workboy run start` from `~/Projects/workboy` without `--repo` would start a run on workboy itself. The review commands that take a review key (`run`, `resume`, `verdicts`, `post`) find the repo in the review's own files.
 
-## Heavy commands wait their turn (PMS profile)
+### `.workboy.toml`: settings per repo
 
-`tool test` and `tool phpstan` first pass a start gate: they wait until the machine has at least `WORKBOY_MIN_MEM_MB`
-(default 2000) MB of `MemAvailable` AND the 1-minute load average divided by the CPU count is at most
-`WORKBOY_MAX_LOAD_PER_CORE` (default 0.75). The gate polls every 15 s and prints one line a minute saying what it waits
-for and the current numbers. It has no end date; `WORKBOY_MEM_WAIT_S=<seconds>` sets one (the command then fails and
-names the command to run later), for scripts that would rather fail than wait.
+An optional file in the repo's root. Every key is optional; an unknown key or a wrong type stops the command with a list of what is wrong (checked by `repoconfig.py`).
 
-A checkout whose tests support their own tenant test database (`TEST_TENANT_DB_DATABASE`) runs tests in parallel with
-other runs. An older checkout still takes the machine-wide test lock and waits until no other container runs tests;
-both waits also have no end date (`WORKBOY_TEST_LOCK_WAIT_S`, `WORKBOY_OTHER_TESTS_WAIT_S` set one). The per-command
-limits stay: a test run is stopped after `WORKBOY_TEST_TIMEOUT_S` (2400), PHPStan after `WORKBOY_PHPSTAN_TIMEOUT_S` (1200).
+| Key | What it sets |
+|---|---|
+| `profile` | Which profile the repo uses (see below) |
+| `pipeline` | The pipeline file `run start` and `queue run` use, relative to the repo or absolute |
+| `[tools]` | Tool name to shell command, for example `check = "scripts/check"` |
+| `[env]` | Environment variables for tools and shell stages; a leading `~` is expanded |
+| `allow` | Extra permission rules for agents, for example `"Bash(cargo check*)"` |
+| `commit_trailers` | Lines added to the commit a `land` publish stage makes |
+| `test_lock_tools` | Tools that wait for the machine-wide test lock (default `test`, `check`) |
+| `worker_hooks` | `true` lets agents run with the repo's own Claude Code hooks (default `false`) |
+| `land_push` | `false` makes a `land` stage land on local `main` only, with no fetch or push (default `true`) |
+| `[review]` | Settings for `workboy review`, see below |
+| `[rules]` | Which rule files go with which paths, see "Rule-file lists" |
 
-Each run's container gets `mem_limit` and `cpus` in its generated `compose.yml` so one run can not starve the others:
-`WORKBOY_RUN_MEM` (default `2g`) and `WORKBOY_RUN_CPUS` (default `2`), read when the run is created
-(`workboy run start` / `worktree new`). Runs created before this keep their compose file without limits. PHPStan's
-worker count is taken from the smaller of the host's free memory and that `mem_limit` (1536M per worker, 1000M kept
-back), so a 2g container gets one worker; raise `WORKBOY_RUN_MEM` if PHPStan or tests run out of memory there.
+`[review]` accepts five keys:
 
-## A running step: stalls, cost, no progress
+- `kinds`: kind name to path patterns, for sorting changed files into kinds such as migration, money or auth. It replaces the built-in table.
+- `rule_keywords`: kind name to words used to pick rule files for that kind.
+- `rules_index`: the repo's rules index (default `docs/rules/index.md`).
+- `deep_words`: kind name to regular expressions. A changed line matching one goes to the deep check (the Opus stage).
+- `skill`: the repo's own review skill, a path inside the repo.
 
-Agent and shell stages have no wall-clock timeout any more. Instead the loop looks at a running step every
-`WORKBOY_HEALTH_S` (30) seconds:
+A real example, from isupply-mail:
 
-- Stalled: its log has not grown for `WORKBOY_STALL_S` (1200) seconds and the worker has no child processes, or for
-  `WORKBOY_STALL_CHILD_S` (5400) seconds while it has some (a long quiet test run is alive; 5400 covers the 2400 s test
-  limit plus a start-gate wait). "Child processes" means processes below the worker itself (the Claude CLI, or the
-  shell of a shell stage), found by walking `/proc` on every check. Without children the 1200 s count from the later
-  of the last log growth and the last time children were seen, so a worker whose long test run just ended gets the
-  full 1200 s to answer it. A stalled step is killed (its process group and everything below
-  it), recorded as `STALLED` with its estimated cost, and the same visit runs again (no new visit is counted): an agent
-  continues its Claude session when the log had a session id, otherwise it starts fresh with a `previous-attempt.md`
-  handoff. After 3 stalls in a row for one visit the run parks. Shell stages stream their output into the log as it
-  comes, so a talking command never looks stalled.
-- Cost: the Claude CLI reports a step's cost only at its end. The loop estimates the running cost from the token usage
-  in the log (read incrementally) with the prices in `models.toml` `[price.*]` (an unknown model gets the high
-  `default`). A step that ends without a cost (killed, stalled, died, or cut off by an explicit timeout) keeps the
-  estimate in its history entry, so `spend()` and the run's `budget_usd` count it. The CLI stops itself at the stage's
-  `budget_usd` (`--max-budget-usd`); if the estimate passes 1.25 times that budget anyway, the step is killed
-  (`OVER_BUDGET`) and the run parks, resumable.
-- No progress: an agent stage that may write files (tools not `readonly`) whose visit has run `WORKBOY_IDLE_VISIT_S`
-  (4 hours, all attempts together, time between attempts not counted) without any change in the worktree (HEAD,
-  `git status --porcelain` and the size and time of the listed files; checked every `WORKBOY_PROGRESS_S`, 300 s) is
-  killed (`NO_PROGRESS`) and the run parks, resumable.
+```toml
+profile = "scripts"
+pipeline = ".workboy/pipeline.toml"
+allow = ["Bash(cargo check*)", "Bash(pnpm install*)"]
+worker_hooks = true
+land_push = true
 
-An explicit `timeout_s` on an agent or shell stage (or `--set <stage>.timeout_s=<seconds>`) still kills the step after
-that time (`TIMEOUT`). Publish stages keep their default timeout (300 s, 1800 s for `land`). A run started before
-this change carries the old `timeout_s` values in the pipeline copy inside its `state.json`; set those to `null` (agent
-and shell stages only) before resuming it to switch it to the stall check.
+[tools]
+check = "scripts/check"
+test = "scripts/test"
 
-`workboy run status` shows for the running step its attempt, how many times it stalled in a row (of 3), how long its log
-has been quiet and the estimated cost so far; `--json` has the same under `running`.
+[env]
+CARGO_TARGET_DIR = "~/.cache/workboy/isupply-mail/target"
+```
 
-## Split stages
+### Profiles
 
-An agent stage with `split = true` (or `--set <stage>.split=true`) may be split into a chain of fresh agents. The PMS
-pipeline has it on `write-tests`, `implement`, `fix-checks`, `fix-review`, `fix-checks-2` and `review`. One visit then
-has up to three parts:
+A **profile** is a file in `profiles/` that holds everything repo-specific: how a worktree is made and removed, and which tools exist. workboy picks one in this order: `--profile` on the command line, then `profile` in `.workboy.toml`, then `pms`.
 
-1. Lead plan: the stage's normal first step, with `prompts/common/split-lead.md` added. When the work fits one session
-   (about 40-60 turns) the lead just does it and the stage behaves as before. Otherwise it writes a plan
-   (`artifacts/plans/<stage>-<visit>.json`, through its outbox like its report: packages with `id`, `goal`, `ledger`,
-   `files`, `after`, optional `tests`, `model`, `budget_usd`) and reports `STATUS: PLANNED`. A bad plan (unknown or
-   duplicate ids, a cycle, a bad model, no packages, more than 12, `"split": false`) parks the run (`park_kind` `plan`);
-   resume runs the lead again.
-2. Packages: one fresh agent each, one at a time, in plan order among those whose `after` packages are finished. Each
-   has its own step folder and report (`<stage>-<visit>-<package>`) and sees the stage prompt, the plan, its package and
-   the finished packages' reports (path and first 60 lines). Its model is the package's (sonnet by default) but never
-   stronger than the stage's own model or its `escalate` model. DONE goes on; QUESTION uses the answers mode for that
-   package; INCOMPLETE or BLOCKED gets one more attempt on that ceiling model when it is stronger, then parks, and
-   resume runs that same package again. Stalls, deaths, escalation, answers and the no-progress clock count per package.
-3. Lead check (`<stage>-<visit>-integrate`): checks that the pieces fit, fixes small seams and writes the stage's own
-   report, which routes the stage as usual. For a review the packages are diff chunks and the check merges the findings.
+- **`pms`**: the Laravel pharmacy system (rx-backend). Each run gets a worktree at `~/Projects/pms-run-<slug>`, its own php container on the shared Docker network, and its own databases named `rx_run_<slug>...`. Tools: `test`, `pint`, `phpstan`, `artisan`, `checks`. Never edit it for another repo.
+- **`scratch`**: plain git, no containers or databases. The tests use it. Tools: `test`, `checks`.
+- **`scripts`**: for repos whose own `scripts/` folder is the interface. The worktree is a sibling folder `<repo>-run-<slug>`; the tools come from `[tools]` in `.workboy.toml`.
 
-The progress is in `state.json` under `plans` (`phase` package, integrate or done; `order`, `done`, `current`), so a
-resume after any park goes on where it stopped; a new visit of the stage starts a new plan. History entries of a
-package carry `package` (the lead check: `integrate`). `workboy run status` shows for example
-`split: implement visit 1: package 2/6 statement-build`; the run report has a "Split stages" table per plan.
-Inside a split visit `{latest:<own stage>}` and `{after:<own stage>}` skip the visit's own entries, so every step sees
-what the lead saw (the previous visit's report, not the plan).
+`--profile` on the top level goes before the command group: `workboy --profile scratch worktree new try-1`.
 
-## Resuming a parked run
+### `models.toml`: which model does what
 
-`workboy run resume <slug>` runs the visit that parked again, without counting a new visit, so a stage with
-`max_visits = 1` that parked (INCOMPLETE, BLOCKED with no `on` rule, a timeout, stalls, its budget, no progress, a
-missing context file, an engine error inside the visit) can be retried. When its last attempt ended `STALLED`, `LIMIT`
-or `TIMEOUT` and has a session id, that Claude session is continued; otherwise the attempt starts fresh with a
-`previous-attempt.md` handoff. Two parks happen before a visit starts and resume as before: the visit limit ("would
-start visit N but max_visits is M"; raise `max_visits` of that stage in `state.json`, then resume) and the run's
-`budget_usd` (resume lets one more step through). The cause is kept in `state.json` as `park_kind`; a state file
-without it (from before this change) is judged by its history: the newest entry belonging to the parked stage and visit
-means that visit is re-entered.
+- `[category.<name>]`: the model for each kind of task (the category names come from `~/.config/offload/categories.json`). Money, auth, migrations, concurrency, PR review and design decisions use Opus; code locating and log reading use Haiku; the rest Sonnet. A pipeline stage names a category, or a `model` directly.
+- `[effort]`: the default thinking effort per model.
+- `[review]`: the model for each review stage (change map and sweep Haiku, planner and reviewers Sonnet, deep check Opus).
+- `[price.*]`: dollars per million tokens, used to estimate the cost of a step that is still running or was killed. An unknown model gets the deliberately high `default`.
 
-## Environment for workers and shell stages
+### The data folder
 
-`workboy run start --env NAME=VALUE` (repeatable) sets variables for every worker, shell stage and publish step of that
-run. `workboy queue` always sets two: `WORKBOY_RUN=1` (the repo's Claude Code hooks turn permission prompts into
-denials) and `WORKBOY_MAY_EDIT=a:b` (the ticket's `may-edit` paths, colon-separated, empty if none; the hooks
-pre-approve those protected paths). Workers start with `disableAllHooks` unless
-`.workboy.toml` sets `worker_hooks = true` (default false): then the repo's own Claude Code hooks run for workers and
-see both variables. isupply-mail turns it on and also ends its pipeline with a `protected-paths` shell stage that fails
-(parks) the run if the branch touched protected paths.
+`~/Projects/workboy/data` is its own private git repo, ignored by the tool's repo. Set `WORKBOY_DATA_DIR` to use another folder (the tests do this, so they never touch your real data).
 
-A pipeline stage may write `category = "{category}"`: run variables (`--var category=...`) are filled in at run time,
-and `run start` refuses a value that is not a known category. `escalate = "opus"` works with it.
-A prompt path is looked up next to the pipeline file first, then in this folder.
+| Folder or file | What it holds |
+|---|---|
+| `backlog/BACKLOG.md` | Every open piece of work across all projects |
+| `timeline/` | The plan for each limit week, `week-ending-<reset date>.md` |
+| `plans/` | Plans; `plans/<repo>/<feature>/tickets/` holds tickets for `workboy queue` |
+| `parked/` | One note per paused piece of work, from `/park`, the queue or a parked review |
+| `reviews/<key>/` | Everything one PR review writes (see "Files a review writes") |
+| `runs/<repo>-<run>/status.json` | A short live status of every run and review |
+| `worktrees.md` | The list of every worktree and its verdict, from `workboy worktrees report` |
+| `workflows/` | How work is routed between Claude, free and paid models |
+| `research/`, `designs/`, `ledger/` | Notes, design write-ups and the usage ledger |
+| `local-dev/`, `tools/` | Local development helpers and small tools |
+| `.dashboard.json`, `.dashboard.log` | The running dashboard's port, token and log |
+| `.worktrees-state.json` | What the worktree report last wrote, to tell your hand edits apart |
 
-## Running a repo's roadmap unattended (`workboy queue`)
+## Every command
 
-Tickets are `<map>/tickets/*.md` with frontmatter `status` (open|closed), `mode` (afk|hitl), `category`, `assignee`,
-`blocked-by: [slugs]` and optional `may-edit: [paths]`. The frontier is every open afk ticket nobody has claimed whose
-blockers all exist and are closed, in file name order. A missing blocker file is an error.
+Arguments in `<angle brackets>` are required; `[square brackets]` are optional. A **slug** is a run's short name: 1 to 24 lower-case letters, digits and dashes, not ending in `-test` or `-tenant` (database names would clash).
 
-    workboy queue status --repo R --map docs/wayfinder/v1        counts, the next tickets, tickets waiting for the owner
-    workboy queue run --repo R --map M [--max N] [--budget-usd X] [--answers judgement] [--dry-run] [--detach]
+### Build runs: `workboy run`
 
-`queue run` loops: with `land_push` on it fetches and requires the main checkout on `main`, clean and able to
-fast-forward; it starts a run for the first frontier ticket (run slug from the file name, `-2`, `-3` if taken; vars
-`ticket`, `ticket_slug`, `map`, `category`; the ticket is the `--spec`); polls the run every 30 s
-(`WORKBOY_QUEUE_POLL` overrides); and when it is done checks the ticket is closed on main. A run that parks, fails,
-stops or waits ends the queue and writes `<data folder>/parked/<repo>-<ticket>.md` (`WORKBOY_PARKED_DIR`
-overrides) with the stage, the last report and the resume command. It also stops at `--max` runs, at `--budget-usd`,
-or when no ticket is left (the owner's tickets are listed). One queue per repo (a lock in the state dir); `--detach`
-runs it in the background and prints the log path. `--dry-run` lists what would run and starts nothing.
+A **run** builds one piece of work: it makes a worktree, then walks the pipeline's stages (agents that write code, shell checks, a gate waiting for your approval, a publish step that pushes or lands the work). The run's full state lives inside the repo at `.git/workboy/runs/<slug>/`.
 
-## Every run's status in one place (`data/runs/`)
+**`run start`** makes the worktree and starts the run in the background.
 
-Each run keeps its full state inside the repo it runs on (`.git/workboy/runs/<run>/`). So that one place shows every
-run on the machine, each run also writes a small summary into the data folder whenever its state changes:
+    workboy run start <slug> --spec <file> [<file> ...] [options]
 
-    <data folder>/runs/<repo>-<run>/status.json
+- `--spec <file> ...` (required): the spec files the agents work from, copied into the run.
+- `--pipeline <file>`: the pipeline. Default: `pipeline` in `.workboy.toml`; without either, it stops.
+- `--answers owner|judgement|manager`: who answers an agent's question. `owner` (default) waits for you; `judgement` tells the agent once to decide itself and note it in `decisions.md`; `manager` asks an Opus manager agent, which falls back to you (or to judgement) when it has no basis.
+- `--no-push`: drop the publish stage; nothing is pushed and the worktree stays.
+- `--no-evidence`: record no model evidence for this run (for trial runs).
+- `--set STAGE.KEY=VALUE` (repeatable): override a stage setting for this run: `category`, `model`, `budget_usd`, `max_visits`, `timeout_s`, `escalate`, `tools` or `split`.
+- `--var NAME=VALUE` (repeatable): a value for `{name}` placeholders in the pipeline.
+- `--env NAME=VALUE` (repeatable): an environment variable for every agent, shell stage and publish step.
+- `--base <ref>`: the commit to start from (default `origin/main` for `pms` and `scripts`, `HEAD` for `scratch`).
+- `--branch <name>`: the run's branch (default `feature/<slug>`; `run/<slug>` with `scripts`).
+- `--profile <name>`, `--repo <path>`: as above.
 
-The data folder is `WORKBOY_DATA_DIR`, or `~/Projects/workboy/data` when that is not set. Parked notes from
-`workboy queue` go to `<data folder>/parked/` too.
+Example: `workboy run start eta-stmt --spec ~/specs/eta-statement.md --answers judgement --repo ~/Projects/pharmacy-management-system`
 
-`status.json` says which repo and run it is, what kind of run (`build` for now), the ticket, the current stage in
-plain words, the state (`running`, `waiting`, `parked`, `failed`, `done` or `stopped`), the question when the run waits
-for you, when it started and last changed, the cost so far, the worktree, the log of the current stage and the
-command that resumes it. A run that crashed (engine error, or a step that died twice) shows as `failed`; one paused
-by a usage limit shows as `running`, since it goes on by itself.
+**`run status [<slug>]`** shows one run: stage, visit, cost, the running step's attempt and how long its log has been quiet. `--json` prints the same as JSON. Without a slug it lists every run, like `run list`. Example: `workboy run status eta-stmt`
 
-The file is replaced in one step, so a reader never sees half of it. If it cannot be written (a full disk, a missing
-folder), the run goes on and one line is logged. The tests point `WORKBOY_DATA_DIR` at a temp folder (`testenv.py`,
-imported first by every test file), so they never touch your real data.
+**`run watch <slug>`** shows the status live, once a second. Ctrl-C stops watching; the run goes on.
 
-## The dashboard (`workboy dashboard`)
+**`run stop <slug>`** asks the run to stop: no new step starts and the running step may finish.
 
-    workboy dashboard [--no-browser] [--port 8765]   start it in the background (or reuse the running one) and open it
-    workboy dashboard status                         is it running, and its link
-    workboy dashboard stop
+**`run resume <slug>`** carries on a parked or stopped run. The visit that parked runs again (continuing the agent's Claude session when it was cut off), so a stage allowed only one visit can still be retried.
 
-A page over the data folder: a file browser (Markdown rendered in the browser, other files as text), the runs from
-`data/runs/` with a live tail of the current stage's log and resume, stop, approve and answer buttons, and on each
-`REVIEW-<date>.md` approve and reject buttons that write the finding's `Verdict:` line. Posting a review shows the
-exact `review post --dry-run` text first; it posts only after you type `yes`, only if the comments are still exactly
-the ones you read, and still re-checks the PR's commit like the CLI.
+**`run approve <slug>`** lets a run waiting at a gate stage go on.
 
-One small Python process on `127.0.0.1` only (`dashboard.py`, static files in `dashboard/`). It sleeps until a file in
-the data folder changes (inotify on Linux, a once-a-second scan elsewhere) and pushes the change to the page. The link
-carries a random token; requests without it get 403, and buttons also check the `Host` and `Origin` headers. Its pid,
-port and token are in `<data folder>/.dashboard.json`, its log in `.dashboard.log`.
+**`run answer <slug> <text>`** answers the question a run is waiting on. Start the text with `@` to read it from a file: `workboy run answer eta-stmt @answer.md`.
 
-## The list of every worktree (`workboy worktrees`)
+**`run report <slug>`** writes and prints `artifacts/REPORT.md`: every stage, its outcome and cost.
 
-    workboy worktrees report [--no-model]     rewrite <data folder>/worktrees.md
-    workboy worktrees clean [--yes]           delete the rows marked `delete`, after checking each again
+**`run list`** lists the repo's runs.
 
-`report` finds every main clone (each `- name: /path` line of `~/Projects/isupply-thoth/repos.local.md`, every git repo
-directly under `~/Projects`, and the main clone of any worktree found by its `.git` file under `~/Projects` and
-`~/.claude`, six folders deep), fetches each remote (60 seconds at most; a failure marks that repo as possibly out of
-date) and reads from git, for every extra worktree: branch, last commit, unpushed commits, whether it is merged into
-the remote's default branch, ahead and behind, uncommitted files (`graphify-out/`, `vendor/` and `node_modules/` left
-out), whether its folder is gone, an open workboy run in it, and a running Docker container named after its folder.
+All of them accept `--repo <path>`.
 
-The script decides the verdict:
+### The queue: `workboy queue`
 
-- `delete`: nothing uncommitted, the work is merged or every commit is pushed to a branch of the same name, and no
-  workboy run uses it. A worktree whose folder is already gone is `delete` too.
-- `keep`: unpushed commits, uncommitted changes, an open workboy run (running, waiting, paused, parked, stopped, or a
-  run worktree without a pipeline) or a note in `<data folder>/parked/` that names its folder or branch.
-- `check first`: everything else, such as only leftover files (new notes, logs, Python cache, env files, a local edit
-  of a Docker Compose file), a running container, a remote that could not be reached, or commits that are on the remote
-  but not on a branch of that name.
+The queue builds a feature's tickets one by one. A **ticket** is a Markdown file in `<map>/tickets/`, written by the `/plan` skill (see "Planning and building a feature"). The **map folder** is the feature's folder that holds `tickets/`.
 
-Haiku only writes two lines per worktree: why it was probably made, and what the uncommitted changes are. All
-worktrees go in one call (40 per call). The answers are kept in `<data folder>/.worktrees-state.json` by folder, HEAD
-and uncommitted file list, so the next report only asks about worktrees that changed. `--no-model` writes `unknown`.
+**`queue status`** shows the counts, the tickets that would run next, and the tickets waiting for you.
 
-You may change a verdict by hand: edit the word in the Verdict column of the table. The next report keeps it, shown as
-`delete (set by you)`, until the worktree changes (a new commit or a different set of uncommitted files); then the
-script's verdict comes back and the reason says so. The sidecar file holds what the script last wrote, which is how
-your edits are told apart.
+    workboy queue status --map <folder> [--repo <path>]
 
-`clean` takes every row whose verdict is `delete` and checks it again right away. It skips one that now has
-uncommitted files, unpushed commits or no longer counts as safe, an open run or a running container, and says why.
-A `delete` you set by hand is allowed to be unmerged or unpushed, but never to have uncommitted files, and is skipped
-if the worktree changed since the report. It then lists the folders and asks `Delete these N worktrees? Type yes:`
-(`--yes` skips the question; without a terminal and without `--yes` it stops). A run's worktree is closed through
-`workboy worktree rm` (which removes the run's container and databases too); any other through
-`git worktree remove` (never forced); a missing folder through `git worktree prune`. Branches are never deleted.
-The deleted rows leave the list and the sidecar.
+`--map` (required) is relative to the repo or absolute. It exits 1 when a ticket is blocked by a ticket file that does not exist.
 
-## Reviewing a PR (`workboy review`)
+**`queue run`** builds the next ticket, waits for it, checks it closed on `main`, then the next, until one parks or a limit is reached.
 
-`workboy review start <feature branch> <PR id or link>` sets up a fresh review worktree (it never pushes), merges the
-target branch in, and then runs the agent stages that write the review. The files land in `data/reviews/<key>/`.
+    workboy queue run --map <folder> [--repo <path>] [--max N] [--budget-usd X] [--answers MODE] [--dry-run] [--detach]
 
-- `--setup-only` stops after the setup; `workboy review run <key>` runs (or reruns) the agent stages later.
-- `workboy review run <key> --reparse` calls no model: it reads every stage's answer back from its saved log in `steps/`, then rebuilds CHANGES.md, the review file and RECORD.md. Use it when a stage's answer was lost by a parsing bug. A stage with no saved log stays failed.
-- `workboy review resume <key>` fetches again (for example after the author fixed conflicts) and reviews again.
+- `--max N`: stop after N runs.
+- `--budget-usd X`: stop once the runs have cost X dollars.
+- `--answers`: as for `run start`, but the default here is `judgement` (nobody is there to answer).
+- `--dry-run`: list the build order and start nothing.
+- `--detach`: run in the background and print the log's path.
 
-The stages, in order:
+Example: `workboy queue run --repo ~/Projects/isupply-mail --map ~/Projects/workboy/data/plans/isupply-mail/wayfinder --max 1`
 
-1. **Change map** (Haiku): `CHANGES.md`, what the PR does, its files by layer, the routes and screens touched and what QC should test.
-2. **Planner** (Sonnet): splits the PR into at most 4 pieces, or keeps one reviewer for a small or single-purpose PR.
-3. **Mechanical sweep** (`offload ask --task review`, Haiku when offload declines): rule-break candidates. The script keeps only those found at the line they name and inside the PR's changes; a reviewer still confirms each one.
-4. **Reviewers** (Sonnet, up to 3 at once; set `WORKBOY_REVIEW_PARALLEL` to change it): each gets the spec, the change map, its own files, only its rule files and earlier findings on those files. They also correct the change map.
-5. **Deep check** (Opus): every changed line touching money, permissions, landlord-tenant sync or migrations, plus confirming, downgrading or rejecting every Critical and Major finding.
-6. **Merge** (script): duplicates joined, rulings applied, earlier records matched (disputed or won't-fix findings stay dropped unless the code changed; a fixed one that is back is marked regressed), F-numbers continue the record, and "introduced by this PR or already on main" is checked against the diff.
+The repo needs a `.workboy.toml`. One queue per repo at a time. A ticket that parks, fails or waits ends the queue and writes a note in `data/parked/` saying where it stopped and the command that resumes it.
 
-It writes `CHANGES.md`, `REVIEW-<date>.md` (a short box to read first, a summary table, then each finding ending in a
-`Verdict:` line for you to fill in) and `RECORD.md` (rounds, every finding's status, and the PR comment threads, each
-with a short summary). The models per stage live in the `[review]` table of `models.toml`. Cost per stage is in
-`setup.json` and the review's cost table. Posting approved findings is not built yet.
+### One run's worktree: `workboy worktree`
+
+Mostly used by `run start` and `run`'s clean-up; useful by hand to set up or remove a run's worktree.
+
+- **`worktree new <slug> [--base <ref>] [--branch <name>] [--repo <path>]`**: make a run's worktree without starting a pipeline. For PMS this also creates its container, its own databases and its `.env` files; it needs `.env` and `.env.testing` in the main checkout. Example: `workboy worktree new try-login --repo ~/Projects/pharmacy-management-system`
+- **`worktree check <slug> [--repo <path>]`**: for PMS, confirm the run's container is running and that its normal and testing settings point only at the run's own databases. Other profiles just say OK.
+- **`worktree list [--repo <path>]`**: the repo's recorded runs, with unpushed commit counts.
+- **`worktree rm <slug> [--force] [--delete-branch] [--repo <path>]`**: close a run: stop its container, drop its databases, remove the worktree. Without `--force` it refuses when there are uncommitted changes or commits not on any remote. `--delete-branch` also deletes the run's branch.
+
+### Safe commands inside a run: `workboy tool`
+
+    workboy tool <name> <slug> [--repo <path>] [-- <the command's own arguments>]
+
+Runs one allowed command in a run's worktree. The profile decides the names (PMS: `test`, `pint`, `phpstan`, `artisan`, `checks`; scripts: the `[tools]` table). Tests and PHPStan first wait for free memory and a quiet CPU, so parallel runs don't starve each other. Example: `workboy tool test eta-stmt -- --filter=StatementTest`
+
+### Every worktree on the machine: `workboy worktrees`
+
+**`worktrees report [--no-model]`** rewrites `data/worktrees.md`. It finds every repo (from thoth's `repos.local.md`, `~/Projects` and `~/.claude`), fetches it, and gives each extra worktree a verdict from git facts:
+
+- `delete`: nothing uncommitted, the work is merged or pushed, no workboy run uses it (or its folder is already gone).
+- `keep`: unpushed commits, uncommitted changes, an open run, or a note in `data/parked/` that names it.
+- `check first`: anything else, such as leftover files, a running container or an unreachable remote.
+
+Haiku only writes two guessed lines per worktree (why it was probably made, what the uncommitted changes are); `--no-model` writes `unknown` instead and costs nothing.
+
+**`worktrees clean [--yes]`** deletes the rows marked `delete`, checking each one again first. It asks `Delete these N worktrees? Type yes:`; `--yes` skips the question. Branches are never deleted.
+
+### Reviewing PRs: `workboy review`
+
+A **review key** names one review: the PR's linked work item id, else the feature branch's name. Everything for it goes into `data/reviews/<key>/`.
+
+**`review start`** reads the PR, makes a review worktree, merges the target branch in, sorts the changed files, then runs the agent stages that write the review.
+
+    workboy review start <feature branch> <PR number or link> [options]
+
+- `<feature branch>`: the branch to review. It may differ from the PR's own source branch (a PR may come from an in-between branch).
+- `<PR number or link>`: a number, or an Azure DevOps or GitHub PR link.
+- `--spec <file or text>`: the story or feature description, plus anything you want looked at.
+- `--checks`: also run style, static analysis and tests. Off by default, because CI runs them.
+- `--on-conflict ask|park|haiku`: what to do when merging the target branch conflicts. `ask` (default) asks you; `park` stops and writes a note saying it waits for the author; `haiku` lets Haiku resolve the conflict locally (never pushed), and findings in those lines are marked as maybe coming from that fix.
+- `--dry-run`: read the PR and print what would happen; create nothing.
+- `--setup-only`: stop after the setup; run the agents later with `review run`.
+- `--repo <path>`: the repo (default: the folder you are in).
+
+Example: `workboy review start feature/eta-statement 17705 --spec ~/specs/eta.md --repo ~/Projects/pharmacy-management-system`
+
+**`review run <key> [--reparse] [--repo <path>]`** runs, or runs again, the agent stages on a finished setup. `--reparse` calls no model: it reads every stage's answer back from its saved log in `steps/` and rebuilds the review files (useful when a parsing bug lost an answer).
+
+**`review resume <key> [--on-conflict ask|park|haiku] [--setup-only] [--repo <path>]`** fetches again, moves the review branch to the author's latest commits, merges the target again and reviews again. Use it after a parked conflict, and after the author pushes fixes. `--on-conflict` defaults to what the review started with.
+
+**`review verdicts <key> [--date <date>] [--repo <path>]`** reads your verdicts from the review file and prints them. Each rejected finding adds one line of model evidence against the model that wrote it. `--date` picks a review by date (`2026-12-11`) or file name; default the newest.
+
+**`review post <key> [--date <date>] [--dry-run] [--repost <label>] [--repo <path>]`** posts each approved finding as an inline comment, and replies on this tool's earlier threads whose settlement you approved.
+
+- `--dry-run`: print every comment exactly as it would be posted; post nothing, add no evidence.
+- `--repost F3` (repeatable): post a finding even though it looks like an earlier comment at the same lines.
+- `--date`: as for `verdicts`.
+
+### The dashboard: `workboy dashboard`
+
+    workboy dashboard [start|stop|status] [--port N] [--no-browser]
+
+`start` (the default) starts the page in the background, or reuses the running one, and opens your browser. `status` says whether it runs and prints its link; `stop` stops it. `--port` is the first port to try (default 8765); `--no-browser` doesn't open the browser.
+
+The page shows the data folder as a file browser (Markdown rendered), every run from `data/runs/` with a live tail of the current stage's log and resume, stop, approve and answer buttons, and on each review file approve and reject buttons that write the finding's `Verdict:` line. It updates by itself when a file changes.
+
+## Workflows, step by step
+
+### Reviewing a PR end to end
+
+1. **Start.** From the repo's folder: `workboy review start feature/eta-statement 17705 --spec story.md`. It sets up the worktree (for PMS with its own test database), then runs the stages: a change map (Haiku), a planner (Sonnet) that splits big PRs into at most four pieces, a rule sweep, reviewers (Sonnet, up to three at once), a deep check (Opus) on money, permissions, sync and migration lines and every Critical or Major finding, and a script that merges and numbers the findings.
+2. **Read.** Open `data/reviews/<key>/CHANGES.md` first (what the PR does, its files by layer, what QC should test), then `REVIEW-<date>.md`: a short box at the top, a summary table, then one section per finding (`### F1 · Major · TX3 · title`) with where, what's wrong, why it matters, how likely, how to make it happen and how to fix it.
+3. **Write verdicts.** Each finding ends with the template line `Verdict: approve | reject · reason:`. Replace it with one of:
+
+       Verdict: approve · reason: real bug, two refunds can run at once
+       Verdict: reject · reason: already guarded in the controller
+
+   Case, bold (`**Verdict:**`) and the separator (`·`, `-` or `|`) don't matter. Left as the template it counts as pending (not posted). Anything else, such as both words or another word, counts as unreadable. Or use the dashboard's buttons.
+4. **Check.** `workboy review verdicts <key>` lists how each finding reads.
+5. **Preview.** `workboy review post <key> --dry-run` prints every comment and where it will land. A finding's line can move, because the review worktree merged the target in; the preview says whether it is the same line, a moved one, or only the file.
+6. **Post.** `workboy review post <key>`. It asks `Post these N comments and replies to PR <id>? Type yes:`, checks the PR has not moved, then posts. If it fails halfway, run it again: it posts only the rest.
+7. **Re-review after the author pushes.** `workboy review resume <key>`. The new round first settles every open thread on the PR (fixed, not fixed, partly fixed or disputed). They appear in the new review file under "Earlier comment threads" as T1, T2 and so on. Threads this tool posted end with a `Verdict:` line: approve one and `review post` replies on the thread with the text shown, and marks it resolved when it is fixed. Threads other people posted are settled for the record only. A new finding at the same place as an open, unfixed thread of this tool is folded into that thread's settlement instead of being raised again.
+
+### Planning and building a feature
+
+1. In a Claude session in `~/Projects/isupply-thoth`, run `/plan`. The skill asks you questions until the feature is clear, reads the code and docs of every repo it touches, and writes tickets into `~/Projects/workboy/data/plans/<repo>/<feature>/tickets/` plus a short `map.md`.
+2. Each ticket has a header block like this:
+
+       ---
+       status: open
+       mode: afk
+       category: pattern-feature
+       assignee:
+       blocked-by: [01-bootstrap-workspace]
+       may-edit: [Cargo.lock]
+       touches: [src/store/]
+       ---
+
+   `mode: afk` means the queue may build it; `hitl` means it waits for you. `blocked-by` lists the tickets (file names without `.md`) that must be closed first. `may-edit` names protected files this ticket may change. `touches` names the folders the work is in, used to pick the rule files.
+3. Check the tickets: `workboy queue status --repo <repo> --map <feature folder>`, then `workboy queue run --dry-run --repo <repo> --map <feature folder>`.
+4. Build one to see it work: `workboy queue run --repo <repo> --map <feature folder> --max 1`. Drop `--max` to build them all; add `--detach` to run in the background.
+5. Follow it in the dashboard. A run that parks writes a note in `data/parked/`; fix the cause, then `workboy run resume <slug>` and start the queue again.
+
+### Cleaning up worktrees
+
+1. `workboy worktrees report` writes `data/worktrees.md`.
+2. Read it. Change a verdict by editing the word in the Verdict column; the next report keeps your choice until the worktree changes.
+3. `workboy worktrees clean` checks every `delete` row again and asks before deleting. For a single run's worktree, `workboy worktree rm <slug>` is the direct way.
+
+### Using the dashboard
+
+1. `workboy dashboard` opens the page (the link carries a token; keep it to yourself).
+2. Runs: watch a stage's log live, and use resume, stop, approve or answer when a run needs you.
+3. Reviews: open a `REVIEW-<date>.md` and press approve or reject on each finding, with a reason.
+4. Posting: the page shows the exact `review post --dry-run` text first, and posts only after you type `yes`.
+5. `workboy dashboard stop` when you are done.
+
+## Safety rules built in
+
+- **Posting needs a typed `yes`.** Without a terminal, `review post` refuses to ask and posts nothing. The dashboard asks the same way, and posts only if the comments are still exactly the ones you read.
+- **Nothing is posted twice.** `posted.json` remembers every post and reply. Each comment also carries a hidden marker, so a post that `posted.json` missed is found on the PR and recorded instead of posted again. A finding that looks like an earlier comment at the same lines needs `--repost`.
+- **Other people's threads are never touched.** Before replying or resolving, workboy reads the thread live and refuses one this tool didn't post.
+- **The commit re-check.** Just before posting, workboy reads the PR again. If the author pushed while you were reading, nothing is posted. A settlement made at an older commit is skipped until the review runs again.
+- **A review never pushes.** Its branch, `review/<name>`, has no upstream, and nothing in the review runs `git push`.
+- **Test databases only.** PMS runs and reviews get their own databases (`rx_run_<slug>`, `rx_run_<slug>_test`). Before anything runs, workboy checks that the worktree's `.env` files name only those, never the database in your main `.env` or any known shared one; if it can't confirm that, it stops.
+- **The dashboard's token.** It listens on `127.0.0.1` only. Every request needs the random token in its link, and buttons also check where the request came from.
+- **Failed reviews say so.** When a review stage fails, the review's top box says `INCOMPLETE` and names the failed stages and the files nobody read. "No findings" from a partial review is never shown as a clean review.
+
+## Files a review writes
+
+All in `data/reviews/<key>/`.
+
+| File | What it is for |
+|---|---|
+| `setup.json` | Everything the setup found: the PR, its threads, changed files, kinds, rule files, entry points, costs |
+| `SETUP.md` | A plain summary of the setup, and why it parked if it did |
+| `spec.md` | The `--spec` text, when given |
+| `CHANGES.md` | The change map: what the PR does, files by layer, routes and screens, what QC should test |
+| `REVIEW-<date>.md` | The review you read and fill in; a second one the same day is `REVIEW-<date>-2.md` |
+| `REVIEW-<date>.json` | The same findings as data, used for posting |
+| `RECORD.md` | Every round, every finding's status and every PR thread, across reviews |
+| `verdicts.json` | Which rejections already added model evidence, so it is never added twice |
+| `posted.json` | Every comment and reply posted, with its thread |
+| `steps/` | One folder per agent stage, with its log; `review run --reparse` reads these |
+
+## Rule-file lists
+
+Each agent gets only the rule files for the folders it works in. A repo gives the list in one of two ways.
+
+**1. A `[rules]` table in `.workboy.toml`:**
+
+```toml
+[rules]
+index = "docs/rules/index.md"        # optional: also read this rules index
+always = ["docs/rules/general.md"]   # read for any change
+
+[rules.paths]                         # rule file = path tokens
+"docs/rules/tests.md" = ["tests/**", "!tests/e2e/**"]
+"docs/rules/exemplars.md" = ["new:app/**/*.php"]
+
+[rules.words]                         # rule file = words; a changed file containing one pulls it in
+"docs/rules/transactions-locking.md" = ["DB::transaction", "lockForUpdate"]
+```
+
+**2. A Paths column in the rules index** (`[review].rules_index`, default `docs/rules/index.md`). The first cell links the rule file; the Paths cell holds path tokens in backticks; an optional Words column holds words:
+
+```
+| File | Load when the change touches | Paths | Words |
+|---|---|---|---|
+| [`general.md`](general.md) | any code at all | `always` | |
+| [`tests.md`](tests.md) | anything under `tests/` except E2E | `tests/**` `!tests/e2e/**` | |
+```
+
+Path tokens:
+
+- `glob`: `**` is any folders, `*` stays within one name, a trailing `/` means everything below.
+- `!glob`: never for paths matching it.
+- `new:glob`: only for files the change adds.
+- `always`: for any change.
+
+Check a repo's list with `python3 rulemap.py <repo> [path or folder/ ...]`. It prints where the list came from, any warnings (such as a rule file that doesn't exist), and the rule files for the paths you give. Without a list it prints `no rule list`, and workboy falls back to its older way of picking rule files (by the kind of each changed file).
+
+## How a build run behaves
+
+Short notes on what a run does on its own; the details are in `engine.py` and the profiles.
+
+- **Stalls.** A step whose log stops growing for 20 minutes (90 minutes while it has child processes, such as a long test run) is killed and run again; after three stalls in a row the run parks.
+- **Cost.** The running cost is estimated from the log with `[price.*]`. A step that passes 1.25 times its `budget_usd` is killed and the run parks.
+- **No progress.** An agent that may write files but changes nothing in the worktree for four hours is killed and the run parks.
+- **Split stages.** A stage with `split = true` may let its lead agent plan the work into up to 12 packages, each done by a fresh agent, then check that the pieces fit.
+- **Heavy commands wait.** Tests and PHPStan wait for 2000 MB free memory and a 1-minute load of at most 0.75 per CPU. Each PMS run's container is held to 2 GB and 2 CPUs (`WORKBOY_RUN_MEM`, `WORKBOY_RUN_CPUS`).
+- **Publish.** `mode = "push"` (default) pushes the run's branch. `mode = "land"` squashes the run into one commit and puts it on `main`: rebased onto `origin/main` and pushed (never forced), or with `land_push = false` only on local `main`. A failed land puts the branch back as it was.
+- **Queue variables.** Queue runs set `WORKBOY_RUN=1` and `WORKBOY_MAY_EDIT` (the ticket's `may-edit` paths) for the repo's hooks, which agents only run with `worker_hooks = true`.
+
+## Troubleshooting
+
+- **`the Azure CLI is not signed in to Azure DevOps`**: run `az login` (or `az devops login` with a personal access token), then run the command again.
+- **`the GitHub CLI is not signed in`**: run `gh auth login`.
+- **`give --pipeline, or set pipeline in the repo's .workboy.toml`**: `run start` doesn't know which pipeline to run. Pass `--pipeline ~/Projects/workboy/pipelines/pms-feature.toml` (a relative path is read from the folder you are in) or add the key.
+- **`<path> has no .workboy.toml`** from `queue run`: the queue only runs repos that have one; add it with at least `pipeline`.
+- **`<path> is not inside a git repository`**: you ran the command outside the repo. `cd` into it or pass `--repo`.
+- **`review <key> is already set up (parked); resume it with ...`**: the review exists; run the `workboy review resume` command it prints.
+- **`the review's test database could not be confirmed safe`**: a `.env` file names a database that isn't the run's own, or your main `.env` is unreadable (for example owned by root after a Sail run). Fix the file; nothing ran.
+- **`another queue is already running for <repo>`**: one queue per repo. Wait for it, or find it in the dashboard.
+- **`the main checkout <repo> has uncommitted changes`** or **`is on <branch>, not main`**: the queue lands work on `main`, so the main checkout must be clean and on `main`.
+- **`workboy: not asking without a terminal; run it in a terminal`**: `review post` was run from a script or agent. Run it yourself in a terminal, or post from the dashboard.
+- **`the PR moved from commit X to Y while you were reading; nothing posted`**: the author pushed. Run `review post` again to see the comments at their new lines, or `review resume` to review the new commits.
+- **`F3: looks like an earlier comment ... (pass --repost F3 to post it anyway)`**: an earlier comment at the same lines exists. Check the PR; repost only if it is really new.
+- **`bad slug '...'`**: use 1 to 24 lower-case letters, digits and dashes, not ending in `-test` or `-tenant`.
+- **`run '<slug>' already recorded; remove it first`**: close the old one with `workboy worktree rm <slug>`, or pick another slug.
+- **A run parked**: `workboy run status <slug>` says why; fix the cause and `workboy run resume <slug>`.
