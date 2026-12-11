@@ -195,6 +195,23 @@ The file is replaced in one step, so a reader never sees half of it. If it canno
 folder), the run goes on and one line is logged. The tests point `WORKBOY_DATA_DIR` at a temp folder (`testenv.py`,
 imported first by every test file), so they never touch your real data.
 
+## The dashboard (`workboy dashboard`)
+
+    workboy dashboard [--no-browser] [--port 8765]   start it in the background (or reuse the running one) and open it
+    workboy dashboard status                         is it running, and its link
+    workboy dashboard stop
+
+A page over the data folder: a file browser (Markdown rendered in the browser, other files as text), the runs from
+`data/runs/` with a live tail of the current stage's log and resume, stop, approve and answer buttons, and on each
+`REVIEW-<date>.md` approve and reject buttons that write the finding's `Verdict:` line. Posting a review shows the
+exact `review post --dry-run` text first; it posts only after you type `yes`, only if the comments are still exactly
+the ones you read, and still re-checks the PR's commit like the CLI.
+
+One small Python process on `127.0.0.1` only (`dashboard.py`, static files in `dashboard/`). It sleeps until a file in
+the data folder changes (inotify on Linux, a once-a-second scan elsewhere) and pushes the change to the page. The link
+carries a random token; requests without it get 403, and buttons also check the `Host` and `Origin` headers. Its pid,
+port and token are in `<data folder>/.dashboard.json`, its log in `.dashboard.log`.
+
 ## The list of every worktree (`workboy worktrees`)
 
     workboy worktrees report [--no-model]     rewrite <data folder>/worktrees.md

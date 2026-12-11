@@ -925,6 +925,9 @@ def build_parser():
     import review   # `workboy review start|resume` (review.py)
     review.add_parser(sub)
 
+    import dashboard   # `workboy dashboard [start|stop|status]` (dashboard.py)
+    dashboard.add_parser(sub)
+
     # internal: detached processes started by the engine
     sp = sub.add_parser("_step")
     sp.add_argument("spec")

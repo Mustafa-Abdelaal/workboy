@@ -94,11 +94,36 @@ def parse_verdict_line(text):
     return ("approve" if approve else "reject"), reason
 
 
+VERDICT_LINE_RE = re.compile(r"(?i)^[>\-+\s]*[*_`]*\s*verdict\b")   # the line parse_verdicts reads in a section
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def fenced(lines):
+    """The indexes of the lines inside fenced code blocks (``` or ~~~, the fence lines included). Nothing in there is a
+    heading or a Verdict line: a fix's code such as `verdict = compute()` or `# comment` is code, not the review."""
+    out, fence = set(), None
+    for i, line in enumerate(lines):
+        m = FENCE_RE.match(line)
+        if fence is None:
+            if m and not (m.group(1)[0] == "`" and "`" in line[m.end():]):
+                fence = m.group(1)
+                out.add(i)
+            continue
+        out.add(i)
+        if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not line[m.end():].strip():
+            fence = None
+    return out
+
+
 def parse_verdicts(md_text, labels):
     """{label: {"verdict", "reason", "line"}} for every label; "missing" when its section has no Verdict line,
-    "unreadable" when the section holds verdict lines that disagree."""
+    "unreadable" when the section holds verdict lines that disagree. Lines in fenced code blocks are skipped."""
     sections, cur = {}, None
-    for line in md_text.splitlines():
+    all_lines = md_text.splitlines()
+    code = fenced(all_lines)
+    for i, line in enumerate(all_lines):
+        if i in code:
+            continue
         m = HEADING_RE.match(line)
         if m:
             cur = m.group(1).upper()
@@ -107,7 +132,7 @@ def parse_verdicts(md_text, labels):
         if re.match(r"^#{1,3}\s", line):
             cur = None                   # a later section (rule notes, cost table) belongs to no finding
             continue
-        if cur and re.match(r"(?i)^[>\-+\s]*[*_`]*\s*verdict\b", line):
+        if cur and VERDICT_LINE_RE.match(line):
             sections[cur].append(line.strip())
     out = {}
     for label in labels:
@@ -155,6 +180,76 @@ def verdict_lines(verdicts):
              "missing": "no Verdict line found (not posted; add `Verdict: approve · reason: ...`)",
              "unreadable": "Verdict line could not be read (not posted; write approve or reject)"}
     return [f"{words[k]}: {', '.join(groups[k])}" for k in ("approve", "reject", "pending", "missing", "unreadable") if k in groups]
+
+
+def verdict_text(decision, reason):
+    """The one `Verdict:` line for a decision (approve or reject) and a reason, folded onto one line."""
+    if decision not in ("approve", "reject"):
+        raise PostError(f"a verdict is approve or reject, not {decision!r}")
+    reason = " ".join((reason or "").split())
+    return f"Verdict: {decision} · reason: {reason}".rstrip()
+
+
+def set_verdict_text(md_text, label, decision, reason):
+    """md_text with the section of `label` (F1, T2 ...) holding exactly one Verdict line: the section's last Verdict
+    line is replaced, any earlier ones are dropped (two lines that disagree would read as unreadable), and a section
+    without one gets it at its end. Sections are cut the way parse_verdicts cuts them, and lines in fenced code blocks
+    are never touched."""
+    label = (label or "").upper()
+    if not re.match(r"^[FT]\d+$", label):
+        raise PostError(f"bad finding label {label!r}")
+    new = verdict_text(decision, reason)
+    lines = md_text.split("\n")
+    code = fenced(lines)
+    start = None
+    for i, line in enumerate(lines):
+        m = HEADING_RE.match(line) if i not in code else None
+        if m and m.group(1).upper() == label:
+            start = i
+            break
+    if start is None:
+        raise PostError(f"no section for {label} in the review file")
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if i not in code and (HEADING_RE.match(lines[i]) or re.match(r"^#{1,3}\s", lines[i])):
+            end = i
+            break
+    hits = [i for i in range(start + 1, end) if i not in code and VERDICT_LINE_RE.match(lines[i])]
+    if hits:
+        lines[hits[-1]] = new
+        for i in reversed(hits[:-1]):
+            del lines[i]
+    else:
+        last = end
+        while last > start + 1 and not lines[last - 1].strip():
+            last -= 1
+        lines[last:last] = ["", new]
+    return "\n".join(lines)
+
+
+def set_verdict(dir_, name, label, decision, reason):
+    """Write the owner's verdict for one finding or settlement into REVIEW-<date>.md (atomically); returns the verdict
+    parse_verdicts now reads back for that label."""
+    if not REVIEW_RE.match(name or "") or name not in review_files(dir_):
+        raise PostError(f"no review file {name!r} with its .json in {dir_}")
+    path = os.path.join(dir_, name)
+    with open(path, errors="replace") as f:
+        md = f.read()
+    md = set_verdict_text(md, label, decision, reason)
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=".review-", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(md)
+        os.chmod(tmp, os.stat(path).st_mode & 0o777)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return parse_verdicts(md, [label.upper()])[label.upper()]
 
 
 # ---------------------------------------------------------------- evidence from rejected findings
@@ -238,6 +333,11 @@ def fence_for(code):
     return "`" * max([3] + [n + 1 for n in runs])
 
 
+# A placeholder for the author to fill in: `<...>`, `<…>` or `<wallet_id>`, `<real column name>`. Not a comparison
+# (`$a < $b`) and not a generic type (`array<int>`: a word right before the `<`).
+PLACEHOLDER_RE = re.compile(r"(?:^|[^\w$])<(?:\.\.\.|…|[A-Za-z_][\w .…-]*?)>", re.M)
+
+
 def comment_body(f, file_level=False, exact_place=True):
     """The PR comment for one finding, in the plan's format. No internal labels: no F-number, stage or model.
     A ```suggestion block only when the fix is exact and the lines were found exactly (exact_place); else an example."""
@@ -259,8 +359,9 @@ def comment_body(f, file_level=False, exact_place=True):
             out += ["", f"{fence}suggestion", code, fence]
         else:
             lang = os.path.splitext(w.get("file") or "")[1].lstrip(".")
-            out += ["", "An example, not meant to be pasted as is: replace the parts in `<...>` with the real values.", "",
-                    f"{fence}{lang}", code, fence]
+            note = ("An example, not meant to be pasted as is: replace the parts in `<...>` with the real values."
+                    if PLACEHOLDER_RE.search(code) else "An example of the fix; check it against your code before using it.")
+            out += ["", note, "", f"{fence}{lang}", code, fence]
     return "\n".join(out) + "\n"
 
 
