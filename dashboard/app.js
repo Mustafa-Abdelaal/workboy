@@ -21,7 +21,7 @@ const REVIEW_RE = /^reviews\/([A-Za-z0-9][A-Za-z0-9._-]*)\/(REVIEW-\d{4}-\d{2}-\
 const LABEL_RE = /^\W*([FT]\d+)\b/i;
 
 const S = { mode: "files", file: null, files: [], open: new Set([""]), runs: [], run: null, tail: null, logSize: 0,
-            drafts: {}, rawView: false, filter: "", tocObs: null };
+            drafts: {}, rawView: false, filter: "", tocObs: null, loaded: null, edit: null, tl: null };
 
 // ---------------------------------------------------------------- small helpers
 
@@ -64,6 +64,12 @@ async function getText(url) {
   const r = await fetch(url, { credentials: "omit", headers: { "X-Workboy-Token": TOKEN } });
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
   return r.text();
+}
+
+async function getFile(path) {   // the text, and the sha256 the server saw: an edit is saved only over that version
+  const r = await fetch("/api/file?" + q({ path }), { credentials: "omit", headers: { "X-Workboy-Token": TOKEN } });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+  return { text: await r.text(), hash: r.headers.get("X-File-Hash") };
 }
 
 async function post(url, body) {
@@ -412,6 +418,13 @@ function go(mode, arg) {
 
 function route() {
   const h = location.hash.slice(1);
+  if (S.edit && h !== "file=" + encodeURIComponent(S.edit.path)) {
+    if (editDirty() && !confirm("Leave without saving your edit?")) {
+      history.replaceState(null, "", "#file=" + encodeURIComponent(S.edit.path));
+      return;
+    }
+    S.edit = null;
+  }
   if (h.startsWith("file=")) { S.mode = "files"; S.file = decode(h.slice(5)); S.rawView = false; }
   else if (h.startsWith("run=")) { S.mode = "runs"; S.run = decode(h.slice(4)); }
   else if (h === "runs") { S.mode = "runs"; S.run = null; }
@@ -419,7 +432,7 @@ function route() {
   document.getElementById("tab-files").classList.toggle("on", S.mode === "files");
   document.getElementById("tab-runs").classList.toggle("on", S.mode === "runs");
   document.getElementById("side").classList.toggle("hidden", S.mode !== "files");
-  if (S.mode === "files") { if (S.file) for (const d of dirsOf(S.file)) S.open.add(d); drawTree(); showFile(); }
+  if (S.mode === "files") { stopTail(); S.tl = null; if (S.file) for (const d of dirsOf(S.file)) S.open.add(d); drawTree(); showFile(); }
   else { if (S.tocObs) { S.tocObs.disconnect(); S.tocObs = null; } showRuns(); }
 }
 
@@ -561,13 +574,15 @@ async function showFile(keepScroll) {
   const view = document.getElementById("view");
   if (!S.file) { if (S.tocObs) { S.tocObs.disconnect(); S.tocObs = null; } emptyFiles(view); return; }
   const path = S.file, scroll = view.scrollTop;
-  let text;
-  try { text = await getText("/api/file?" + q({ path })); }
+  if (S.edit && S.edit.path === path) { showEditor(view); return; }
+  let text, hash;
+  try { ({ text, hash } = await getFile(path)); }
   catch (e) {
     view.replaceChildren(bar(crumbs(path)), el("div", { class: "page" }, el("p", { class: "err" }, `${path}: ${e.message}`)));
     return;
   }
-  if (path !== S.file || S.mode !== "files") return;
+  if (path !== S.file || S.mode !== "files" || (S.edit && S.edit.path === path)) return;
+  S.loaded = { path, text, hash };
   const isMd = /\.md$/i.test(path);
   const info = S.files.find((f) => f.path === path);
   const right = el("div", { class: "bar-right" });
@@ -575,7 +590,9 @@ async function showFile(keepScroll) {
                             "changed " + ago(info.mtime * 1000)));
   if (isMd) right.append(el("button", { class: "btn small", type: "button",
                                         onclick: () => { S.rawView = !S.rawView; showFile(true); } },
-                            icon(S.rawView ? "eye" : "code"), S.rawView ? "Rendered" : "Raw"));
+                            icon(S.rawView ? "eye" : "code"), S.rawView ? "Rendered" : "Raw"),
+                         el("button", { class: "btn small", type: "button", title: "Edit this file here (Ctrl+S saves)",
+                                        onclick: () => startEdit() }, icon("file-text"), "Edit"));
   let body;
   if (isMd && !S.rawView) body = renderMarkdown(text, path.split("/").slice(0, -1).join("/"));
   else {
@@ -594,6 +611,87 @@ async function showFile(keepScroll) {
   fitTables(view);
   if (keepScroll) view.scrollTop = scroll; else view.scrollTop = 0;
 }
+
+// ---------------------------------------------------------------- editing a Markdown file
+
+function editDirty() { return !!S.edit && S.edit.text !== S.edit.base; }
+
+function startEdit() {
+  const view = document.getElementById("view");
+  if (!S.loaded || S.loaded.path !== S.file || !S.loaded.hash) return;
+  const ratio = view.scrollHeight > view.clientHeight ? view.scrollTop / (view.scrollHeight - view.clientHeight) : 0;
+  S.edit = { path: S.file, base: S.loaded.text, text: S.loaded.text, hash: S.loaded.hash, ratio, stale: false, conflict: null };
+  showEditor(view, true);
+}
+
+function stopEdit() {
+  const ratio = S.edit ? S.edit.ratio : 0;
+  S.edit = null;
+  showFile(false).then(() => {
+    const view = document.getElementById("view");
+    view.scrollTop = ratio * Math.max(0, view.scrollHeight - view.clientHeight);
+  });
+}
+
+// The editor is drawn once; a change on disk while it is open only shows a note (the live refresh never replaces it).
+function showEditor(view, fresh) {
+  const ed = S.edit;
+  if (!fresh && view.querySelector(".editor")) { editorNotes(); return; }
+  if (S.tocObs) { S.tocObs.disconnect(); S.tocObs = null; }
+  const ta = el("textarea", { spellcheck: "false", "aria-label": "Markdown text of " + ed.path });
+  ta.value = ed.text;
+  const msg = el("span", { class: "msg", role: "status", id: "edit-msg" });
+  const save = el("button", { class: "btn primary small", type: "button", onclick: () => saveEdit(ta, msg) }, icon("check"), "Save");
+  const cancel = el("button", { class: "btn small", type: "button", onclick: () => {
+    if (editDirty() && !confirm("Drop your changes?")) return;
+    stopEdit();
+  } }, icon("x"), "Cancel");
+  ta.addEventListener("input", () => { ed.text = ta.value; });
+  ta.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") { ev.preventDefault(); saveEdit(ta, msg); }
+    if (ev.key === "Escape" && !editDirty()) stopEdit();
+  });
+  const right = el("div", { class: "bar-right" }, msg, save, cancel);
+  const box = el("div", { class: "editor" }, el("div", { id: "edit-notes" }), ta,
+                 el("div", { class: "hint" }, "Ctrl+S saves. Saving is refused if the file changed on disk since you opened it."));
+  view.replaceChildren(bar(crumbs(ed.path), right), el("div", { class: "page" }, box));
+  editorNotes();
+  ta.focus({ preventScroll: true });
+  requestAnimationFrame(() => { ta.scrollTop = ed.ratio * Math.max(0, ta.scrollHeight - ta.clientHeight); ta.setSelectionRange(0, 0); });
+}
+
+function editorNotes() {
+  const box = document.getElementById("edit-notes");
+  if (!box || !S.edit) return;
+  const reload = el("button", { class: "btn small", type: "button", onclick: () => {
+    if (editDirty() && !confirm("Reloading drops your changes. Copy them first if you need them. Reload?")) return;
+    S.edit = null; showFile(false);
+  } }, "Reload the file (drops your edit)");
+  const text = S.edit.conflict || (S.edit.stale ? "This file changed on disk while you were editing. Saving will be refused; copy your text, then reload." : null);
+  box.replaceChildren(text ? el("div", { class: "conflict" }, text, " ", reload) : "");
+}
+
+async function saveEdit(ta, msg) {
+  const ed = S.edit;
+  if (!ed) return;
+  ed.text = ta.value;
+  msg.textContent = "saving…"; msg.className = "msg busy";
+  try {
+    const r = await fetch("/api/file/save", { method: "POST", credentials: "omit",
+      headers: { "Content-Type": "application/json", "X-Workboy-Token": TOKEN },
+      body: JSON.stringify({ path: ed.path, text: ed.text, hash: ed.hash }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      if (r.status === 409) { ed.conflict = j.error || "the file changed on disk"; editorNotes(); }
+      throw new Error(j.error || r.statusText);
+    }
+    ed.hash = j.hash; ed.base = ed.text; ed.stale = false; ed.conflict = null;
+    editorNotes();
+    msg.textContent = "saved"; msg.className = "msg ok";
+  } catch (e) { msg.textContent = e.message; msg.className = "msg err"; }
+}
+
+window.addEventListener("beforeunload", (ev) => { if (editDirty()) { ev.preventDefault(); ev.returnValue = ""; } });
 
 // ---------------------------------------------------------------- review verdicts and posting
 
@@ -696,9 +794,11 @@ async function loadRuns() {
 }
 
 async function showRuns() {
-  await loadRuns();
-  if (S.mode !== "runs") return;
+  const want = S.run;
+  const [, ov] = await Promise.all([loadRuns(), want ? getJSON("/api/run/overview?" + q({ run: want })).catch((e) => ({ error: e.message, stages: [] })) : null]);
+  if (S.mode !== "runs" || S.run !== want) return;
   const view = document.getElementById("view");
+  const keep = view.scrollTop;
   const head = ["State", "Ticket or PR", "Stage", "Started", "Updated", "Cost", "Worktree"];
   const rows = S.runs.map((r) => el("tr", { class: r.folder === S.run ? "on" : null, tabindex: "0",
                                             onclick: () => go("run", r.folder),
@@ -717,89 +817,312 @@ async function showRuns() {
                      el("div", { class: "bar-right" },
                         el("span", { class: "meta" }, `${S.runs.length} runs · ${live} active · $${total.toFixed(2)} spent`)))];
   const page = el("div", { class: "page" });
+  const run = S.runs.find((r) => r.folder === S.run);
+  if (run) page.append(runDetail(run, ov || { stages: [] }));
+  else stopTail();
   page.append(S.runs.length
     ? el("div", { class: "tbl runs-tbl" }, el("table", { class: "runs" },
         el("thead", {}, el("tr", {}, head.map((h) => el("th", { class: h === "Cost" ? "c-num" : null }, h)))),
         el("tbody", {}, rows)))
     : el("div", { class: "empty" }, icon("activity", "big"), el("h1", {}, "No runs yet"),
          el("p", {}, "Runs started with `workboy run` or `workboy review` show up here, with their live log.")));
-  const run = S.runs.find((r) => r.folder === S.run);
-  if (run) page.append(runDetail(run));
-  else stopTail();
   parts.push(page);
+  const tlScroll = S.tl && S.tl.list ? S.tl.list.scrollTop : 0;
   view.replaceChildren(...parts);
+  if (S.tl && S.tl.list) { if (S.tl.follow) S.tl.list.scrollTop = S.tl.list.scrollHeight; else S.tl.list.scrollTop = tlScroll; }
+  view.scrollTop = keep;
+  tickClocks();
   fitTables(view);
   if (run) startTail(run);
 }
 
-function runDetail(r) {
+// ---- run overview: the pipeline strip, times, spend, the question
+
+function dur(s) {
+  if (s == null || isNaN(s)) return "";
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return s + "s";
+  if (s < 3600) return Math.floor(s / 60) + "m " + String(s % 60).padStart(2, "0") + "s";
+  if (s < 86400) return Math.floor(s / 3600) + "h " + String(Math.floor(s % 3600 / 60)).padStart(2, "0") + "m";
+  return Math.floor(s / 86400) + "d " + Math.floor(s % 86400 / 3600) + "h";
+}
+
+const GOOD_VERDICTS = new Set(["DONE", "PASS", "OK", "APPROVED"]);
+const STAGE_WORDS = { done: "done", running: "running now", waiting: "waiting for you", parked: "parked", failed: "failed",
+                      todo: "not reached yet", skipped: "skipped" };
+
+function stageStrip(ov) {
+  if (!ov.stages || !ov.stages.length) return null;
+  const box = el("div", { class: "strip", "aria-label": "pipeline stages" });
+  ov.stages.forEach((x, i) => {
+    if (i) box.append(el("span", { class: "stg-sep" }, "›"));
+    const bad = x.state === "done" && x.last_verdict && !GOOD_VERDICTS.has(String(x.last_verdict).toUpperCase());
+    const tip = [`${x.id} (${x.kind}): ${STAGE_WORDS[x.state] || x.state}`, x.last_verdict ? `last verdict ${x.last_verdict}` : null,
+                 `visits ${x.visits} of ${x.max_visits}`, x.spend_usd ? `$${Number(x.spend_usd).toFixed(2)}` : null].filter(Boolean).join(" · ");
+    box.append(el("span", { class: `stg s-${x.state}${bad ? " v-bad" : ""}`, title: tip },
+      x.state === "done" ? (bad ? "!" : "✓") : x.state === "failed" ? "✕" : x.state === "running" ? "●" : null,
+      x.id, x.visits > 1 ? el("span", { class: "n" }, "×" + x.visits) : null));
+  });
+  return box;
+}
+
+function runDetail(r, ov) {
   const msg = el("span", { class: "msg", role: "status" });
   const act = async (action, extra) => {
     if (action === "stop" && !confirm(`Stop run ${r.id}? The running step may finish first.`)) return;
     msg.textContent = `${action}…`; msg.className = "msg busy";
-    try { const res = await post("/api/run/" + action, Object.assign({ run: r.folder }, extra || {})); msg.textContent = res.text.trim(); msg.className = "msg"; }
-    catch (e) { msg.textContent = e.message; msg.className = "msg err"; }
+    try {
+      const res = await post("/api/run/" + action, Object.assign({ run: r.folder }, extra || {}));
+      msg.textContent = res.text.trim(); msg.className = "msg";
+      if (action === "answer") delete S.drafts["answer:" + r.folder];
+    } catch (e) { msg.textContent = e.message; msg.className = "msg err"; }
   };
   const box = el("section", { class: "panel run-detail" },
     el("div", { class: "panel-head" }, el("h2", {}, r.title || r.folder), statePill(r)));
+  const strip = stageStrip(ov);
+  if (strip) box.append(strip);
   const facts = el("dl", { class: "facts" });
-  const fact = (k, v) => { if (v) facts.append(el("div", {}, el("dt", {}, k), el("dd", {}, v))); };
-  fact("Repo", r.repo); fact("Kind", r.kind); fact("Run", r.id); fact("Stage", r.stage);
-  fact("Started", when(r.started)); fact("Updated", when(r.updated));
-  fact("Cost", r.cost_usd != null ? "$" + Number(r.cost_usd).toFixed(2) : null);
+  const fact = (k, v, id) => { if (v) facts.append(el("div", {}, el("dt", {}, k), el("dd", id ? { id } : {}, v))); };
+  const stageLine = ov.running ? `${ov.running.stage}, visit ${ov.running.visit}, attempt ${ov.running.attempt}` +
+                                 (ov.running.stalls ? ` (stalled ${ov.running.stalls} of ${ov.running.max_stalls})` : "")
+                               : r.stage;
+  fact("Stage now", stageLine);
+  if (ov.split) fact("Split", ov.split);
+  const t0 = Date.now();
+  if (ov.elapsed_seconds != null) fact(r.state === "running" || r.state === "waiting" ? "Running for" : "Started", 
+    r.state === "running" || r.state === "waiting" ? dur(ov.elapsed_seconds) : when(r.started), "ov-elapsed");
+  else fact("Started", when(r.started));
+  if (ov.log_quiet_seconds != null) fact("Log last moved", dur(ov.log_quiet_seconds) + " ago", "ov-quiet");
+  const spend = ov.spend_usd != null ? ov.spend_usd : r.cost_usd;
+  if (spend != null) {
+    const est = ov.running && ov.running.estimated_cost_usd ? ` + about $${ov.running.estimated_cost_usd.toFixed(2)} running` : "";
+    const txt = `$${Number(spend).toFixed(2)}${ov.budget_usd ? ` of $${Number(ov.budget_usd).toFixed(2)}` : ""}${est}`;
+    const pct = ov.budget_usd ? Math.min(100, 100 * (Number(spend) + (ov.running ? ov.running.estimated_cost_usd || 0 : 0)) / ov.budget_usd) : null;
+    fact("Spend", pct == null ? txt : el("span", {}, txt, el("div", { class: "budget" + (pct >= 100 ? " over" : "") },
+                                                              el("span", { style: `width:${pct.toFixed(1)}%` }))));
+  }
+  fact("Repo", r.repo); fact("Run", r.id + (ov.pipeline ? ` · pipeline ${ov.pipeline}` : ""));
+  fact("Answers", ov.answers_mode); fact("Updated", when(r.updated));
   fact("Worktree", r.worktree ? el("code", {}, r.worktree) : null);
   box.append(facts);
+  if (ov.error) box.append(el("div", { class: "note t-amber" }, ov.error));
+  // live clocks: elapsed and quiet tick on their own; a growing log resets "quiet"
+  if (S.tl && S.tl.folder === r.folder) S.tl.quiet = { base: ov.log_quiet_seconds, at: t0, flag: ov.quiet_flag_s || 300,
+                                                        running: r.state === "running", elapsed: ov.elapsed_seconds,
+                                                        ticking: r.state === "running" || r.state === "waiting" };
+  else S.pendingQuiet = { base: ov.log_quiet_seconds, at: t0, flag: ov.quiet_flag_s || 300, running: r.state === "running",
+                          elapsed: ov.elapsed_seconds, ticking: r.state === "running" || r.state === "waiting" };
   if (r.park_reason) box.append(el("div", { class: "note t-amber" }, el("strong", {}, "Parked because "), r.park_reason));
-  if (r.waiting_question) box.append(el("div", { class: "note t-amber" }, el("strong", {}, "Waiting for "), r.waiting_question));
+  const question = ov.question || r.waiting_question;
+  if (question) box.append(el("div", { class: "note t-amber" },
+    el("strong", {}, ov.waiting_kind === "approve" ? "Waiting for your approval" : "The run asks"),
+    el("p", { class: "question" }, question)));
   if (r.resume_command) box.append(el("p", { class: "cli" }, el("span", { class: "meta" }, "From the terminal"), el("code", {}, r.resume_command)));
   const buttons = el("div", { class: "actions" });
   for (const a of r.actions.filter((a) => a !== "answer"))
     buttons.append(el("button", { class: "btn " + (a === "stop" ? "danger" : "primary"), type: "button", onclick: () => act(a) },
                       a.charAt(0).toUpperCase() + a.slice(1)));
   if (r.actions.includes("answer")) {
+    const key = "answer:" + r.folder;
     const ta = el("textarea", { placeholder: "Your answer to the question above" });
+    ta.value = S.drafts[key] || "";
+    ta.addEventListener("input", () => { S.drafts[key] = ta.value; });
     box.append(ta);
     buttons.append(el("button", { class: "btn primary", type: "button", onclick: () => act("answer", { text: ta.value }) }, icon("send"), "Send answer"));
   }
   if (!r.actions.length && r.kind === "review") buttons.append(el("p", { class: "msg" }, "A review run is driven by `workboy review`; its page is under reviews/ in Files."));
   buttons.append(msg);
-  box.append(buttons, el("div", { class: "term" },
-    el("div", { class: "term-bar" }, icon("terminal"), el("span", {}, "Log of the current stage"),
-       el("span", { class: "term-live" + (r.state === "running" ? " on" : "") }, r.state === "running" ? "following" : "")),
-    el("pre", { class: "log", id: "log" }, r.log ? "" : "no log yet")));
+  box.append(buttons, logBox(r));
+  tickClocks();
   return box;
+}
+
+function tickClocks() {
+  const qz = S.tl && S.tl.folder === S.run ? S.tl.quiet : S.pendingQuiet;
+  if (!qz) return;
+  const gone = (Date.now() - qz.at) / 1000;
+  const e = document.getElementById("ov-elapsed");
+  if (e && qz.ticking && qz.elapsed != null) e.textContent = dur(qz.elapsed + gone);
+  const qe = document.getElementById("ov-quiet");
+  if (qe && qz.base != null) {
+    const s = qz.base + (qz.ticking ? gone : 0);
+    qe.textContent = dur(s) + " ago";
+    const warn = qz.running && s >= qz.flag;
+    qe.classList.toggle("warn", warn);
+    qe.title = warn ? `the log has been quiet for over ${dur(qz.flag)}; the run itself calls a step stalled after a longer quiet spell` : "";
+  }
+}
+setInterval(() => { if (S.mode === "runs") tickClocks(); }, 1000);
+
+// ---- the stage's log: a readable timeline (or the raw text), read a piece at a time
+
+const KIND_ICON = { read: "📄", edit: "✏️", bash: "▶", search: "🔍", agent: "🤖", say: "💬", result: "↳", done: "🏁",
+                    error: "⚠️", denied: "⛔", task: "⏱", note: "ℹ️", start: "●", header: "●", out: "·", raw: "{}",
+                    web: "🌐", tool: "🔧", prompt: "✉️" };
+const MAX_ROWS = 1500;
+
+function logBox(r) {
+  if (S.tl && S.tl.folder === r.folder && S.tl.box) {   // the same run: keep the timeline already on screen
+    S.tl.live.className = "term-live" + (r.state === "running" ? " on" : "");
+    S.tl.live.textContent = r.state === "running" ? "live" : "";
+    if (S.pendingQuiet && !S.tl.quiet) S.tl.quiet = S.pendingQuiet;
+    return S.tl.box;
+  }
+  stopTail();
+  const tl = { folder: r.folder, raw: store("wb-rawlog") === "1", offset: null, tools: new Map(), follow: true,
+               busy: false, again: false, quiet: S.pendingQuiet, rows: 0 };
+  S.pendingQuiet = null;
+  tl.list = el("div", { class: "timeline", tabindex: "0" });
+  tl.pre = el("pre", { class: "log", hidden: true });
+  tl.jump = el("button", { class: "jump", type: "button", hidden: true, onclick: () => {
+    tl.follow = true; tl.jump.hidden = true; const s = tl.raw ? tl.pre : tl.list; s.scrollTop = s.scrollHeight; } }, "↓ Jump to latest");
+  const onScroll = (ev) => {
+    const s = ev.currentTarget;
+    tl.follow = s.scrollTop + s.clientHeight >= s.scrollHeight - 30;
+    tl.jump.hidden = tl.follow;
+  };
+  tl.list.addEventListener("scroll", onScroll, { passive: true });
+  tl.pre.addEventListener("scroll", onScroll, { passive: true });
+  tl.live = el("span", { class: "term-live" + (r.state === "running" ? " on" : "") }, r.state === "running" ? "live" : "");
+  tl.toggle = el("button", { class: "btn small", type: "button", onclick: () => {
+    tl.raw = !tl.raw; store("wb-rawlog", tl.raw ? "1" : "0"); setLogMode(tl); refreshLog(tl.folder, true);
+  } });
+  tl.title = el("span", {});
+  tl.box = el("div", { class: "term" },
+    el("div", { class: "term-bar" }, icon("terminal"), tl.title, tl.live, tl.toggle),
+    el("div", { class: "timeline-wrap" }, tl.list, tl.pre, tl.jump));
+  if (!r.log) tl.list.append(el("div", { class: "tl-note" }, "no log yet"));
+  S.tl = tl;
+  setLogMode(tl);
+  return tl.box;
+}
+
+function setLogMode(tl) {
+  tl.list.hidden = tl.raw; tl.pre.hidden = !tl.raw;
+  tl.title.textContent = tl.raw ? "Raw log of the current stage" : "What the current stage is doing";
+  tl.toggle.replaceChildren(icon(tl.raw ? "list" : "code"), tl.raw ? "Timeline" : "Raw log");
+  tl.offset = null;
 }
 
 function stopTail() {
   if (S.tail) { S.tail.close(); S.tail = null; S.tailRun = null; }
+  if (S.tl && S.tl.folder !== S.run) S.tl = null;
 }
 
 function startTail(r) {
-  if (S.tailRun === r.folder && S.tail) { refreshLog(r.folder, true); return; }
+  if (S.tailRun === r.folder && S.tail) return;
   stopTail();
-  S.logSize = null;
   S.tailRun = r.folder;
   S.tail = new EventSource("/events?" + q({ tail: r.folder, token: TOKEN }));
-  S.tail.addEventListener("log", () => refreshLog(r.folder, false));
+  S.tail.addEventListener("log", () => refreshLog(r.folder, false));   // fires once on connect, then on each growth
+}
+
+function inlineCode(text) {   // `x` in a row's line becomes a code element; everything stays text nodes
+  return String(text).split(/`([^`]+)`/).map((p, i) => (i % 2 ? el("code", {}, p) : p)).filter((p) => p !== "");
+}
+
+function clock(t) {
+  if (!t) return "";
+  const d = new Date(t);
+  return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+}
+
+function firstLines(s, n) { const l = String(s || "").split("\n"); return l.slice(0, n).join("\n"); }
+
+function evRow(ev) {
+  const row = el("div", { class: `ev k-${ev.kind}${ev.sub ? " sub" : ""}${ev.error ? " err" : ""}` },
+    el("span", { class: "tm", title: ev.t ? when(ev.t) : "" }, clock(ev.t)),
+    el("span", { class: "ki", title: ev.kind }, ev.kind === "done" && ev.error ? "✖" : (KIND_ICON[ev.kind] || "·")),
+    el("span", { class: "tx" }, inlineCode(ev.text)));
+  if (ev.detail) row.append(el("details", {}, el("summary", {}, ev.kind === "say" ? "full message" :
+                                 ev.kind === "agent" ? "its brief" : "more"), el("pre", {}, ev.detail)));
+  return row;
+}
+
+function attachResult(row, ev, tool) {   // a tool's result joins its row: exit code, size, and the output behind a click
+  const lines = ev.detail ? ev.detail.split("\n").length : 0;
+  let words;
+  if (tool === "Bash") words = (ev.exit != null ? `exit ${ev.exit}` : ev.error ? "failed" : "done") + (lines ? ` · ${lines} lines` : "");
+  else if (ev.error) words = "error";
+  else if (tool === "Read" || tool === "Grep" || tool === "Glob") words = lines ? `${lines} lines` : "nothing";
+  else words = "ok";
+  const bad = ev.error || (ev.exit != null && ev.exit !== 0);
+  row.querySelector(".tx").append(el("span", { class: "res" + (bad ? " bad" : "") }, "→ " + words));
+  if (bad) row.classList.add("err");
+  if (!ev.detail) return;
+  const show = tool === "Bash" || bad;
+  if (show && lines <= 3) { row.append(el("pre", { class: "more", style: "grid-column: 3" }, ev.detail)); return; }
+  if (show) row.append(el("pre", { class: "more", style: "grid-column: 3" }, firstLines(ev.detail, 3)));
+  row.append(el("details", {}, el("summary", {}, show ? `all ${lines} lines` : "output"), el("pre", {}, ev.detail)));
+}
+
+function addEvents(tl, events) {
+  const f = document.createDocumentFragment();
+  for (const ev of events) {
+    if (ev.kind === "result" && ev.ref && tl.tools.has(ev.ref)) {
+      const [row, tool] = tl.tools.get(ev.ref);
+      tl.tools.delete(ev.ref);
+      attachResult(row, ev, tool);
+      continue;
+    }
+    const row = evRow(ev);
+    if (ev.id) tl.tools.set(ev.id, [row, ev.tool]);
+    f.append(row);
+    tl.rows++;
+  }
+  tl.list.append(f);
+  while (tl.rows > MAX_ROWS && tl.list.firstChild) {   // only the newest rows stay on the page
+    tl.list.firstChild.remove(); tl.rows--;
+  }
+  if (tl.tools.size > 500) for (const [k, [row]] of tl.tools) if (!row.isConnected) tl.tools.delete(k);
 }
 
 async function refreshLog(folder, full) {
-  const pre = document.getElementById("log");
-  if (!pre) return;
+  const tl = S.tl;
+  if (!tl || tl.folder !== folder) return;
+  if (tl.busy) { tl.again = true; return; }
+  tl.busy = true;
   try {
+    if (full) tl.offset = null;
     const params = { run: folder };
-    if (!full && S.logSize != null) params.offset = S.logSize;
-    const r = await getJSON("/api/log?" + q(params));
-    if (!r.path) { pre.textContent = "no log yet"; S.logSize = null; return; }
-    const stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
-    if (r.reset || full) pre.textContent = r.text; else pre.append(r.text);
-    if (pre.textContent.length > 400000) pre.textContent = pre.textContent.slice(-200000);
-    S.logSize = r.size;
-    if (stick) pre.scrollTop = pre.scrollHeight;
-  } catch (e) { pre.textContent = e.message; }
+    if (tl.offset != null) params.offset = tl.offset;
+    const grew = tl.offset != null;
+    const r = await getJSON((tl.raw ? "/api/log?" : "/api/log/events?") + q(params));
+    if (S.tl !== tl) return;
+    if (!r.path) { tl.list.replaceChildren(el("div", { class: "tl-note" }, "no log yet")); tl.pre.textContent = "no log yet"; tl.offset = null; return; }
+    if (grew && r.size > tl.offset && tl.quiet) { tl.quiet.base = 0; tl.quiet.at = Date.now(); tickClocks(); }
+    if (tl.raw) {
+      if (r.reset || full) tl.pre.textContent = r.text; else tl.pre.append(r.text);
+      if (tl.pre.textContent.length > 400000) tl.pre.textContent = tl.pre.textContent.slice(-200000);
+    } else {
+      if (r.reset) {
+        tl.list.replaceChildren(); tl.tools.clear(); tl.rows = 0;
+        if (r.offset > 0 || r.dropped) tl.list.append(el("div", { class: "tl-note" },
+          "Showing the latest part of the log" + (r.dropped ? ` (${r.dropped} older rows left out)` : "") + ". The raw log has everything."));
+      } else if (r.dropped) tl.list.append(el("div", { class: "tl-note" }, `${r.dropped} rows skipped (the log moved fast)`));
+      addEvents(tl, r.events);
+      if (!tl.list.childElementCount) tl.list.append(el("div", { class: "tl-note" }, "nothing to show yet"));
+    }
+    tl.offset = r.size;
+    const s = tl.raw ? tl.pre : tl.list;
+    if (tl.follow) s.scrollTop = s.scrollHeight;
+  } catch (e) {
+    (tl.raw ? tl.pre : tl.list).append(el("div", { class: "tl-note" }, e.message));
+  } finally {
+    tl.busy = false;
+    if (tl.again) { tl.again = false; refreshLog(folder, false); }
+  }
 }
 
 // ---------------------------------------------------------------- live updates
+
+async function editStale() {   // the open file changed on disk: a note only, unless it is our own save
+  const ed = S.edit;
+  try {
+    const { hash } = await getFile(ed.path);
+    if (S.edit === ed && hash !== ed.hash) { ed.stale = true; editorNotes(); }
+  } catch { /* the note waits for the next change */ }
+}
 
 function listen() {
   const live = document.getElementById("live");
@@ -810,7 +1133,9 @@ function listen() {
     const paths = JSON.parse(ev.data).paths;   // null: reload everything
     const touched = (p) => paths === null || paths.includes(p);
     loadTree();   // cheap: one listing of data/, and it keeps sizes and new or deleted files right
-    if (S.mode === "files" && S.file && touched(S.file)) showFile(true);
+    if (S.mode === "files" && S.file && touched(S.file)) {
+      if (S.edit && S.edit.path === S.file) editStale(); else showFile(true);
+    }
     if (S.mode === "runs" && (paths === null || paths.some((p) => p.startsWith("runs/")))) showRuns();
   });
 }

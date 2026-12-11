@@ -292,7 +292,11 @@ Example: `workboy review start feature/eta-statement 17705 --spec ~/specs/eta.md
 
 `start` (the default) starts the page in the background, or reuses the running one, and opens your browser. `status` says whether it runs and prints its link; `stop` stops it. `--port` is the first port to try (default 8765); `--no-browser` doesn't open the browser.
 
-The page shows the data folder as a file browser (Markdown rendered), every run from `data/runs/` with a live tail of the current stage's log and resume, stop, approve and answer buttons, and on each review file approve and reject buttons that write the finding's `Verdict:` line. It updates by itself when a file changes.
+The page shows the data folder as a file browser (Markdown rendered), every run from `data/runs/`, and on each review file approve and reject buttons that write the finding's `Verdict:` line. It updates by itself when a file changes.
+
+- **Editing.** Every `.md` file has an Edit button. It swaps the page for a plain text box; Save (or Ctrl+S) writes the file, Cancel or Escape goes back. If the file changed on disk while you were typing (a run or a review wrote to it), the save is refused and the page says so, so you can copy your text and reload. Your open editor is never wiped by the live refresh.
+- **Wide content.** Paragraphs keep a readable line length, but lists, code and tables use the whole screen. Long table cells wrap inside sensible column widths, and a table too wide for the screen scrolls sideways instead of squeezing.
+- **The run monitor.** A selected run shows its stages as a strip (done, running, waiting for you, parked, failed), the current stage and visit, how long it has run, how long since its log last moved (amber after five quiet minutes), spend against the budget, and the full question with an answer box when it waits for you. Below that, the log reads as a timeline: one line per step (read a file, ran a command, edited a file, started a subagent), failed commands in red, long output folded to its first lines, and a last line with the cost and turns. It follows new lines as they come, stops following when you scroll up, and offers "jump to latest". A toggle shows the raw log instead. Only the newest part of a big log is read, and after that only the new bytes.
 
 ## Workflows, step by step
 
@@ -340,10 +344,11 @@ The page shows the data folder as a file browser (Markdown rendered), every run 
 ### Using the dashboard
 
 1. `workboy dashboard` opens the page (the link carries a token; keep it to yourself).
-2. Runs: watch a stage's log live, and use resume, stop, approve or answer when a run needs you.
-3. Reviews: open a `REVIEW-<date>.md` and press approve or reject on each finding, with a reason.
-4. Posting: the page shows the exact `review post --dry-run` text first, and posts only after you type `yes`.
-5. `workboy dashboard stop` when you are done.
+2. Runs: pick a run to see its stage strip and its log as a timeline, and use resume, stop, approve or answer when a run needs you.
+3. Files: open any `.md` file and press Edit to fix it in place; Ctrl+S saves.
+4. Reviews: open a `REVIEW-<date>.md` and press approve or reject on each finding, with a reason.
+5. Posting: the page shows the exact `review post --dry-run` text first, and posts only after you type `yes`.
+6. `workboy dashboard stop` when you are done.
 
 ## Safety rules built in
 
@@ -353,7 +358,7 @@ The page shows the data folder as a file browser (Markdown rendered), every run 
 - **The commit re-check.** Just before posting, workboy reads the PR again. If the author pushed while you were reading, nothing is posted. A settlement made at an older commit is skipped until the review runs again.
 - **A review never pushes.** Its branch, `review/<name>`, has no upstream, and nothing in the review runs `git push`.
 - **Test databases only.** PMS runs and reviews get their own databases (`rx_run_<slug>`, `rx_run_<slug>_test`). Before anything runs, workboy checks that the worktree's `.env` files name only those, never the database in your main `.env` or any known shared one; if it can't confirm that, it stops.
-- **The dashboard's token.** It listens on `127.0.0.1` only. Every request needs the random token in its link, and buttons also check where the request came from.
+- **The dashboard's token.** It listens on `127.0.0.1` only. Every request needs the random token in its link, and buttons also check where the request came from. Saving an edit works only on `.md` files inside the data folder (a link pointing outside is refused), only if the file hasn't changed since you opened it, and replaces the file in one step so a crash never leaves half a file.
 - **Failed reviews say so.** When a review stage fails, the review's top box says `INCOMPLETE` and names the failed stages and the files nobody read. "No findings" from a partial review is never shown as a clean review.
 
 ## Files a review writes

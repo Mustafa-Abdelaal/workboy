@@ -18,6 +18,8 @@ Safety, since any website the owner visits can send requests to localhost:
   page shell need no token. Every reply says `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
 - the Host header must be 127.0.0.1:<port> or localhost:<port> (DNS rebinding); a POST's Origin, when sent, as well.
 - file paths are resolved (symlinks too) and must stay inside data/; .git and the dashboard's own files are hidden.
+- editing a Markdown file (POST /api/file/save) writes only an existing .md inside data/ (symlinks resolved), only when
+  it still holds what the page loaded (its sha256), and atomically (temp file, then rename).
 - buttons call fixed functions (engine.cmd_stop, cmd_resume, cmd_approve, cmd_answer, review_post.set_verdict,
   review_post.cmd_post) with checked arguments; no shell is ever built from request text.
 - posting a review needs the `review post --dry-run` preview first, then a typed `yes`; the post only goes ahead when
@@ -54,6 +56,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import logview  # noqa: E402
 import runstatus  # noqa: E402
 
 STATIC_DIR = os.path.join(HERE, "dashboard")
@@ -66,6 +69,8 @@ TOKEN_ENV = "WORKBOY_DASHBOARD_TOKEN"
 MAX_FILE = 4_000_000            # bytes of one file the page may open
 MAX_BODY = 256_000              # bytes of one POST body
 LOG_TAIL = 64_000               # bytes of a run's log sent at once
+QUIET_FLAG_S = 300              # a running step whose log has not grown this long is shown amber on the page
+WRITE_LOCK = threading.Lock()   # one Markdown save at a time, so the stale-file check and the rename are one step
 FOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 REVIEW_NAME_RE = re.compile(r"^REVIEW-\d{4}-\d{2}-\d{2}(?:-\d+)?\.md$")
 STATE_WORDS = {"running": "running", "waiting": "waiting for you", "parked": "parked", "failed": "failed",
@@ -160,6 +165,51 @@ def read_file(root, rel):
         raise Refused(413, f"the file is over {MAX_FILE // 1_000_000} MB; open it in an editor")
     with open(full, "rb") as f:
         return f.read()
+
+
+def content_hash(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def write_md(root, rel, text, base_hash):
+    """Save the page's edit of a Markdown file in data/. Only an existing .md file inside data/ (symlinks resolved, so a
+    link pointing out is refused), only when the file still holds what the page loaded (`base_hash`, the sha256 the
+    page got with the file), and atomically: a temp file in the same folder, then a rename over the real file."""
+    if not isinstance(rel, str) or not rel.lower().endswith(".md"):
+        raise Refused(403, "only Markdown (.md) files can be edited here")
+    full = safe_path(root, rel)
+    if not full.lower().endswith(".md"):
+        raise Refused(403, "only Markdown (.md) files can be edited here")
+    if not os.path.isfile(full):
+        raise Refused(404, "no such file")
+    if not isinstance(text, str):
+        raise Refused(400, "the text is missing")
+    data = text.encode("utf-8")
+    if len(data) > MAX_FILE:
+        raise Refused(413, f"the text is over {MAX_FILE // 1_000_000} MB")
+    if not isinstance(base_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", base_hash):
+        raise Refused(400, "the edit does not say which version of the file it started from; reload the file")
+    import tempfile
+    with WRITE_LOCK:
+        with open(full, "rb") as f:
+            now = f.read()
+        if not hmac.compare_digest(content_hash(now), base_hash):
+            raise Refused(409, "the file changed on disk since you opened it, so nothing was saved. Copy your text "
+                               "somewhere, reload the file, and make your edit again.")
+        mode = os.stat(full).st_mode & 0o777
+        fd, tmp = tempfile.mkstemp(prefix=".dashboard-edit-", suffix=".tmp", dir=os.path.dirname(full))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, mode)
+            os.replace(tmp, full)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+    return {"hash": content_hash(data), "mtime": os.path.getmtime(full), "size": len(data)}
 
 
 # ---------------------------------------------------------------- runs (data/runs/*/status.json)
@@ -258,6 +308,78 @@ def read_log(root, folder, offset=None):
         data = f.read(size - start)
     return {"path": path, "size": start + len(data), "offset": start, "reset": reset,
             "text": data.decode("utf-8", "replace")}
+
+
+def read_log_events(root, folder, offset=None):
+    """The run's log as timeline rows, read from `offset` on (logview.read_events)."""
+    path = run_log_path(root, folder)
+    if not path:
+        return {"path": None, "size": 0, "offset": 0, "reset": True, "events": [], "dropped": 0}
+    st = read_status(root, folder)
+    base = st.get("worktree") if isinstance(st.get("worktree"), str) else None
+    out = logview.read_events(path, offset, base)
+    out["path"] = path
+    return out
+
+
+SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def stage_state(stage, run_state, current, last_verdict):
+    """One pipeline stage's box on the progress strip: done, running, waiting (for you), parked, failed,
+    todo (not reached yet) or skipped (the run finished without it)."""
+    if stage == current and run_state not in ("done",):
+        return {"running": "running", "waiting": "waiting", "parked": "parked", "failed": "failed",
+                "stopped": "parked"}.get(run_state, "running")
+    if last_verdict:
+        return "done"
+    return "skipped" if run_state == "done" else "todo"
+
+
+def run_overview(root, folder):
+    """What the Runs page shows above the log: the pipeline's stages as a strip, the running step, elapsed and quiet
+    times, spend against the budget and the full question. Read from the run's state.json (never written here)."""
+    import engine
+    st = read_status(root, folder)
+    now = time.time()
+    out = {"folder": folder, "stages": [], "now": now}
+    log = run_log_path(root, folder)
+    if log:
+        with contextlib.suppress(OSError):
+            out["log_quiet_seconds"] = round(now - os.path.getmtime(log))
+    slug, repo = st.get("id"), st.get("repo_path")
+    if (st.get("kind") or "build") != "build" or not isinstance(repo, str) or not SLUG_RE.match(slug or ""):
+        return out
+    runs = os.path.realpath(os.path.join(repo, ".git", "workboy", "runs"))
+    path = os.path.realpath(os.path.join(runs, slug, "state.json"))
+    if os.path.commonpath([runs, path]) != runs or not os.path.isfile(path):
+        return out
+    try:
+        with open(path) as f:
+            state = json.load(f)
+        s = engine.summary(state)
+    except Exception as e:   # an old or odd state file: the page still shows the rest
+        out["error"] = f"the run's state cannot be read: {e}"
+        return out
+    run_state = runstatus.state_of(state)
+    cur = s.get("stage")
+    for x in s["stages"]:
+        out["stages"].append({"id": x["id"], "kind": x["kind"], "visits": x["visits"], "max_visits": x["max_visits"],
+                              "last_verdict": x["last_verdict"], "spend_usd": x["spend_usd"],
+                              "state": stage_state(x["id"], run_state, cur, x["last_verdict"])})
+    out.update({"stage": cur, "visit": state.get("visit"), "pipeline": s.get("pipeline"), "spend_usd": s["spend_usd"],
+                "budget_usd": s.get("budget_usd"), "running": s.get("running"), "answers_mode": s.get("answers_mode"),
+                "split": (s.get("split") or {}).get("text"), "quiet_flag_s": QUIET_FLAG_S,
+                "elapsed_seconds": round(now - state["created"]) if state.get("created") else None,
+                "pause_until": s.get("pause_until")})
+    if s.get("running"):
+        out["log_quiet_seconds"] = s["running"]["log_quiet_seconds"]
+    wf = state.get("waiting_for") or {}
+    if state.get("status") == "waiting":
+        import runsdoc
+        out["question"] = (runsdoc.question_text(wf, 6000) if wf.get("kind") == "answer" else "") or wf.get("text")
+        out["waiting_kind"] = wf.get("kind")
+    return out
 
 
 # ---------------------------------------------------------------- actions (the CLI's own functions)
@@ -620,14 +742,14 @@ def allowed_hosts(port):
 CODE_TTL = 60.0                 # seconds a one-time launch code stays valid
 
 
-def body_length(value):
+def body_length(value, limit=MAX_BODY):
     """The POST body's size from Content-Length: missing, not a number or negative is 400 (a negative one would make
-    the server read until the client hangs up), over MAX_BODY is 413."""
+    the server read until the client hangs up), over `limit` (MAX_BODY; a Markdown save may be a whole file) is 413."""
     v = (value or "").strip()
     if not re.fullmatch(r"[0-9]{1,12}", v):
         raise Refused(400, "missing or bad Content-Length")
     n = int(v)
-    if n > MAX_BODY:
+    if n > limit:
         raise Refused(413, "request too large")
     return n
 
@@ -733,12 +855,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path == "/api/tree":
                 return self.send(200, tree(root))
             if path == "/api/file":
-                return self.send(200, read_file(root, q.get("path")), "text/plain; charset=utf-8")
+                data = read_file(root, q.get("path"))
+                return self.send(200, data, "text/plain; charset=utf-8", extra=[("X-File-Hash", content_hash(data))])
             if path == "/api/runs":
                 return self.send(200, load_runs(root))
             if path == "/api/log":
                 off = q.get("offset")
                 return self.send(200, read_log(root, q.get("run"), int(off) if off and re.fullmatch(r"[0-9]{1,18}", off) else None))
+            if path == "/api/log/events":
+                off = q.get("offset")
+                return self.send(200, read_log_events(root, q.get("run"),
+                                                      int(off) if off and re.fullmatch(r"[0-9]{1,18}", off) else None))
+            if path == "/api/run/overview":
+                return self.send(200, run_overview(root, q.get("run")))
             if path == "/api/review":
                 return self.send(200, review_info(q.get("key"), q.get("name")))
             if path == "/events":
@@ -800,20 +929,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.check_origin()
             if not (self.headers.get("Content-Type") or "").startswith("application/json"):
                 raise Refused(415, "send JSON")
-            n = body_length(self.headers.get("Content-Length"))
+            path, _ = self.query()
+            n = body_length(self.headers.get("Content-Length"), MAX_FILE * 2 if path == "/api/file/save" else MAX_BODY)
             try:
                 body = json.loads(self.rfile.read(n) or b"{}")
             except ValueError:
                 raise Refused(400, "bad JSON")
             if not isinstance(body, dict):
                 raise Refused(400, "bad JSON")
-            path, _ = self.query()
             root = self.server.root
             if path == "/api/launch-code":
                 return self.send(200, {"code": self.server.new_code()})
             m = re.match(r"^/api/run/(stop|resume|approve|answer)$", path)
             if m:
                 return self.send(200, run_action(root, body.get("run"), m.group(1), body.get("text")))
+            if path == "/api/file/save":
+                return self.send(200, write_md(root, body.get("path"), body.get("text"), body.get("hash")))
             if path == "/api/review/verdict":
                 v = write_verdict(body.get("key"), body.get("name"), body.get("label"), body.get("decision"),
                                   body.get("reason") or "")
