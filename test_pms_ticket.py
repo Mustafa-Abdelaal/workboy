@@ -97,5 +97,57 @@ class PmsTicketPipeline(unittest.TestCase):
         self.assertEqual(missing, set())
 
 
+class ChecksFileList(unittest.TestCase):
+    """The checks stages hand `{run}/bin/checks` the test files the run added or changed, from a `git diff` in the
+    pipeline's cmd. Real git in a temp repo: new and changed *Test.php files are picked, tests/e2e is left out, and an
+    empty list makes the checks refuse rather than run nothing (or everything)."""
+
+    def setUp(self):
+        import subprocess
+        import tomllib
+        self.tmp = tempfile.mkdtemp(prefix="workboy-pms-checks-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        with open(PIPE, "rb") as f:
+            stages = {s["id"]: s for s in tomllib.load(f)["stage"]}
+        cmds = {stages[i]["cmd"] for i in ("checks", "checks-2")}
+        self.assertEqual(len(cmds), 1, "checks and checks-2 should pick the same files")
+        m = re.search(r"\$\((git diff [^)]*)\)", cmds.pop())
+        self.assertIsNotNone(m)
+        self.diff = m.group(1)
+        self.run_ = lambda *a: subprocess.run(a, cwd=self.tmp, text=True, capture_output=True, check=True).stdout
+
+        def git(*a):
+            return self.run_("git", "-c", "user.email=t@example.com", "-c", "user.name=t", *a)
+        self.git = git
+        git("init", "-q", "-b", "main")
+        for path in ("tests/Unit/OldTest.php", "tests/Unit/GoneTest.php", "tests/e2e/FlowTest.php", "app/Foo.php"):
+            os.makedirs(os.path.join(self.tmp, os.path.dirname(path)), exist_ok=True)
+            write(os.path.join(self.tmp, path), "<?php\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "base")
+        self.base = git("rev-parse", "HEAD").strip()
+
+    def files(self, base):
+        return self.run_("sh", "-c", self.diff.replace("{base}", base)).split()
+
+    def test_new_and_changed_tests_picked_e2e_and_deleted_left_out(self):
+        import tooling
+        self.assertEqual(self.files(self.base), [])
+        self.assertIsNotNone(tooling.test_args_problem(self.files(self.base)))   # nothing changed: checks refuse
+        os.makedirs(os.path.join(self.tmp, "tests", "Feature"))
+        for path, text in (("tests/Unit/OldTest.php", "<?php // changed\n"), ("tests/Feature/NewTest.php", "<?php\n"),
+                           ("tests/e2e/FlowTest.php", "<?php // changed\n"), ("tests/e2e/NewE2eTest.php", "<?php\n"),
+                           ("tests/Unit/helper.php", "<?php\n"), ("app/Foo.php", "<?php // changed\n")):
+            write(os.path.join(self.tmp, path), text)
+        os.remove(os.path.join(self.tmp, "tests", "Unit", "GoneTest.php"))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "run")
+        picked = self.files(self.base)
+        self.assertEqual(sorted(picked), ["tests/Feature/NewTest.php", "tests/Unit/OldTest.php"])
+        self.assertIsNone(tooling.test_args_problem(picked))
+        self.assertEqual(self.files("HEAD"), [])                       # a run that touched no test file
+        self.assertIn("refusing to run", tooling.test_args_problem(self.files("HEAD")))
+
+
 if __name__ == "__main__":
     unittest.main()

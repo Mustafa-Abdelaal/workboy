@@ -118,7 +118,7 @@ class Tickets(unittest.TestCase):
         self.add("04-done", status="closed")
         ts = wq.load_tickets(self.d)
         self.assertEqual([t.slug for t in wq.hitl_ready(ts)], ["02-owner"])
-        self.assertEqual(wq.counts(ts), {"open": 3, "closed": 1, "afk": 2, "hitl": 2})
+        self.assertEqual(wq.counts(ts), {"open": 3, "closed": 1, "pushed": 0, "afk": 2, "hitl": 2})
 
 
 class Slugs(EngineCase):
@@ -313,6 +313,7 @@ class QueueRuns(QueueBase):
         self.assertEqual(wq.load_tickets(outside)["t01-a"].status, "closed")
         self.assertIn("the queue set `status: closed`", out.getvalue())
         self.assertIn("the queue set `status: closed`", read(os.path.join(engine.rdir(self.common, "t01-a"), "events.log")))
+        self.assertNotIn("branch:", read(os.path.join(outside, "tickets", "t01-a.md")))   # a landing run never writes pushed
 
     def test_closed_run_slug_gets_a_suffix(self):
         self.tickets(t01_a={})
@@ -372,12 +373,99 @@ class QueueRuns(QueueBase):
         self.assertIn("not on origin/main", str(cm.exception))
 
 
+class QueuePushed(QueueBase):
+    """A run whose publish only pushes a branch: the ticket becomes `pushed`, and the tickets it blocks wait until that
+    branch is in origin/main."""
+
+    def setUp(self):
+        super().setUp()
+        p = self.pipeline('''
+            [[stage]]
+            id = "touch"
+            kind = "shell"
+            cmd = "echo x >> notes.txt"
+            [[stage]]
+            id = "pub"
+            kind = "publish"
+        ''', cleanup=True)
+        shutil.copy(p, os.path.join(self.repo, "p.toml"))
+        git("add", "-A", cwd=self.repo)
+        git("commit", "-q", "-m", "pipe", cwd=self.repo)
+        git("push", "-q", "-u", "origin", "main", cwd=self.repo)
+        self.outside = os.path.realpath(__import__("tempfile").mkdtemp(prefix="workboy-outside-map-"))
+        self.addCleanup(shutil.rmtree, self.outside, True)
+        write(os.path.join(self.outside, "tickets", "t01-a.md"), ticket_text())
+        write(os.path.join(self.outside, "tickets", "t02-b.md"), ticket_text(blocked="[t01-a]"))
+
+    def go(self, **kw):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = wq.run_queue(self.repo, self.outside, say=lambda m: print(m), **kw)
+        return rc, out.getvalue()
+
+    def ticket(self, slug):
+        return wq.load_tickets(self.outside)[slug]
+
+    def test_pushed_blocker_not_merged_makes_the_dependent_wait_and_never_reruns(self):
+        rc, out = self.go()
+        self.assertEqual(rc, 0, out)
+        t = self.ticket("t01-a")
+        self.assertEqual(t.status, "pushed")
+        self.assertTrue(t.branch)
+        self.assertIn(t.branch, git("ls-remote", "--heads", "origin", cwd=self.repo))
+        self.assertIn("waiting for merge", out)
+        self.assertEqual(self.ticket("t02-b").status, "open")
+        self.assertFalse(os.path.isdir(engine.rdir(self.common, "t02-b")))
+        rc, out = self.go()                                              # again: nothing starts, t01-a is not re-run
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(os.path.isdir(engine.rdir(self.common, "t01-a-2")))
+        self.assertFalse(os.path.isdir(engine.rdir(self.common, "t02-b")))
+        rc, sout, err = self.workboy("queue", "status", "--repo", self.repo, "--map", self.outside)
+        self.assertEqual(rc, 0, err)
+        self.assertIn(f"pushed: t01-a  branch {t.branch}  waiting for merge", sout)
+        self.assertIn("1 open, 0 closed, 1 pushed", sout)
+
+    def test_merged_blocker_lets_the_dependent_start_and_is_closed(self):
+        self.go(max_runs=1)
+        branch = self.ticket("t01-a").branch
+        git("merge", "-q", "--no-ff", "-m", "PR merged", branch, cwd=self.repo)
+        git("push", "-q", "origin", "main", cwd=self.repo)
+        rc, out = self.go()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.ticket("t01-a").status, "closed")
+        self.assertIn("is merged into origin/main", out)
+        self.assertTrue(os.path.isdir(engine.rdir(self.common, "t02-b")))
+        self.assertEqual(self.ticket("t02-b").status, "pushed")
+
+    def test_fetch_failure_keeps_the_dependent_waiting(self):
+        self.go(max_runs=1)
+        branch = self.ticket("t01-a").branch
+        git("merge", "-q", "--no-ff", "-m", "PR merged", branch, cwd=self.repo)
+        git("push", "-q", "origin", "main", cwd=self.repo)
+        git("remote", "set-url", "origin", os.path.join(self.tmp, "no-such-remote"), cwd=self.repo)
+        rc, out = self.go()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("git fetch origin failed", out)
+        self.assertEqual(out.count("git fetch origin failed"), 1)
+        self.assertEqual(self.ticket("t01-a").status, "pushed")
+        self.assertFalse(os.path.isdir(engine.rdir(self.common, "t02-b")))
+
+    def test_push_ticket_file_and_parser(self):
+        p = os.path.join(self.outside, "tickets", "t01-a.md")
+        self.assertTrue(wq.push_ticket_file(p, "run/t01-a"))
+        self.assertFalse(wq.push_ticket_file(p, "run/t01-a"))
+        t = self.ticket("t01-a")
+        self.assertEqual((t.status, t.branch, t.is_open), ("pushed", "run/t01-a", False))
+        self.assertEqual([x.slug for x in wq.frontier(wq.load_tickets(self.outside))], [])
+        self.assertEqual([x.slug for x in wq.frontier(wq.load_tickets(self.outside), {"t01-a"})], ["t02-b"])
+
+
 class QueueCli(QueueBase):
     def test_status_output(self):
         self.tickets(t01_a={}, t02_b=dict(blocked="[t01-a]"), t03_o=dict(mode="hitl", title="Owner thing"))
         rc, out, err = self.workboy("queue", "status", "--repo", self.repo, "--map", self.map)
         self.assertEqual(rc, 0, err)
-        self.assertIn("3 open, 0 closed; 2 afk, 1 hitl", out)
+        self.assertIn("3 open, 0 closed, 0 pushed; 2 afk, 1 hitl", out)
         self.assertIn("1. t01-a", out)
         self.assertNotIn("t02-b", out)
         self.assertIn("t03-o  Owner thing", out)

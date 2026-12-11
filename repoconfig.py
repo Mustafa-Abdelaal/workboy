@@ -5,8 +5,12 @@ Two places, the first that exists wins:
      main checkout). Lets a team repo carry no workboy file at all. The data dir is runstatus.data_dir().
   2. `.workboy.toml` in the repo root (the folder passed in).
 When both exist the data-folder file is used and a warning names both.
+A data-folder file must say which repo it is for, `repo = "<path of the main checkout>"` (a leading ~ expanded), since
+two repos can have folders with the same name. Without that key, or when it names another repo, the file is ignored
+with one warning and the repo's own `.workboy.toml` (if any) is used. `.workboy.toml` must not carry `repo`.
 
-Keys (all optional):
+Keys (all optional, except `repo` in a data-folder file):
+  repo               data-folder files only: path of the repo's main checkout the file is for (~ allowed)
   profile            name of a file in profiles/ (without .py)
   pipeline           pipeline file, relative to the repo or absolute, a leading ~ expanded (used when `run start` gets
                      no --pipeline); in a data-folder file give it absolute or with ~
@@ -33,7 +37,7 @@ import tomllib
 
 FILENAME = ".workboy.toml"
 REPOS_DIR = "repos"           # <data dir>/repos/<main checkout folder name>.toml
-KEYS = ("profile", "pipeline", "tools", "env", "allow", "commit_trailers", "test_lock_tools", "land_push", "worker_hooks",
+KEYS = ("repo", "profile", "pipeline", "tools", "env", "allow", "commit_trailers", "test_lock_tools", "land_push", "worker_hooks",
         "review", "rules")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -163,22 +167,54 @@ def repo_path(repo_dir):
 _WARNED = set()
 
 
+def _warn_once(key, msg):
+    if key not in _WARNED:
+        _WARNED.add(key)
+        print(f"workboy: warning: {msg}", file=sys.stderr)
+
+
+def data_file_check(repo_dir):
+    """(path, problem) for the data-folder file of the repo at `repo_dir`. problem is None when the file is for this
+    repo (its `repo` key names the same main checkout) or cannot be read as TOML (load reports that); otherwise a
+    sentence saying why the file is ignored. path is None when there is no data-folder file."""
+    data = data_path(repo_dir)
+    if not os.path.isfile(data):
+        return None, None
+    try:
+        with open(data, "rb") as f:
+            raw = tomllib.load(f)
+    except (tomllib.TOMLDecodeError, OSError):
+        return data, None
+    main = main_checkout(repo_dir)
+    value = raw.get("repo")
+    if value is None:
+        return data, (f"{data} has no `repo` key, so it is not known to be for {main}; ignoring it "
+                      f"(add repo = \"{main}\" to use it)")
+    if not isinstance(value, str) or not value.strip():
+        return data, None   # a bad value: load names it as an error
+    if os.path.realpath(os.path.expanduser(value.strip())) != os.path.realpath(main):
+        return data, f"{data} is for repo = \"{value}\", not {main}; ignoring it"
+    return data, None
+
+
 def where(repo_dir, warn=True):
     """The settings file in effect for the repo at `repo_dir`, or None. The data-folder file wins over the repo's
-    .workboy.toml; with both, one warning per process names both."""
-    data, local = data_path(repo_dir), repo_path(repo_dir)
-    if os.path.isfile(data):
-        if warn and os.path.isfile(local) and (data, local) not in _WARNED:
-            _WARNED.add((data, local))
-            print(f"workboy: warning: two settings files for this repo; using {data} and ignoring {local}",
-                  file=sys.stderr)
+    .workboy.toml when its `repo` key names this repo; with both, one warning per process names both. A data-folder file
+    for another repo (or with no `repo`) is ignored with one warning."""
+    local = repo_path(repo_dir)
+    data, problem = data_file_check(repo_dir)
+    if data and not problem:
+        if warn and os.path.isfile(local):
+            _warn_once((data, local), f"two settings files for this repo; using {data} and ignoring {local}")
         return data
+    if data and warn:
+        _warn_once((data, "ignored"), problem)
     return local if os.path.isfile(local) else None
 
 
 def places(repo_dir):
     """Both places a repo's settings may live, for messages: 'A or B'."""
-    return f"{data_path(repo_dir)} or {repo_path(repo_dir)}"
+    return (f"{data_path(repo_dir)} (with repo = \"{main_checkout(repo_dir)}\") or {repo_path(repo_dir)}")
 
 
 def label(cfg):
@@ -200,6 +236,11 @@ def load(repo_dir):
     errs = [f"unknown key '{k}'" for k in raw if k not in KEYS]
     cfg = empty()
     cfg["path"] = path
+    if "repo" in raw:
+        if os.path.basename(path) == FILENAME:
+            errs.append("repo belongs only in a data-folder settings file, not in .workboy.toml; remove it")
+        elif not isinstance(raw["repo"], str) or not raw["repo"].strip():
+            errs.append("repo must be the path of the repo's main checkout")
     prof = raw.get("profile")
     if prof is not None:
         if not isinstance(prof, str) or not re.match(r"^[a-z0-9_]+$", prof):

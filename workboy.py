@@ -817,13 +817,17 @@ def cmd_worktrees_clean(args, profile):
 
 
 def cmd_config_where(args, profile):
-    """Print the settings file in effect for the repo, or "none" with the two places it may live."""
+    """Print the settings file in effect for the repo, or "none" with the two places it may live; plus a line naming a
+    data-folder file that was ignored because its `repo` key is missing or names another repo."""
     repo = os.path.abspath(args.repo or os.getcwd())
-    path = repoconfig.where(repo)
+    path = repoconfig.where(repo, warn=False)
     if path:
         print(path)
     else:
         print(f"none (looked for {repoconfig.places(repo)})")
+    _, problem = repoconfig.data_file_check(repo)
+    if problem:
+        print(f"ignored: {problem}")
     return 0
 
 

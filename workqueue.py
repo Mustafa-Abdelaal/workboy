@@ -6,7 +6,7 @@ Tickets are markdown files `<map dir>/tickets/*.md` with a small frontmatter blo
 
     ---
     label: wayfinder:task
-    status: open            open | closed
+    status: open            open | closed | pushed (built and pushed on `branch`, waiting for its PR to merge)
     mode: afk               afk (the queue may build it) | hitl (waits for the owner)
     category: pattern-feature
     assignee:               empty = nobody has claimed it
@@ -19,7 +19,9 @@ The run's scope (the paths the repo's rule list is matched on, so the brief name
 rulemap.py) is `touches` when set, else every backticked path in the body that exists in the repo; `may-edit` is
 always added.
 
-The frontier is every open afk ticket nobody has claimed whose blockers all exist and are closed, in file name order.
+The frontier is every open afk ticket nobody has claimed whose blockers all exist and are done, in file name order.
+A blocker is done when it is closed, or pushed and its branch head is already in origin/main (the queue fetches once
+per invocation to know; a pushed ticket found merged is set to closed). A pushed ticket never runs again.
 """
 
 import fcntl
@@ -109,28 +111,43 @@ def split_frontmatter(text):
     return lines[1:], ""
 
 
-def close_ticket_file(path):
-    """Set `status: closed` in the ticket's frontmatter (added when missing). Returns True when the file changed."""
+def set_ticket_fields(path, fields):
+    """Set frontmatter keys (in order; added when missing) in the ticket file. Returns True when the file changed."""
     with open(path, errors="replace") as f:
         text = f.read()
     lines = text.replace("\r\n", "\n").split("\n")
     if not lines or lines[0].strip() != "---":
-        lines = ["---", "status: closed", "---"] + lines
+        lines = ["---"] + [f"{k}: {v}" for k, v in fields.items()] + ["---"] + lines
     else:
         end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
         if end is None:
             return False
-        for i in range(1, end):
-            if re.match(r"^status\s*:", lines[i]):
-                if re.match(r"^status\s*:\s*closed\b", lines[i]):
-                    return False
-                lines[i] = "status: closed"
-                break
-        else:
-            lines.insert(end, "status: closed")
+        for k, v in fields.items():
+            want = f"{k}: {v}"
+            for i in range(1, end):
+                if re.match(rf"^{re.escape(k)}\s*:", lines[i]):
+                    if not re.match(rf"^{re.escape(k)}\s*:\s*{re.escape(str(v))}(\s|#|$)", lines[i]):
+                        lines[i] = want
+                    break
+            else:
+                lines.insert(end, want)
+                end += 1
+    new = "\n".join(lines)
+    if new == text.replace("\r\n", "\n"):
+        return False
     with open(path, "w") as f:
-        f.write("\n".join(lines))
+        f.write(new)
     return True
+
+
+def close_ticket_file(path):
+    """Set `status: closed` in the ticket's frontmatter (added when missing). Returns True when the file changed."""
+    return set_ticket_fields(path, {"status": "closed"})
+
+
+def push_ticket_file(path, branch):
+    """Set `status: pushed` and `branch: <name>`: built and pushed, not on main yet. Returns True when it changed."""
+    return set_ticket_fields(path, {"status": "pushed", "branch": branch})
 
 
 def map_outside_repo(main_dir, map_dir):
@@ -151,6 +168,7 @@ class Ticket:
         self.path = path
         self.slug = _slug_of(os.path.basename(path))
         self.status = (fmt.get("status") or "open").lower()
+        self.branch = fmt.get("branch") or ""
         self.mode = (fmt.get("mode") or "hitl").lower()          # unknown mode: never run it unattended
         self.category = fmt.get("category") or ""
         self.assignee = fmt.get("assignee") or ""
@@ -164,7 +182,7 @@ class Ticket:
 
     @property
     def is_open(self):
-        return self.status != "closed"
+        return self.status not in ("closed", "pushed")
 
 
 def tickets_dir(map_dir):
@@ -197,29 +215,73 @@ def missing_blockers(tickets):
     return out
 
 
-def _ready(t, tickets):
-    return t.is_open and not t.assignee and all(tickets[b].status == "closed" for b in t.blocked_by)
+MAIN_REF = "origin/main"
 
 
-def frontier(tickets):
-    """Open afk tickets, unclaimed, every blocker closed. Raises QueueError naming blockers that have no file."""
+def _done(t, merged):
+    return t.status == "closed" or (t.status == "pushed" and t.slug in merged)
+
+
+def _ready(t, tickets, merged=()):
+    return t.is_open and not t.assignee and all(_done(tickets[b], merged) for b in t.blocked_by)
+
+
+def frontier(tickets, merged=()):
+    """Open afk tickets, unclaimed, every blocker done (closed, or pushed and in `merged`). Raises QueueError naming
+    blockers that have no file."""
     gone = missing_blockers(tickets)
     if gone:
         raise QueueError("tickets blocked by a ticket that does not exist: "
                          + "; ".join(f"{s} needs {', '.join(b)}" for s, b in gone.items()))
-    return [t for t in tickets.values() if t.mode == "afk" and _ready(t, tickets)]
+    return [t for t in tickets.values() if t.mode == "afk" and _ready(t, tickets, merged)]
 
 
-def hitl_ready(tickets):
-    """Open hitl tickets whose blockers are closed: the ones the owner can pick up now."""
+def hitl_ready(tickets, merged=()):
+    """Open hitl tickets whose blockers are done: the ones the owner can pick up now."""
     gone = missing_blockers(tickets)
-    return [t for t in tickets.values() if t.mode == "hitl" and not gone.get(t.slug) and _ready(t, tickets)]
+    return [t for t in tickets.values() if t.mode == "hitl" and not gone.get(t.slug) and _ready(t, tickets, merged)]
 
 
 def counts(tickets):
     ts = list(tickets.values())
-    return {"open": sum(t.is_open for t in ts), "closed": sum(not t.is_open for t in ts),
+    return {"open": sum(t.is_open for t in ts), "closed": sum(t.status == "closed" for t in ts),
+            "pushed": sum(t.status == "pushed" for t in ts),
             "afk": sum(t.mode == "afk" for t in ts), "hitl": sum(t.mode == "hitl" for t in ts)}
+
+
+def pushed_tickets(tickets):
+    return [t for t in tickets.values() if t.status == "pushed"]
+
+
+def fetch_origin(main_dir):
+    """`git fetch origin` in the main checkout. Returns None when it worked, else the error text."""
+    p = _git(main_dir, "fetch", "-q", "origin")
+    return None if p.returncode == 0 else ((p.stderr or p.stdout).strip()[-500:] or f"exit code {p.returncode}")
+
+
+def branch_merged(main_dir, branch):
+    """Is the head of `branch` (the local branch, else origin/<branch>) an ancestor of origin/main?"""
+    if not branch:
+        return False
+    for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+        head = _git(main_dir, "rev-parse", "--verify", "-q", ref + "^{commit}").stdout.strip()
+        if head:
+            return _git(main_dir, "merge-base", "--is-ancestor", head, MAIN_REF).returncode == 0
+    return False
+
+
+def merged_pushed(main_dir, tickets):
+    """Slugs of pushed tickets whose branch is already in origin/main (as last fetched)."""
+    return {t.slug for t in pushed_tickets(tickets) if branch_merged(main_dir, t.branch)}
+
+
+def publish_mode(st):
+    """How the run published: "land" when a publish stage with mode = "land" passed, "push" when only push-mode publish
+    stages passed, None when no publish stage passed."""
+    stages = {s["id"]: s for s in st.get("pipeline", {}).get("stages", [])}
+    modes = {stages[h["stage"]].get("mode", "push") for h in st.get("history", [])
+             if h.get("verdict") == "PASS" and stages.get(h.get("stage"), {}).get("kind") == "publish"}
+    return "land" if "land" in modes else ("push" if modes else None)
 
 
 # ---------------------------------------------------------------- slugs, environment, run variables
@@ -400,12 +462,28 @@ def wait_for_run(common, slug, say, sleep=time.sleep):
         sleep(poll_seconds())
 
 
+def check_merged(main_dir, tickets, fetched, say):
+    """Pushed tickets whose branch is in origin/main. `fetched` is a one-item list holding the fetch result of this queue
+    invocation (None: not fetched yet); the fetch happens once, and only when some ticket is pushed. A failed fetch
+    counts every pushed ticket as not merged and says so once."""
+    if not pushed_tickets(tickets):
+        return set()
+    if fetched[0] is None:
+        err = fetch_origin(main_dir)
+        fetched[0] = "ok" if err is None else "failed"
+        if err is not None:
+            say(f"queue: git fetch origin failed, so pushed tickets count as not merged and the tickets they block "
+                f"wait:\n{err}")
+    return merged_pushed(main_dir, tickets) if fetched[0] == "ok" else set()
+
+
 def dry_run(main_dir, map_dir, tickets, max_runs, say):
     """Print which tickets would run, in order, assuming each one closes. Starts nothing."""
     sim = {s: t for s, t in tickets.items()}
+    merged = check_merged(main_dir, sim, [None], say)
     n = 0
     while max_runs is None or n < max_runs:
-        front = frontier(sim)
+        front = frontier(sim, merged)
         if not front:
             break
         t = front[0]
@@ -413,7 +491,7 @@ def dry_run(main_dir, map_dir, tickets, max_runs, say):
         say(f"[dry-run] {n}. {t.slug}  ({t.title})  category={t.category or '(missing!)'}")
         say(f"           run {derive_slug(t.slug)}  vars {run_vars(main_dir, map_dir, t)}  env {run_env(t)}")
         t.status = "closed"
-    waiting = hitl_ready(sim)
+    waiting = hitl_ready(sim, merged)
     if not n:
         say("[dry-run] nothing to run")
     if waiting:
@@ -432,6 +510,7 @@ def run_queue(repo, map_dir, max_runs=None, budget_usd=None, dry=False, answers=
     if dry:
         return dry_run(main_dir, map_dir, load_tickets(map_dir), max_runs, say)
     lock = take_lock(main_dir)
+    fetched = [None]
     try:
         spent, started = 0.0, 0
         while True:
@@ -444,10 +523,20 @@ def run_queue(repo, map_dir, max_runs=None, budget_usd=None, dry=False, answers=
             if cfg["land_push"]:
                 preflight(main_dir)
             tickets = load_tickets(map_dir)
-            front = frontier(tickets)
+            merged = check_merged(main_dir, tickets, fetched, say)
+            if merged and map_outside_repo(main_dir, map_dir):
+                for s_ in sorted(merged):
+                    if close_ticket_file(tickets[s_].path):
+                        say(f"queue: ticket {s_} is merged into {MAIN_REF} (branch {tickets[s_].branch}); "
+                            f"set `status: closed` in {tickets[s_].path}")
+                tickets = load_tickets(map_dir)
+            front = frontier(tickets, merged)
             if not front:
                 say(f"queue: no ticket left to build; {started} run(s) done, ${spent:.2f} spent")
-                waiting = hitl_ready(tickets)
+                for t in pushed_tickets(tickets):
+                    if t.slug not in merged:
+                        say(f"  - {t.slug}: pushed on branch {t.branch or '(no branch recorded)'}, waiting for merge")
+                waiting = hitl_ready(tickets, merged)
                 if waiting:
                     say("waiting for the owner:\n" + "\n".join(f"  - {t.slug}: {t.title}" for t in waiting))
                 return 0
@@ -461,6 +550,20 @@ def run_queue(repo, map_dir, max_runs=None, budget_usd=None, dry=False, answers=
                 say(f"queue: run '{slug}' is {st['status']} at stage '{st.get('stage')}': {st.get('park_reason') or ''}\n"
                     f"queue: stopped. Note written to {note}")
                 return 1
+            pushed_only = publish_mode(st) == "push"
+            if map_outside_repo(main_dir, map_dir) and os.path.isfile(ticket.path) and pushed_only:
+                # the branch is pushed for a PR, not on main: the tickets it blocks must wait until it is merged
+                branch = fm.load_run(common, slug)["branch"]
+                push_ticket_file(ticket.path, branch)
+                msg = (f"queue: ticket {ticket.slug} pushed on branch {branch} by run '{slug}' "
+                       f"(${engine.spend(st):.2f}); set `status: pushed` in {ticket.path}. Tickets it blocks wait "
+                       f"until the branch is merged into {MAIN_REF}")
+                say(msg)
+                try:
+                    engine.event(st, msg)
+                except (OSError, KeyError, TypeError):
+                    pass
+                continue
             if map_outside_repo(main_dir, map_dir) and os.path.isfile(ticket.path):
                 # the run works in a worktree of the repo and cannot close a ticket kept outside it: the queue does
                 if close_ticket_file(ticket.path):
@@ -490,16 +593,21 @@ def cmd_status(args, profile):
     map_dir = os.path.abspath(os.path.join(main_dir, args.map))
     tickets = load_tickets(map_dir)
     c = counts(tickets)
-    fm.say(f"tickets: {c['open']} open, {c['closed']} closed; {c['afk']} afk, {c['hitl']} hitl")
+    fm.say(f"tickets: {c['open']} open, {c['closed']} closed, {c['pushed']} pushed; {c['afk']} afk, {c['hitl']} hitl")
+    merged = merged_pushed(main_dir, tickets)   # as of the last fetch; `queue run` fetches first
+    for t in pushed_tickets(tickets):
+        state = (f"merged into {MAIN_REF} (the next `queue run` closes it)" if t.slug in merged
+                 else "waiting for merge")
+        fm.say(f"  pushed: {t.slug}  branch {t.branch or '(none recorded)'}  {state}")
     try:
-        front = frontier(tickets)
+        front = frontier(tickets, merged)
     except QueueError as e:
         fm.say(f"ERROR: {e}")
         return 1
     fm.say("next in the queue:" if front else "next in the queue: nothing")
     for i, t in enumerate(front, 1):
         fm.say(f"  {i}. {t.slug}  ({t.category or 'no category'})  {t.title}")
-    waiting = hitl_ready(tickets)
+    waiting = hitl_ready(tickets, merged)
     fm.say("ready for the owner:" if waiting else "ready for the owner: nothing")
     for t in waiting:
         fm.say(f"  - {t.slug}  {t.title}")

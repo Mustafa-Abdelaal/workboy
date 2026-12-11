@@ -47,12 +47,12 @@ Most commands work on the repo you are standing in: run them from the repo's fol
 
 A repo's workboy settings are one small TOML file. workboy looks in two places and uses the first it finds:
 
-1. **The data folder: `~/Projects/workboy/data/repos/<name>.toml`**, where `<name>` is the folder name of the repo's main checkout (`pharmacy-management-system.toml` for `~/Projects/pharmacy-management-system`). A worktree of the repo finds the same file, because workboy maps it back to the main checkout first.
-2. **The repo itself: `.workboy.toml`** in the repo's root.
+1. **The data folder: `~/Projects/workboy/data/repos/<name>.toml`**, where `<name>` is the folder name of the repo's main checkout (`pharmacy-management-system.toml` for `~/Projects/pharmacy-management-system`). A worktree of the repo finds the same file, because workboy maps it back to the main checkout first. The file must say which repo it is for, with `repo = "<path of the main checkout>"` (`~` allowed), because two repos in different folders can share a folder name (`~/Projects/a/app` and `~/Projects/b/app` would both look for `app.toml`). A data-folder file with no `repo` line, or one naming a different repo, is ignored with one warning naming the file, its `repo` value and the repo being run; workboy then uses the repo's `.workboy.toml`, if there is one.
+2. **The repo itself: `.workboy.toml`** in the repo's root. It needs no `repo` line, and may not have one.
 
 Why the data folder comes first: team repos such as PMS should carry no workboy files at all, since teammates don't use workboy, and your settings stay private in your own data repo. A repo that is yours alone (isupply-mail) can keep `.workboy.toml` next to its code. If both files exist, workboy uses the data-folder file and prints one warning naming both.
 
-`workboy config where [--repo <path>]` prints the file in effect, or `none` with the two places it looked.
+`workboy config where [--repo <path>]` prints the file in effect, or `none` with the two places it looked. When a data-folder file was skipped because of its `repo` line, a second line starting `ignored:` says why.
 
 ### The settings file: every key
 
@@ -127,7 +127,7 @@ A **pipeline** is a TOML file listing a run's stages in order (`pipelines/`). Tw
 2. `checks`: Pint, every test file under `tests/` this run added or changed, PHPStan on the changed files (no model). No test file counts as a failure. On failure `fix-checks` fixes and the checks run again.
 3. `review-sweep` and `review-map`: as above.
 4. `review`: the review against the ticket. Findings go to `fix-review`, then `checks-2` (with `fix-checks-2`), then review again; two fix rounds at most.
-5. `publish`: pushes the branch. The queue marks the ticket closed itself, because the ticket lives in the data folder, outside the repo. Nothing lands on `main`, so the next ticket starts from `origin/main` without this one's work until its pull request is merged; queue tickets that build on each other one at a time (`--max 1`).
+5. `publish`: pushes the branch. Nothing lands on `main`, so the queue marks the ticket `status: pushed` with `branch: <name>` (it can, because the ticket lives in the data folder, outside the repo), not `closed`. A pushed ticket never runs again. A ticket blocked by it waits until that branch is merged: each `queue run` fetches `origin` once and counts a pushed blocker as done only when its branch head is already in `origin/main`, then sets it to `closed`. If the fetch fails, pushed blockers count as not merged and the queue says so.
 
 ### `models.toml`: which model does what
 
@@ -212,9 +212,9 @@ The queue builds a feature's tickets one by one. A **ticket** is a Markdown file
 
     workboy queue status --map <folder> [--repo <path>]
 
-`--map` (required) is relative to the repo or absolute. It exits 1 when a ticket is blocked by a ticket file that does not exist.
+`--map` (required) is relative to the repo or absolute. It exits 1 when a ticket is blocked by a ticket file that does not exist. Pushed tickets (built and pushed for a pull request, not on `main` yet) are listed with their branch and "waiting for merge"; `status` does not fetch, so it judges merges by the last fetch.
 
-**`queue run`** builds the next ticket, waits for it, checks it closed on `main`, then the next, until one parks or a limit is reached.
+**`queue run`** builds the next ticket, waits for it, checks it closed on `main` (or, when the pipeline only pushes a branch, marks it `pushed`), then the next, until one parks or a limit is reached. A ticket blocked by a pushed ticket starts only once that branch is merged into `origin/main`.
 
     workboy queue run --map <folder> [--repo <path>] [--max N] [--budget-usd X] [--answers MODE] [--dry-run] [--detach]
 
@@ -326,7 +326,7 @@ The page shows the data folder as a file browser (Markdown rendered), every run 
        touches: [src/store/]
        ---
 
-   `mode: afk` means the queue may build it; `hitl` means it waits for you. `blocked-by` lists the tickets (file names without `.md`) that must be closed first. `may-edit` names protected files this ticket may change. `touches` names the folders the work is in, used to pick the rule files.
+   `mode: afk` means the queue may build it; `hitl` means it waits for you. `blocked-by` lists the tickets (file names without `.md`) that must be closed first (or pushed and merged into `origin/main`). `status` is `open`, `closed`, or `pushed` (set by the queue, with `branch:`, when a run pushed a branch for a pull request). `may-edit` names protected files this ticket may change. `touches` names the folders the work is in, used to pick the rule files.
 3. Check the tickets: `workboy queue status --repo <repo> --map <feature folder>`, then `workboy queue run --dry-run --repo <repo> --map <feature folder>`.
 4. Build one to see it work: `workboy queue run --repo <repo> --map <feature folder> --max 1`. Drop `--max` to build them all; add `--detach` to run in the background.
 5. Follow it in the dashboard. A run that parks writes a note in `data/parked/`; fix the cause, then `workboy run resume <slug>` and start the queue again.
