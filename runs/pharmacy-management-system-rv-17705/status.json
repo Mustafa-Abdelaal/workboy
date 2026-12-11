@@ -1,0 +1,21 @@
+{
+  "id": "rv-17705",
+  "repo": "pharmacy-management-system",
+  "repo_path": "/home/mustafa/Projects/pharmacy-management-system",
+  "kind": "review",
+  "title": "review 17705: Consumer App [17705] |  Customer pharmacy stock validation (STG)",
+  "stage": {
+    "name": "review written",
+    "description": "review written"
+  },
+  "state": "done",
+  "park_reason": null,
+  "waiting_question": null,
+  "started": "2026-12-11T02:45:47+02:00",
+  "updated": "2026-12-11T03:57:56+02:00",
+  "cost_usd": 4.3056,
+  "worktree": "/home/mustafa/Projects/pms-run-rv-17705",
+  "log": null,
+  "resume_command": null,
+  "closed": false
+}

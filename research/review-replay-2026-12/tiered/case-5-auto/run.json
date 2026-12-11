@@ -1,0 +1,41 @@
+{
+ "time": "20261207-120212",
+ "repo": "api-workspace",
+ "root": "/tmp/claude-1000/s/232923934500/scratchpad/wt-5",
+ "range": null,
+ "path": "small",
+ "files": 4,
+ "lines": 100,
+ "out": "/tmp/claude-1000/s/232923934500/scratchpad/run-5",
+ "total_cost": 0.6601,
+ "stages": [
+  {
+   "stage": "scout",
+   "model": "haiku",
+   "cost": 0.0332,
+   "turns": 16,
+   "secs": 154,
+   "ok": true,
+   "denials": 3
+  },
+  {
+   "stage": "sweep",
+   "model": "haiku",
+   "cost": 0.0193,
+   "turns": 9,
+   "secs": 67,
+   "ok": true,
+   "denials": 0
+  },
+  {
+   "stage": "logic",
+   "model": "opus",
+   "cost": 0.6076,
+   "turns": 8,
+   "secs": 113,
+   "ok": true,
+   "denials": 2
+  }
+ ],
+ "verdict": "CHANGES REQUESTED"
+}

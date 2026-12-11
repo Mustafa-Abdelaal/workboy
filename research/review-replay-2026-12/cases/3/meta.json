@@ -1,0 +1,47 @@
+{
+ "case": 3,
+ "review_id": "agent-ab434c92633ce0e20",
+ "parent_session": "3d8fdedf-a93a-4448-adde-4d3ba9ceb178",
+ "date": "2026-11-09",
+ "started": "2026-11-09T19:00:43.101Z",
+ "cost_usd": 1.471,
+ "turns": 28,
+ "kind": "range",
+ "base": "62449b3e239a27c7a34612408a607ef1b7f2a29c",
+ "head": "6264efe45f9c87fbf3be201f29645ba32899198b",
+ "files_changed": 15,
+ "lines_added": 101,
+ "lines_removed": 16,
+ "opus_ran_tests_or_checks": true,
+ "opus_test_commands": [
+  "ran Playwright e2e in docker (flock ... docker compose --profile e2e run ... npx playwright test, failed on a locator error)"
+ ],
+ "reference_severity_rows": {
+  "Critical": 0,
+  "Important": 3,
+  "Major": 0,
+  "Minor": 0,
+  "Suggestion": 1
+ },
+ "challengers": {
+  "haiku": {
+   "cost_usd": 0.0256,
+   "wall_s": 118,
+   "turns": 13,
+   "permission_denials": 0,
+   "is_error": false
+  },
+  "sonnet": {
+   "cost_usd": 0.3703,
+   "wall_s": 98,
+   "turns": 28,
+   "permission_denials": 3,
+   "is_error": false
+  },
+  "hydrogen": {
+   "status": "failed",
+   "reason": "Hydrogen 503 high demand / quota; nemotron-3.5-super-vl timed out or returned empty (length) at 250k and 120k char caps",
+   "cost_usd": 0
+  }
+ }
+}

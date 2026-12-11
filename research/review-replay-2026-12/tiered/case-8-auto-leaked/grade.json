@@ -1,0 +1,28 @@
+{
+ "key": [
+  {
+   "id": "I1",
+   "result": "partly",
+   "review_severity": "dropped (sweep raised it; review says fa1bd925 fixes it)"
+  },
+  {
+   "id": "I2",
+   "result": "found",
+   "review_severity": "important"
+  },
+  {
+   "id": "I3",
+   "result": "missed",
+   "review_severity": "none (review called the Workflow-runs wording correct)"
+  },
+  {
+   "id": "I4",
+   "result": "missed",
+   "review_severity": "none"
+  }
+ ],
+ "extra": [],
+ "usefulness": 1,
+ "comment": "The review checked fa1bd925 instead of the requested diff a18dbf83..1bf89774. As a result it set aside the important keyboard/screen-reader issue (I1) as already fixed, missed I3 and I4, rated the 9px Beta tag (I2) higher than it deserves, and reported only that one finding.",
+ "grader_cost": 0.15940759999999998
+}

@@ -1,0 +1,85 @@
+{
+  "key": "17705",
+  "pr": {
+    "host": "azure",
+    "id": 17173,
+    "org": "milesegyptdt",
+    "project": "RX",
+    "repository": "rx-backend",
+    "url": "https://dev.azure.com/milesegyptdt/RX/_git/rx-backend/pullrequest/17173",
+    "title": "Consumer App [17705] |  Customer pharmacy stock validation (STG)",
+    "description": "Adding or raising an order request line is refused when no pharmacy serving the request area can fill it. The customer pharmacy list drops pharmacies that fill no line and shows each one's available and missing items. Design: docs/feature/customer-pharmacy-stock-validation.md.",
+    "source_branch": "pivot/stg/17705-customer-pharmacy-stock-validation",
+    "target_branch": "staging",
+    "author": "Ahmed Bakr",
+    "status": "active",
+    "is_draft": false
+  },
+  "reviewed_through": "a3ce4bcaa148cb882d5026882a301c7bd402e09b",
+  "head": "a3ce4bcaa148cb882d5026882a301c7bd402e09b",
+  "base": "7663c9618fd3110dcadb9e2689c110d528292087",
+  "findings": [
+    {
+      "title": "The pharmacy list's missing items carry a product id the customer app has never seen, so it can't match them to cart lines",
+      "severity": "Major",
+      "severity_reason": "The list shows the names correctly today. But the only identifier in the new mobile API block holds a different kind of id from every other `product_id` and `product.id` the app receives, so any attempt to match a missing item to a cart line or a product fails without an error. Once a mobile build ships against this field, changing it is a breaking change.",
+      "rule": null,
+      "where": {
+        "file": "app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
+        "line": 57,
+        "line_end": 60,
+        "class_method": "PharmacyResource::stock()",
+        "responsibility": "`PharmacyResource` turns a landlord pharmacy into its JSON shape for the customer app. `stock()` builds the new `stock` block: how many of the open order request's lines this pharmacy can fill, and which ones it can't.",
+        "entry": "`GET /customer/pharmacies` (customer app pharmacy list), when the customer's open order request has lines",
+        "code_line": "            'missing_items' => $missingItems->map(fn (OrderRequestItem $item): array => [",
+        "code_block": {
+          "before": [
+            "            'available_items_count' => $availableItems->count(),",
+            "            'requested_items_count' => $availableItems->count() + $missingItems->count(),"
+          ],
+          "lines": [
+            "            'missing_items' => $missingItems->map(fn (OrderRequestItem $item): array => [",
+            "                'product_id' => (string) $item->product_masterfile_id,",
+            "                'name' => (string) ($item->product?->name ?? $item->product_masterfile_id),",
+            "            ])->all(),"
+          ],
+          "after": [
+            "        ];",
+            "    }"
+          ]
+        }
+      },
+      "whats_wrong": "`stock()` writes each missing line as `'product_id' => (string) $item->product_masterfile_id`, which is the product's MasterFile id. Everywhere else in the customer API, a product is identified by its landlord primary key. `ProductResource` (used for each cart line's `product`) exposes only `'id' => $product->id`. `POST /customer/order-requests/items` takes `product_id` and looks it up with `ProductService::findById`, so it also means the primary key. No resource under `app/Http/Resources` exposes a masterfile id anywhere else, so the app has nothing to compare this value against. The block also doesn't include the order request item's own `id`, which `PATCH` and `DELETE /customer/order-requests/items/{item}` need. Only the name is usable.",
+      "why_it_matters": "The story asks that the customer can see which items a pharmacy is missing and can update or remove them. The natural way for the app to do that is to look up `missing_items[].product_id` among the cart's `items[].product.id`, or to call `items/{item}` with it. Both silently find nothing, because the two ids are different values with the same field name. The customer then sees a missing-items list they can't act on, or the app shows every line as available.",
+      "likelihood": "happens in normal use",
+      "path_traced": true,
+      "steps": [
+        "Customer has an open order request with Panadol (qty 1) and Brufen (qty 1). Pharmacy A stocks only Panadol.",
+        "`GET /customer/pharmacies` returns Pharmacy A with `stock.missing_items = [{\"product_id\": \"<Brufen masterfile_id>\", \"name\": \"Brufen\"}]`.",
+        "`GET` on the order request returns the Brufen line with `product.id = <Brufen primary key>`, a different value.",
+        "The app looks for the cart line whose `product.id` equals the missing item's `product_id` and finds none."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Return the identifiers the app already uses: the order request item `id` (so the app can call `PATCH` or `DELETE items/{item}` directly) and the product primary key as `product_id`. The list already selects the item `id`, and `requestProducts()` loads full product rows, so both values are there. Update the feature doc's JSON example and the tests that assert `product_id` is the masterfile id.",
+        "code": "'missing_items' => $missingItems->map(fn (OrderRequestItem $item): array => [\n    'id' => (string) $item->id,\n    'product_id' => $item->product?->id,\n    'name' => (string) ($item->product?->name ?? $item->product_masterfile_id),\n])->all(),",
+        "exact": false
+      },
+      "confidence": "read only",
+      "found_by": [
+        "deep check"
+      ],
+      "written_by": {
+        "model": "opus",
+        "stage": "deep check"
+      },
+      "origin_checked": "script",
+      "origin_note": "the lines are among those this PR adds or changes",
+      "id": "F1",
+      "status": "open"
+    }
+  ],
+  "rejected": [],
+  "mechanical": [],
+  "settlements": []
+}

@@ -1,0 +1,41 @@
+{
+ "time": "20261207-121026",
+ "repo": "api-workspace",
+ "root": "/tmp/claude-1000/s/232923934500/scratchpad/wt-7",
+ "range": null,
+ "path": "big",
+ "files": 1,
+ "lines": 817,
+ "out": "/home/mustafa/Projects/workboard/research/review-replay-2026-12/tiered/case-7-auto",
+ "total_cost": 0.7807,
+ "stages": [
+  {
+   "stage": "chunk1",
+   "model": "haiku",
+   "cost": 0.0348,
+   "turns": 23,
+   "secs": 94,
+   "ok": true,
+   "denials": 4
+  },
+  {
+   "stage": "merge",
+   "model": "sonnet",
+   "cost": 0.083,
+   "turns": 1,
+   "secs": 22,
+   "ok": true,
+   "denials": 0
+  },
+  {
+   "stage": "logic",
+   "model": "opus",
+   "cost": 0.6629,
+   "turns": 9,
+   "secs": 49,
+   "ok": true,
+   "denials": 2
+  }
+ ],
+ "verdict": "APPROVE"
+}

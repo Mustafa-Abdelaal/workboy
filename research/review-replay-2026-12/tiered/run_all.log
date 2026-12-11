@@ -1,0 +1,37 @@
+worktree 1 ready
+worktree 2 ready
+worktree 3 ready
+worktree 4 ready
+worktree 7 ready
+worktree 8 ready
+case 2 auto: Tiered review: small path · 11 files, 288 lines · scout haiku $0.03 · sweep haiku $0.04 · logic opus $0.58 · total $0.65 · /home/mustafa/Projects/workboard/research/review-replay-2026-12/tiered/case-2
+case 3 auto: Tiered review: small path · 15 files, 117 lines · scout haiku $0.03 · sweep haiku $0.09 · logic opus $0.66 · total $0.77 · /home/mustafa/Projects/workboard/research/review-replay-2026-12/tiered/case-3
+case 1 auto: Tiered review: small path · 14 files, 103 lines · scout haiku $0.05 · sweep haiku $0.28 · logic opus $0.74 · total $1.08 · /home/mustafa/Projects/workboard/research/review-replay-2026-12/tiered/case-1
+case 7 auto: Tiered review: big path · 1 files, 817 lines · chunk1 haiku $0.03 · merge sonnet $0.08 · logic opus $0.66 · total $0.78 · /home/mustafa/Projects/workboard/research/review-replay-2026-12/tiered/case-7-
+case 8 auto: Tiered review: small path · 14 files, 285 lines · scout haiku $0.20 · sweep haiku $0.10 · logic opus $0.82 · total $1.11 · /home/mustafa/Projects/workboard/research/review-replay-2026-12/tiered/case-8
+case 4 auto: Tiered review: small path · 14 files, 194 lines · scout haiku $0.34 · sweep haiku $0.09 · logic opus $1.02 · total $1.45 · /home/mustafa/Projects/workboard/research/review-replay-2026-12/tiered/case-4
+case 3 big: Tiered review: big path · 15 files, 117 lines · chunk1 haiku $0.03 · chunk2 haiku $0.25 · merge sonnet $0.15 · logic opus $0.77 · total $1.19 · /home/mustafa/Projects/workboard/research/review-replay-
+case 4 big: Tiered review: big path · 14 files, 194 lines · chunk1 haiku $0.26 · chunk2 haiku $0.10 · merge sonnet $0.18 · logic opus $0.92 · total $1.46 · /home/mustafa/Projects/workboard/research/review-replay-
+case 2 auto: graded, usefulness 0, cost $0.12
+case 1 auto: graded, usefulness 1, cost $0.12
+case 5 auto: graded, usefulness 2, cost $0.17
+case 4 auto: graded, usefulness 3, cost $0.14
+case 7 auto: graded, usefulness 3, cost $0.11
+case 8 auto: graded, usefulness 1, cost $0.16
+case 3 auto: graded, usefulness 3, cost $0.22
+case 3 big: graded, usefulness 3, cost $0.19
+case 4 big: graded, usefulness 3, cost $0.21
+case 1: real 1/7 serious 0/1 MISSED I1 · extra real 0 false 0 · use 1 · $1.08 (scout=0.05 sweep=0.28 logic=0.74)
+case 2: real 0/5 serious 0/1 MISSED I1 · extra real 0 false 0 · use 0 · $0.65 (scout=0.03 sweep=0.04 logic=0.58)
+case 3: real 4/5 serious 2/2 · extra real 0 false 1 · use 3 · $0.77 (scout=0.03 sweep=0.09 logic=0.66)
+case 4: real 6/8 serious 4/4 · extra real 0 false 0 · use 3 · $1.45 (scout=0.34 sweep=0.09 logic=1.02)
+case 5: real 1/3 serious 0/0 · extra real 1 false 0 · use 2 · $0.66 (scout=0.03 sweep=0.02 logic=0.61)
+case 7: real 0/0 serious 0/0 · extra real 0 false 0 · use 3 · $0.78 (chunk1=0.03 merge=0.08 logic=0.66)
+case 8: real 1/4 serious 0/1 MISSED I1 · extra real 0 false 0 · use 1 · $1.11 (scout=0.20 sweep=0.10 logic=0.82)
+
+TOTAL auto: real 13/32 (+3 partly) · serious 6/9 · new real 1 · false 1 · cosmetic 2 · usefulness 1.86 · cost $6.50
+case 3: real 4/5 serious 2/2 · extra real 2 false 0 · use 3 · $1.19 (chunk1=0.03 chunk2=0.25 merge=0.15 logic=0.77)
+case 4: real 6/8 serious 4/4 · extra real 0 false 0 · use 3 · $1.46 (chunk1=0.26 chunk2=0.10 merge=0.18 logic=0.92)
+
+TOTAL big: real 10/13 (+1 partly) · serious 6/6 · new real 2 · false 0 · cosmetic 1 · usefulness 3.00 · cost $2.66
+ALL DONE

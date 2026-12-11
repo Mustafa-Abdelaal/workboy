@@ -1,0 +1,180 @@
+{
+  "summary": "The customer app now checks pharmacy stock in two places. First, `GET /api/v1/customer/pharmacies` keeps only the pharmacies that can fill at least one line of the customer's open order request. Each one gets a `stock` block with the available and requested line counts and the names of the missing products. Second, adding an order request item (`POST /api/v1/customer/order-requests/items`) or raising its quantity (`PATCH /api/v1/customer/order-requests/items/{item}`) is refused with a 422 on `quantity` when nothing can fill the line at that quantity. With a pharmacy selected, only that pharmacy is checked. With none selected, every serving pharmacy whose tenant supports the request's insurance company is checked. Checkout's existing fill rule (an active, priced, not stop_selling PharmacyItem whose stock in large units covers the quantity) moves unchanged into the new `PharmacyStockAvailabilityService`, so the list, the item writes and checkout all use the same rule. Lowering a quantity is never refused, and removing an item is unchanged.",
+  "files": [
+    {
+      "path": "app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
+      "status": "changed",
+      "layer": "resources",
+      "what": "Adds an optional `stock` block (`available_items_count`, `requested_items_count`, `missing_items`). It appears only when the customer list loaded `availableItems`, so other endpoints that use this resource don't change.",
+      "why": "The map had no summary.",
+      "unusual": null,
+      "risk": null,
+      "corrected": "reviewer"
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php",
+      "status": "changed",
+      "layer": "services",
+      "what": "Now hands the stock query and the fill predicate to `PharmacyStockAvailabilityService`. The query and the predicate are the same as before, so checkout behaves the same.",
+      "why": "The map had no summary.",
+      "unusual": null,
+      "risk": null,
+      "corrected": "reviewer"
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php",
+      "status": "changed",
+      "layer": "services",
+      "what": "Adds `validateStock()`. It runs after the coverage check and before the order request lock. It is skipped when the product is already on the request at the same or a higher quantity.",
+      "why": "The map had no summary.",
+      "unusual": null,
+      "risk": null,
+      "corrected": "reviewer"
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php",
+      "status": "new",
+      "layer": "services",
+      "what": "New service that owns the fill rule. `pharmacyItems()` reads the stock of several of one tenant's pharmacies in one query. `availableItems()` is checkout's old predicate, now also refusing deleted products. `fillableItemsByPharmacy()` switches into one tenant, checks that the tenant supports the insurance company, reads stock, and returns the lines each pharmacy can fill. It returns null and logs the tenant id when the tenant is missing or can't be reached. `handle()` walks serving tenants one at a time and stops at the first pharmacy that can fill one line.",
+      "why": "The map had no summary. Almost all the new behaviour lives in this file.",
+      "unusual": "A refusal visits every serving tenant in turn. The code marks this with a TODO to cap the walk or cache the results.",
+      "risk": null,
+      "corrected": "reviewer"
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php",
+      "status": "changed",
+      "layer": "services",
+      "what": "Adds `validateStock()` before the lock. Only a raised quantity on an open request whose product is still in the catalog gets checked.",
+      "why": "The map had no summary.",
+      "unusual": null,
+      "risk": null,
+      "corrected": "reviewer"
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php",
+      "status": "changed",
+      "layer": "services",
+      "what": "The insurance-support check per tenant is replaced by one visit per tenant. That visit checks insurance support and reads the stock of all that tenant's serving pharmacies. When the open request has lines, a pharmacy that can fill none of them is dropped, and each listed pharmacy gets `availableItems` and `missingItems` relations that `PharmacyResource` turns into the `stock` block.",
+      "why": "The map had no summary.",
+      "unusual": null,
+      "risk": null,
+      "corrected": "reviewer"
+    },
+    {
+      "path": "docs/feature/customer-pharmacy-stock-validation.md",
+      "status": "new",
+      "layer": "other",
+      "what": "(no summary from the change map)",
+      "why": "",
+      "unusual": null,
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "lang/ar/app.php",
+      "status": "changed",
+      "layer": "views",
+      "what": "(no summary from the change map)",
+      "why": "",
+      "unusual": null,
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "lang/en/app.php",
+      "status": "changed",
+      "layer": "views",
+      "what": "(no summary from the change map)",
+      "why": "",
+      "unusual": null,
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "what": "(no summary from the change map)",
+      "why": "",
+      "unusual": null,
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Http/Api/V1/CustomerPharmacyListTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "what": "(no summary from the change map)",
+      "why": "",
+      "unusual": null,
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php",
+      "status": "new",
+      "layer": "tests",
+      "what": "(no summary from the change map)",
+      "why": "",
+      "unusual": null,
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Traits/CreatesOrderRequests.php",
+      "status": "changed",
+      "layer": "tests",
+      "what": "(no summary from the change map)",
+      "why": "",
+      "unusual": null,
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Traits/SetsUpCustomerPharmacyPool.php",
+      "status": "changed",
+      "layer": "tests",
+      "what": "(no summary from the change map)",
+      "why": "",
+      "unusual": null,
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Traits/StocksPharmacyItems.php",
+      "status": "new",
+      "layer": "tests",
+      "what": "(no summary from the change map)",
+      "why": "",
+      "unusual": null,
+      "risk": null,
+      "corrected": false
+    }
+  ],
+  "routes": [
+    {
+      "route": "GET /api/v1/customer/pharmacies",
+      "what_changed": "Pharmacies that can fill no line of the open order request are dropped, and each listed pharmacy gets a `stock` block.",
+      "risk": "medium",
+      "risk_reason": "The list now reads stock from every serving tenant on the request path, and the filter changes which pharmacies the customer can pick.",
+      "qc": "Use an open request with 2 to 3 lines spread across pharmacies with different stock. Check that a pharmacy holding none of the lines is gone and that the missing names show in both en and ar. Check that a request with no lines gets the old list with no `stock` block.",
+      "corrected": "reviewer"
+    },
+    {
+      "route": "POST /api/v1/customer/order-requests/items and PATCH /api/v1/customer/order-requests/items/{item}",
+      "what_changed": "A new line or a raised quantity is refused with 422 on `quantity` when the selected pharmacy, or with none selected every serving pharmacy, can't fill it.",
+      "risk": "medium",
+      "risk_reason": "This adds a new refusal on the main path for building a cart, and it depends on tenant stock being reachable.",
+      "qc": "Try adding above the stock, exactly at the stock (in large units) and below it, with and without a selected pharmacy. Also check that lowering a quantity above stock still goes through.",
+      "corrected": "reviewer"
+    }
+  ],
+  "unusual": [],
+  "summary_corrected": "reviewer",
+  "drafted_by": null,
+  "cut": [
+    "tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php",
+    "tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php"
+  ]
+}

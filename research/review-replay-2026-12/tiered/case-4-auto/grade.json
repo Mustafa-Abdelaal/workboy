@@ -1,0 +1,48 @@
+{
+ "key": [
+  {
+   "id": "I1",
+   "result": "found",
+   "review_severity": "critical"
+  },
+  {
+   "id": "I2",
+   "result": "found",
+   "review_severity": "important"
+  },
+  {
+   "id": "I3",
+   "result": "found",
+   "review_severity": "important"
+  },
+  {
+   "id": "I4",
+   "result": "found",
+   "review_severity": "important"
+  },
+  {
+   "id": "I5",
+   "result": "partly",
+   "review_severity": "not rated (listed under Not reviewed / uncertain as the owner's call)"
+  },
+  {
+   "id": "I6",
+   "result": "found",
+   "review_severity": "important"
+  },
+  {
+   "id": "I7",
+   "result": "found",
+   "review_severity": "important (merged into the docs row)"
+  },
+  {
+   "id": "I8",
+   "result": "missed",
+   "review_severity": "none"
+  }
+ ],
+ "extra": [],
+ "usefulness": 3,
+ "comment": "The review caught the critical auth-area cascade, the environment ping-pong, the missing deletion tests, the loosened mapper test and the stale docs/ADR, all with concrete failure scenarios. It missed only the scope-folder collapse and left the renamed-folder deletion unrated as the owner's call, both minor.",
+ "grader_cost": 0.1403894
+}

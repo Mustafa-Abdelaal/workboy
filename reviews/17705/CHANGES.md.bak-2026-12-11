@@ -1,0 +1,53 @@
+# What changed: Consumer App [17705] |  Customer pharmacy stock validation (STG)
+
+> **Read this first.** The map of PR 17173 (pivot/stg/17705-customer-pharmacy-stock-validation into staging): 15 files, 1334 lines added and 102 removed, up to commit `a3ce4bcaa1`.
+> Drafted by nobody (the model gave no answer) from the diff. Entries marked *corrected* were fixed by a reviewer or the deep check after reading the code.
+
+## What this PR does
+
+The customer app now checks pharmacy stock in two places. First, `GET /api/v1/customer/pharmacies` keeps only the pharmacies that can fill at least one line of the customer's open order request. Each one gets a `stock` block with the available and requested line counts and the names of the missing products. Second, adding an order request item (`POST /api/v1/customer/order-requests/items`) or raising its quantity (`PATCH /api/v1/customer/order-requests/items/{item}`) is refused with a 422 on `quantity` when nothing can fill the line at that quantity. With a pharmacy selected, only that pharmacy is checked. With none selected, every serving pharmacy whose tenant supports the request's insurance company is checked. Checkout's existing fill rule (an active, priced, not stop_selling PharmacyItem whose stock in large units covers the quantity) moves unchanged into the new `PharmacyStockAvailabilityService`, so the list, the item writes and checkout all use the same rule. Lowering a quantity is never refused, and removing an item is unchanged. *(corrected)*
+
+## Files, by layer
+
+### Resources
+
+- `app/Http/Resources/Landlord/Api/V1/PharmacyResource.php` (changed): Adds an optional `stock` block (`available_items_count`, `requested_items_count`, `missing_items`). It appears only when the customer list loaded `availableItems`, so other endpoints that use this resource don't change. Why: The map had no summary. *(corrected)*
+
+### Views
+
+- `lang/ar/app.php` (changed): (no summary from the change map)
+- `lang/en/app.php` (changed): (no summary from the change map)
+
+### Services
+
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php` (changed): Now hands the stock query and the fill predicate to `PharmacyStockAvailabilityService`. The query and the predicate are the same as before, so checkout behaves the same. Why: The map had no summary. *(corrected)*
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php` (changed): Adds `validateStock()`. It runs after the coverage check and before the order request lock. It is skipped when the product is already on the request at the same or a higher quantity. Why: The map had no summary. *(corrected)*
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php` (new): New service that owns the fill rule. `pharmacyItems()` reads the stock of several of one tenant's pharmacies in one query. `availableItems()` is checkout's old predicate, now also refusing deleted products. `fillableItemsByPharmacy()` switches into one tenant, checks that the tenant supports the insurance company, reads stock, and returns the lines each pharmacy can fill. It returns null and logs the tenant id when the tenant is missing or can't be reached. `handle()` walks serving tenants one at a time and stops at the first pharmacy that can fill one line. Why: The map had no summary. Almost all the new behaviour lives in this file. **Unusual:** A refusal visits every serving tenant in turn. The code marks this with a TODO to cap the walk or cache the results. *(corrected)*
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php` (changed): Adds `validateStock()` before the lock. Only a raised quantity on an open request whose product is still in the catalog gets checked. Why: The map had no summary. *(corrected)*
+- `app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php` (changed): The insurance-support check per tenant is replaced by one visit per tenant. That visit checks insurance support and reads the stock of all that tenant's serving pharmacies. When the open request has lines, a pharmacy that can fill none of them is dropped, and each listed pharmacy gets `availableItems` and `missingItems` relations that `PharmacyResource` turns into the `stock` block. Why: The map had no summary. *(corrected)*
+
+### Tests
+
+- `tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php` (changed): (no summary from the change map)
+- `tests/Landlord/Http/Api/V1/CustomerPharmacyListTest.php` (changed): (no summary from the change map)
+- `tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php` (new): (no summary from the change map)
+- `tests/Landlord/Traits/CreatesOrderRequests.php` (changed): (no summary from the change map)
+- `tests/Landlord/Traits/SetsUpCustomerPharmacyPool.php` (changed): (no summary from the change map)
+- `tests/Landlord/Traits/StocksPharmacyItems.php` (new): (no summary from the change map)
+
+### Other
+
+- `docs/feature/customer-pharmacy-stock-validation.md` (new): (no summary from the change map)
+
+## Routes and screens affected
+
+| Route or screen | What changed | How risky | What QC should test |
+|---|---|---|---|
+| GET /api/v1/customer/pharmacies | Pharmacies that can fill no line of the open order request are dropped, and each listed pharmacy gets a `stock` block. *(corrected)* | medium: The list now reads stock from every serving tenant on the request path, and the filter changes which pharmacies the customer can pick. | Use an open request with 2 to 3 lines spread across pharmacies with different stock. Check that a pharmacy holding none of the lines is gone and that the missing names show in both en and ar. Check that a request with no lines gets the old list with no `stock` block. |
+| POST /api/v1/customer/order-requests/items and PATCH /api/v1/customer/order-requests/items/{item} | A new line or a raised quantity is refused with 422 on `quantity` when the selected pharmacy, or with none selected every serving pharmacy, can't fill it. *(corrected)* | medium: This adds a new refusal on the main path for building a cart, and it depends on tenant stock being reachable. | Try adding above the stock, exactly at the stock (in large units) and below it, with and without a selected pharmacy. Also check that lowering a quantity above stock still goes through. |
+
+## Unusual things worth a look
+
+None noted.
+
+The diff of 2 large file(s) was cut short for the draft: `tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php`, `tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php`.

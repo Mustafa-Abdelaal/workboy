@@ -1,0 +1,40 @@
+{
+ "key": [
+  {
+   "id": "I1",
+   "result": "found",
+   "review_severity": "Important"
+  },
+  {
+   "id": "I3",
+   "result": "found",
+   "review_severity": "Suggestion"
+  },
+  {
+   "id": "I4",
+   "result": "found",
+   "review_severity": "Suggestion"
+  },
+  {
+   "id": "I5",
+   "result": "missed",
+   "review_severity": "none"
+  },
+  {
+   "id": "I6",
+   "result": "missed",
+   "review_severity": "none"
+  }
+ ],
+ "extra": [
+  {
+   "finding": "default/custom label inside a max-w-40 truncate td may be clipped by a long value",
+   "verdict": "cosmetic",
+   "severity": "minor",
+   "why": "The table uses auto layout, where browsers mostly ignore max-width on a td, so the clipping is speculative. The answer key marks it unsure, and the review hedged it correctly."
+  }
+ ],
+ "usefulness": 2,
+ "comment": "Correctly flags the A11Y-02 fading as Important and finds the silent project-query failure and the overstated docs, but misses the stale 'deletes the environment row' wording in the SHIPPED backlog entry and drops the missing dialog-level tests for '0', whitespace, keys with no project variable, and baseUrl.",
+ "grader_cost": 0.1504488
+}

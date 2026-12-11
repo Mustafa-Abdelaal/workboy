@@ -1,0 +1,46 @@
+{
+ "case": 8,
+ "review_id": "agent-a469449ff9f440fa3",
+ "parent_session": "d8027f16-0972-4293-be13-b726ed07faef",
+ "date": "2026-11-25",
+ "started": "2026-11-25T11:21:08.299Z",
+ "cost_usd": 0.698,
+ "turns": 11,
+ "kind": "range",
+ "base": "a18dbf83f5cb4ef6928672aee9ae81655b1c3a5b",
+ "head": "1bf89774882cf2b6677555897d75af0323f836e7",
+ "files_changed": 14,
+ "lines_added": 275,
+ "lines_removed": 10,
+ "opus_ran_tests_or_checks": false,
+ "opus_test_commands": [],
+ "reference_severity_rows": {
+  "Critical": 0,
+  "Important": 1,
+  "Major": 0,
+  "Minor": 0,
+  "Suggestion": 2
+ },
+ "challengers": {
+  "haiku": {
+   "cost_usd": 0.0258,
+   "wall_s": 109,
+   "turns": 23,
+   "permission_denials": 1,
+   "is_error": false
+  },
+  "sonnet": {
+   "cost_usd": 0.1953,
+   "wall_s": 57,
+   "turns": 9,
+   "permission_denials": 1,
+   "is_error": false
+  },
+  "hydrogen": {
+   "offload_id": "d45704",
+   "model": "nvidia/nemotron-3.5-super-vl (Hydrogen unavailable: 503/quota)",
+   "wall_s": 58,
+   "cost_usd": 0
+  }
+ }
+}

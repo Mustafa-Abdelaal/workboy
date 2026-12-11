@@ -1,0 +1,50 @@
+{
+ "time": "20261207-121657",
+ "repo": "api-workspace",
+ "root": "/tmp/claude-1000/s/232923934500/scratchpad/wt-4",
+ "range": "3a261ea0bc711f70e64539e71524ed8097bf999e..8ee241991a554306d0d6db457351084af0e2f680",
+ "path": "big",
+ "files": 14,
+ "lines": 194,
+ "out": "/home/mustafa/Projects/workboard/research/review-replay-2026-12/tiered/case-4-big",
+ "total_cost": 1.4641,
+ "stages": [
+  {
+   "stage": "chunk1",
+   "model": "haiku",
+   "cost": 0.2561,
+   "turns": 51,
+   "secs": 286,
+   "ok": true,
+   "denials": 4
+  },
+  {
+   "stage": "chunk2",
+   "model": "haiku",
+   "cost": 0.1006,
+   "turns": 33,
+   "secs": 167,
+   "ok": true,
+   "denials": 6
+  },
+  {
+   "stage": "merge",
+   "model": "sonnet",
+   "cost": 0.1847,
+   "turns": 1,
+   "secs": 50,
+   "ok": true,
+   "denials": 0
+  },
+  {
+   "stage": "logic",
+   "model": "opus",
+   "cost": 0.9227,
+   "turns": 12,
+   "secs": 139,
+   "ok": true,
+   "denials": 2
+  }
+ ],
+ "verdict": "CHANGES REQUESTED"
+}

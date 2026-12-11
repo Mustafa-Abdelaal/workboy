@@ -1,0 +1,5 @@
+tiered-review: api-workspace · 15 files · 117 changed lines · big path · /home/mustafa/Projects/workboard/research/review-replay-2026-12/tiered/case-3-big
+  chunk1     haiku  ok  $0.035 15 turns 151s
+  chunk2     haiku  ok  $0.245 49 turns 312s
+  merge      sonnet ok  $0.145 1 turns 35s
+  logic      opus   ok  $0.767 17 turns 115s

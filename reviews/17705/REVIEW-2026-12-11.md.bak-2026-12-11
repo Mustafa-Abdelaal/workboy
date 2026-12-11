@@ -1,0 +1,37 @@
+# Review of PR 17173: Consumer App [17705] |  Customer pharmacy stock validation (STG)
+
+> **Read this first.**
+> - **What was reviewed:** pivot/stg/17705-customer-pharmacy-stock-validation into staging, up to commit `a3ce4bcaa1`, 15 changed files. The map of what changed is in CHANGES.md.
+> - **Result:** INCOMPLETE: the change map failed (CHANGES.md lists the files from git only); the deep check failed (not checked: app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php, app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php, app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php, app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php, app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php, app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php, app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php, app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php, app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php, app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php; its Critical and Major findings are not confirmed). The stages that ran found nothing, but that is not a clean review.
+> - **Who looked:** Sonnet reviewed customer pharmacy stock validation (15 files); the Opus deep check failed, so money, permission, sync and migration changes were not checked by it.
+> - **Cost:** $2.14 for the whole review so far.
+> - **Next step:** read each finding and fill in its `Verdict:` line (approve or reject, with a reason). Only approved findings will be posted to the PR.
+> - **Warning:** the change map model gave no usable answer; CHANGES.md lists the files from git only
+> - **Warning:** the deep check gave no usable answer; its Critical and Major findings are not confirmed and its money, permission, sync and migration changes were not checked
+
+## Summary
+
+No findings from the stages that ran, but the review is incomplete: the change map failed (CHANGES.md lists the files from git only); the deep check failed (not checked: app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php, app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php, app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php, app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php, app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php, app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php, app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php, app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php, app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php, app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php; its Critical and Major findings are not confirmed).
+
+## Findings
+
+None.
+
+## Not verified
+
+Things the reviewers could not check, and what would settle them.
+
+- Create and update load the landlord Item differently. `CreateOrderRequestItemService` loads the added product's `item` relation with the default soft-delete scope (`'item:id,itemable_id,itemable_type'`), so it skips a soft-deleted Item. The list and update include soft-deleted Items. If a product's landlord Item can be soft-deleted while the product stays active, adding that product would be refused as out of stock even though the list shows a pharmacy for it. To settle it, find out whether `Item` rows are ever soft-deleted while their product stays active.
+- A selected pharmacy can stop serving the request's area, for example when its delivery fee is turned off. Raising a quantity then gets 'not available in this quantity at the selected pharmacy' instead of the pharmacy-unavailable message. I didn't check which message checkout gave on this path before the PR.
+- I didn't run the tests. Setup now creates a stocked background pharmacy for every test in `CustomerOrderRequestTest`, and I didn't check every older test in that file that counts or lists pharmacies against this extra pharmacy.
+
+## Cost by stage
+
+| Stage | Model | Cost (USD) | Status |
+|---|---|---|---|
+| change map | claude-haiku-5-5 | 0.02 | done |
+| planner | claude-sonnet-5-5 | 0.10 | done |
+| sweep (haiku) | claude-haiku-5-5 | 0.03 | done |
+| sweep | offload or haiku | 0.00 | done: Haiku (offload declined or failed): 2 candidate(s), 2 found at the line they named |
+| reviewer: customer pharmacy stock validation | claude-sonnet-5-5 | 0.35 | done |
+| deep check | claude-opus-5-5 | 1.63 | done |

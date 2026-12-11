@@ -1,0 +1,31 @@
+## Review: UX-project-variable-copies-d (Compare dialog: Project default column, default/custom cells)
+
+> Verdict: **CHANGES REQUESTED**, for one Important issue. The default-vs-custom logic matches what Send does, and the "differences" dot stays correct. The "default"/"custom" label sits inside a truncating cell, so long values will probably clip it. I read the code and did not run any tests.
+
+Verdict: CHANGES REQUESTED
+
+| # | Severity | Rule | File:line | Problem | Failure scenario | Fix |
+|---|----------|------|-----------|---------|------------------|-----|
+| 1 | Important | Accessibility; owner's ask ("clearly see default vs custom") | `EnvironmentComparisonDialog.tsx:161-182` | The "default"/"custom" label is a child of a `td` with `max-w-40 truncate` (overflow hidden, ellipsis). The cell is about 160px, which is about 22 mono characters at 12px. Any longer value pushes the label past the clip. The `title` tooltip is only on the value span, not on the label. I could not confirm this in a browser; jsdom can't show it. | A project default like `https://staging.example.com/api` shows as `https://staging.exa…`. The "default" tag is clipped. The only remaining signal is italic, and the "custom" tag disappears the same way. A user can no longer tell default from custom for long values such as URLs and tokens. | Put the label outside the truncated span: wrap the value in `<span className="truncate max-w-[10rem] inline-block align-bottom">` and keep the label as a sibling with `shrink-0`. Alternatively, drop `truncate` from the `td`, make the cell `flex`, and truncate only the value. Add a `title` on the `td` such as `"default: eu"` or `"custom: us"`. |
+| 2 | Suggestion | TST-06 | `EnvironmentComparisonDialog.test.tsx` | Nothing covers whitespace (`' '` stays custom), `'0'` (stays custom), or a `baseUrl` row. The code is correct for all three. `usesProjectDefault` is `!envValue`, so `' '` and `'0'` count as custom, matching Send. `useProjectVariableList` filters out the reserved `baseUrl` key. These are the edge cases you listed, and a later change to the rule would not be caught. | Someone changes the Compare rule to `.trim()` or `== null`. Compare then disagrees with Send and no test fails. | Add two short cases: an env value of `'0'` shows "custom", and an env value of `' '` shows "custom". |
+| 3 | Suggestion | TST-08 | `EnvironmentComparisonDialog.test.tsx` (mask test) | The mask test only covers a default cell and the Project default column. A *custom* secret cell (an env value for a key that also has a project value) is not asserted masked. The code does mask it, at `:175-179`, so this is a coverage gap only. | A refactor drops `masked` from the custom branch and a real secret shows as plain text. No test fails. | Give env-2 its own `api_token` value and assert `queryByText` for it is absent before reveal. |
+| 4 | Suggestion | Correctness (edge) | `EnvironmentComparisonDialog.tsx:61-65, 71` | Project keys are trimmed but environment keys are not. An environment key with stray whitespace (`"region "`) would get its own row, separate from the project's `region`. The backend probably prevents this. | Only a malformed legacy row triggers it. | Use `v.key.trim()` in both places, as the project side already does. |
+| 5 | Suggestion | Docs accuracy | `docs/backlog.md:20` (plan text under the SHIPPED item) | The shape bullet still says **Reset to project default** "deletes the environment row". The README says it clears the value and never deletes the variable. The item is now marked SHIPPED, so the stale bullet reads as a false description. | A reader trusts the backlog bullet and expects a deleted row. | Change the bullet to "clears the value (keeps the variable)". |
+
+### What I checked and found correct
+
+- **Default vs custom per cell.** An env value that is `null` or `''`, or a missing env row, counts as default when the project has the key. `'0'` and `' '` count as custom. `usesProjectDefault` is the same function Send uses through `buildEnvironmentScope`, so the rules cannot drift apart. With no project key, an empty value stays "(empty)" and a missing row stays "—". A key present only in the project shows a default in every environment.
+- **Reserved key.** `baseUrl` is removed inside `useProjectVariableList`, so no "Project default" cell can compete with it.
+- **Differences dot.** It compares each environment's effective value. A missing row on a project key counts as the default, which is right because Send would resolve it. Two environments on the default do not differ. A custom value equal to the default does not differ.
+  - A key with no project value still ignores `null`, so the old rule "missing from some environments is not drift" is kept.
+  - The two dot tests would fail if you removed the effective-value logic.
+- **Secrets.** The Project default column, default cells and custom cells all go through `CellValue` with `masked = secretLike && !reveal`. A masked cell has no `title`, so nothing leaks in a tooltip. The single reveal toggle covers every column.
+- **Wiring.** `ProjectTab` passes `selectedProjectId`. A `null` project id disables the query, so the dialog does not hang on "Loading…".
+- **Tests.** The new tests assert values per cell by column index. `server.resetHandlers` runs after each test. The `beforeEach` handler is fine.
+- **Other accessibility points.** The header is a real `th`, and the "default"/"custom" text means colour is not the only signal.
+- **Docs and SHIPPED marking.** Parts a–c are committed (`6fcf86e`, `4cda5ef`, `96d96d4`), so SHIPPED is truthful once this part lands. The README, features, handbook and priorities row are consistent with each other. The two Compare screenshots are logged as stale. The visual-guide alt text for `32-compare-dialog.png` is awkward but accurate.
+
+Checklist coverage: variables/UI, tests, docs (Rule 11) — violations: none beyond the findings above.
+Not reviewed / uncertain: the clipping in finding 1 needs a real browser. I did not run the tests.
+
+**Bottom line:** the logic is right and matches Send; fix the label clipping before marking the item SHIPPED.

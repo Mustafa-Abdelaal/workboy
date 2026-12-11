@@ -1,0 +1,33 @@
+> Verdict: **CHANGES REQUESTED**. The default-vs-custom logic is right and uses the same `usesProjectDefault` rule Send uses. Secrets stay masked in the new column. Two things need fixing: the dialog ignores a failed project-variables request, and the README describes the cells in a way that is false for some keys. I could not check the SHIPPED dates, because my Bash access was cut off partway through.
+
+### What I checked and found correct
+
+- **Default vs custom per cell.** `usesProjectDefault` is `!envValue && projectKeys.has(key.trim())` (`frontend/src/lib/interpolation.ts:185`). The dialog calls it with the same inputs. So `''` and a missing row count as default, while `' '` and `'0'` count as custom, which matches Send.
+- **Project-only key.** It gets a row, and every environment shows it as default.
+- **Divergence dot.** It compares effective values. The dot tests in `EnvironmentComparisonDialog.test.tsx:255-289` would fail if the code compared raw values.
+- **Secrets.** The project column and every env cell pass through `masked={row.secretLike && !revealSecrets}`. The `title` attribute holds the real value only when the cell is unmasked. The reveal toggle appears when a project-only secret key exists (tested at `:291-314`).
+- **`baseUrl`.** Project rows pass through `useProjectVariableList`'s `select`, so the reserved key never gets a default cell.
+
+### What I need from you
+
+1. Confirm whether the SHIPPED date should be `2026-11-02` or the day this slice is committed (see "Not reviewed" below). Estimate: 2 minutes.
+2. Decide whether the dialog should show an error message when the project list fails (see finding 1). Estimate: 15 minutes including a test.
+
+| # | Severity | Rule | File:line | Problem | Failure scenario | Fix |
+|---|----------|------|-----------|---------|------------------|-----|
+| 1 | Important | UI state coverage (loading, empty, error) | `frontend/src/features/variables/components/EnvironmentComparisonDialog.tsx:55,57` | The project query's error is never read. `data` falls back to `[]`, and `isLoading` only covers loading. The env lists already fall back to `[]` the same way, but this slice adds a new silent dependency. | Local has no row and uses the project default `eu`. Staging has its own `us`. If `GET /projects/{id}/variables` returns 500, Staging shows `us` with no tag, the default column is blank, and the dot is not drawn, even though the effective values differ. No message appears. | Read `isError` from the project query, show a message in place of the table or the default column, and add a test where the project endpoint returns 500. |
+| 2 | Important | DOC Rule 11 (docs must not be false) | `README.md` (the "Compare environments" bullet, around line 333) | "each environment's cell shows either its own value marked **custom** or the project value marked **default**" is false for a key the project does not define. Those cells show the value with no tag, and a missing value shows `—`. | A reader who sees a Staging-only key with no tag, and reads the README, concludes the tag is missing. | Reword to: "a cell where an environment sets a value for a project variable is marked **custom**; keys the project does not define show their value plainly." |
+| 3 | Suggestion | TST-08 (both sides of each guard) | `EnvironmentComparisonDialog.test.tsx` | No dialog-level test for: an env value `'0'` or `'   '` (shared rule is tested in `interpolation.test.ts:316-325`, but not wired through the dialog); a key that exists only in one environment with no `custom` tag (the negative side of `hasProjectValue`); a stray project `baseUrl` row staying hidden; the loading state while the project list loads. | If the `hasProjectValue` guard were removed, no test would fail. | Add 3–4 tests with the existing MSW helpers. |
+| 4 | Suggestion | FE fetch gating | `EnvironmentComparisonDialog.tsx:55` | The project query has no `enabled: open`, unlike the env queries at line 50. The test "does not fetch … while closed" at `:154` covers only env lists. | Low impact: the panel already loads the same key, so this is a cache hit. | Accept it and say so in a comment, or gate it with `open`. |
+| 5 | Suggestion | A11Y / layout (not browser-verified) | `EnvironmentComparisonDialog.tsx:161,169,180` | The `default` / `custom` labels sit inside a `max-w-40 truncate` cell. Depending on the table layout, a long value may push the label out of view or widen the table. | A long project URL in a default cell may hide its `default` label. I could not check this in a browser. | Put the label in its own small cell or above the value. Check at 375px. |
+| 6 | Suggestion | A11Y contrast | `EnvironmentComparisonDialog.tsx:167,169` | The `default` label and the muted italic value use `text-muted-foreground/70`. I did not measure the contrast. | Small faint text may fall below 4.5:1. | Measure it, and use `text-muted-foreground` if it fails. |
+| 7 | Suggestion | Consistency | `EnvironmentComparisonDialog.tsx:31` | `maskValue('')` returns `''`, so a masked empty secret default renders as a blank cell. `DefaultVariableRow` in the panel shows `(empty)` for the same case. | A secret project variable with an empty value looks like a missing cell. | Show `(empty)` when the masked value is empty too. |
+
+Checklist coverage: SEC-03 (masking and reveal, passes), A11Y-08 (the 10px label is at the minimum, passes), TST-06 (dot tests discriminate, passes), TST-07 (existing tests updated with an empty project list, passes), TST-08 (finding 3), DOC-03 (the comment at lines 79-81 matches the code, passes), FE-06 (the cell decision reuses the Send rule, passes). Violations: TST-08 (suggestion), SEC-03 none, DOC Rule 11 (finding 2).
+
+Not reviewed / uncertain:
+- My Bash access was denied partway through, so I could not run `git diff` on the docs. I could not confirm which SHIPPED lines are new in this diff and which were already in HEAD, or which dates they carry.
+- `docs/backlog.md:618` and `:709` and `docs/product/priorities.md:26` say SHIPPED 2026-11-02. That date is not from this uncommitted slice. If this slice completes the item, the date should be the day it is committed, unless 2026-11-02 was already set by the earlier parts. I could not check the commit dates.
+- The plan file `docs/plans/UX-project-variable-copies-d.md` is not in this checkout, so I did not review it.
+- The owner's features are in the code. Feature Guide and handbook lines for "Custom here", "Reset to project default" and "Set for" match `GlobalVariablesPanel.tsx`. The reset sets the value to `null` and never deletes the key, which matches the docs.
+- Nothing was run. Tests, builds and migrations were not executed, as the brief required.

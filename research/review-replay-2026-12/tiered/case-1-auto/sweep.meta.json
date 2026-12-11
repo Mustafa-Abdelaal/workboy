@@ -1,0 +1,9 @@
+{
+ "stage": "sweep",
+ "model": "haiku",
+ "cost": 0.1134,
+ "turns": 22,
+ "secs": 135,
+ "ok": true,
+ "denials": 0
+}
