@@ -621,9 +621,12 @@ RUN_VAR_NAMES = ("group", "suite_dir", "feature_doc", "ledger")
 
 
 def run_vars(spec_dir, given=()):
-    """Variables derived from the spec files; a header field that is missing is an error unless named in `given`."""
+    """Variables derived from the spec files; a header field that is missing is an error unless named in `given`.
+    A ticket run (`ticket` given, as `workboy queue` does; pipelines/pms-ticket.toml) has no ledger and needs none."""
     import tooling
     ledgers = sorted(n for n in os.listdir(spec_dir) if n.endswith(LEDGER_SUFFIX)) if os.path.isdir(spec_dir) else []
+    if not ledgers and "ticket" in given:
+        return {}
     if not ledgers:
         missing = [n for n in RUN_VAR_NAMES if n not in given]
         if missing:

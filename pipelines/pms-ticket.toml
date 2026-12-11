@@ -1,0 +1,143 @@
+# PMS ticket pipeline: one ticket written by the /plan skill, built without a feature doc or a test ledger.
+# Started by `workboy queue run --repo ~/Projects/pharmacy-management-system --map <feature folder>`, which sets these
+# run variables:
+#   {ticket} the ticket file (absolute when the map lives in the workboy data folder), {ticket_slug} its file name
+#   without .md, {map} the map folder, {category} the ticket's category (routes the implement stage to a model).
+# By hand: workboy run start <slug> --pipeline ~/Projects/workboy/pipelines/pms-ticket.toml --spec <ticket.md>
+#   --var ticket=<ticket.md> --var category=<category> [--var map=<folder> --var ticket_slug=<name>]
+#
+# The tests the checks run are every test file under tests/ (ending in Test.php, outside tests/e2e) this run added
+# or changed since its base commit, so there is no {suite_dir}. No test file means the checks fail and fix-checks
+# writes them. Test databases: the pms profile gives the run its own (rx_run_<slug>...) and `tool test` refuses to
+# run when the worktree's .env files name any other.
+#
+# Money, auth, migration or sync work: move the building stages to Opus for that run with
+#   --set implement.category=money-logic --set fix-checks.model=opus --set fix-review.model=opus
+# (a ticket whose category is already money-logic, auth-permissions, migration or concurrency-sync gets Opus for
+# implement by itself).
+#
+# Flow: implement (tests, then code) -> checks (<-> fix-checks) -> review-sweep -> review-map -> review
+#       review FINDINGS -> fix-review -> checks-2 (<-> fix-checks-2) -> review again (at most 2 fix rounds) -> publish
+# The queue closes the ticket itself when the map lives outside the repo (the workboy data folder), so there is no
+# resolve stage; a map inside the repo would need one.
+
+name = "pms-ticket"
+cleanup = true            # after a successful push the worktree, container and the run's databases are removed
+budget_usd = 30           # the run parks before the next stage once the total passes this
+manager_fallback = "owner"
+# Agent and shell stages have no wall-clock limit: the engine kills and relaunches a step whose log stops growing
+# (20 minutes, or 90 while it runs a child process such as a test) and parks a writing visit that changes nothing in
+# 4 hours. Add `timeout_s = <seconds>` to a stage (or `--set <stage>.timeout_s=`) to give it a hard limit again.
+slim_start = true         # workers start without the owner's memory index, personal CLAUDE.md and spare tools; `--set slim_start=false` for one run
+
+# 1. The tests the ticket's acceptance criteria name, then the code until they pass.
+[[stage]]
+id = "implement"
+kind = "agent"
+adapter = "claude"
+category = "{category}"
+escalate = "opus"
+split = true              # the lead may split a big stage into packages of fresh agents (README: Split stages)
+prompt = "prompts/pms/implement-ticket.md"
+skills = ["feature-development", "test-writing"]
+context = ["{ticket}", "@rules", "docs/rules/index.md", "docs/rules/general.md"]
+budget_usd = 15
+
+# 2. Pint, the test files this run added or changed, PHPStan on the changed files. No model.
+[[stage]]
+id = "checks"
+kind = "shell"
+host = true
+tests = true
+cmd = "{run}/bin/checks $(git diff --name-only --diff-filter=ACMR {base} -- 'tests/*Test.php' ':!tests/e2e/*')"
+report = "checks-latest.md"
+max_visits = 4
+on = { PASS = "review-sweep", FAIL = "fix-checks" }
+
+[[stage]]
+id = "fix-checks"
+kind = "agent"
+adapter = "claude"
+category = "bug-fix-known-cause"
+escalate = "opus"
+prompt = "prompts/pms/fix-checks-ticket.md"
+context = ["{reports}/checks-latest.md", "{ticket}", "docs/rules/general.md"]
+budget_usd = 6
+max_visits = 3
+on = { DONE = "checks" }
+
+# 3. Review preparation by a cheap model, then the review on the real diff.
+[[stage]]
+id = "review-sweep"
+kind = "agent"
+adapter = "claude"
+model = "haiku"
+prompt = "prompts/pms/review-sweep.md"
+context = ["@rules"]
+budget_usd = 1
+on = { PASS = "review-map", FINDINGS = "review-map" }   # a cheap model sometimes adds a verdict line; it changes nothing
+
+[[stage]]
+id = "review-map"
+kind = "agent"
+adapter = "claude"
+model = "haiku"
+prompt = "prompts/pms/review-map.md"
+budget_usd = 1
+on = { PASS = "review", FINDINGS = "review" }
+
+[[stage]]
+id = "review"
+kind = "agent"
+adapter = "claude"
+category = "pr-review"
+split = true              # the lead splits a big diff into chunks; its check merges the findings into one review
+prompt = "prompts/pms/review-ticket.md"
+skills = ["rx-code-review"]
+context = ["{ticket}", "{reports}/review-sweep-1.md", "{reports}/review-map-1.md", "@rules",
+           "{decisions}", "?{latest:review}", "?{latest:fix-review}"]
+evidence_for = "implement"
+budget_usd = 8
+max_visits = 3
+on = { PASS = "publish", FINDINGS = "fix-review" }
+
+# 4. Fix the findings, check again, review again. Two fix rounds at most, then the run parks.
+[[stage]]
+id = "fix-review"
+kind = "agent"
+adapter = "claude"
+category = "bug-fix-known-cause"
+escalate = "opus"
+prompt = "prompts/pms/fix-review-ticket.md"
+context = ["{latest:review}", "{ticket}", "docs/rules/general.md"]
+budget_usd = 6
+max_visits = 2
+on = { DONE = "checks-2" }
+
+[[stage]]
+id = "checks-2"
+kind = "shell"
+host = true
+tests = true
+cmd = "{run}/bin/checks $(git diff --name-only --diff-filter=ACMR {base} -- 'tests/*Test.php' ':!tests/e2e/*')"
+report = "checks-latest.md"
+max_visits = 5
+on = { PASS = "review", FAIL = "fix-checks-2" }
+
+[[stage]]
+id = "fix-checks-2"
+kind = "agent"
+adapter = "claude"
+category = "bug-fix-known-cause"
+escalate = "opus"
+prompt = "prompts/pms/fix-checks-ticket.md"
+context = ["{reports}/checks-latest.md", "{ticket}", "docs/rules/general.md"]
+budget_usd = 6
+max_visits = 3
+on = { DONE = "checks-2" }
+
+# 5. Push the run's branch and remove the worktree. Skipped with --no-push. Never lands on main: PMS work goes
+# through a pull request.
+[[stage]]
+id = "publish"
+kind = "publish"

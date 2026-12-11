@@ -107,6 +107,28 @@ A **profile** is a file in `profiles/` that holds everything repo-specific: how 
 
 `--profile` on the top level goes before the command group: `workboy --profile scratch worktree new try-1`.
 
+### Pipelines that come with workboy
+
+A **pipeline** is a TOML file listing a run's stages in order (`pipelines/`). Two are for PMS; both push the run's branch at the end (never to `main`: PMS work goes through a pull request), then remove the worktree, container and the run's databases. Both keep `slim_start` (agents start without your memory index and personal CLAUDE.md), a budget per stage and for the whole run, and the test-database safety of the `pms` profile. For money, auth, migration or sync work, move the building stages to Opus for that run: `--set implement.category=money-logic --set fix-checks.model=opus --set fix-review.model=opus`.
+
+**`pms-feature.toml`: a whole feature with an approved feature doc and test ledger.** The **test ledger** is the list of behaviours, one ID per test, that the feature doc's tests must cover. Start it by hand with `run start --spec <feature doc> <ledger>`; it reads the suite folder and group from the ledger's header. Stages in order:
+
+1. `harvest`: asks, once and up front, what the builder would otherwise ask.
+2. `write-tests`: writes the failing test suite, one test per ledger ID.
+3. `implement`: builds until the suite passes.
+4. `checks`: Pint, the feature's suite, PHPStan on the changed files (no model). On failure `fix-checks` fixes and the checks run again.
+5. `review-sweep` and `review-map`: a cheap model lists rule candidates and maps the change.
+6. `review`: the review on the real diff. Findings go to `fix-review`, then `checks-2` (with `fix-checks-2`), then review again; two fix rounds at most.
+7. `publish`: pushes the branch.
+
+**`pms-ticket.toml`: one ticket written by `/plan`, no feature doc or ledger.** This is the pipeline `workboy queue` uses for PMS (set in `data/repos/pharmacy-management-system.toml`). The ticket is the whole spec, and its "Done when" lines are what the review judges. Stages in order:
+
+1. `implement`: writes the tests the ticket's acceptance criteria name, then the code until they pass. Its model comes from the ticket's `category`.
+2. `checks`: Pint, every test file under `tests/` this run added or changed, PHPStan on the changed files (no model). No test file counts as a failure. On failure `fix-checks` fixes and the checks run again.
+3. `review-sweep` and `review-map`: as above.
+4. `review`: the review against the ticket. Findings go to `fix-review`, then `checks-2` (with `fix-checks-2`), then review again; two fix rounds at most.
+5. `publish`: pushes the branch. The queue marks the ticket closed itself, because the ticket lives in the data folder, outside the repo. Nothing lands on `main`, so the next ticket starts from `origin/main` without this one's work until its pull request is merged; queue tickets that build on each other one at a time (`--max 1`).
+
 ### `models.toml`: which model does what
 
 - `[category.<name>]`: the model for each kind of task (the category names come from `~/.config/offload/categories.json`). Money, auth, migrations, concurrency, PR review and design decisions use Opus; code locating and log reading use Haiku; the rest Sonnet. A pipeline stage names a category, or a `model` directly.
