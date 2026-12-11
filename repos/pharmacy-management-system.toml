@@ -1,5 +1,6 @@
 # workboy settings for PMS (rx-backend, ~/Projects/pharmacy-management-system). Kept here, in the private data
 # folder, so the team repo carries no workboy file. See the README section "Where a repo's settings live".
+repo = "/home/mustafa/Projects/pharmacy-management-system"   # the main checkout this file is for (two repos may share a folder name)
 profile = "pms"
 pipeline = "~/Projects/workboy/pipelines/pms-ticket.toml"   # one /plan ticket per run; pms-feature.toml needs --pipeline
 commit_trailers = ["Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"]   # used only by a publish stage with mode = "land"
