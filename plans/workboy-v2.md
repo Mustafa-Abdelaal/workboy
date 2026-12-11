@@ -1,8 +1,8 @@
 # workboy v2: the plan
 
 > **Read this first.** The agreed plan (2026-12-10) for turning workboy into the owner's one tool for building, reviewing and tracking work.
-> **State:** steps 1 to 3 are done (writing rules, the folder move, every run reporting into `data/runs/`); the build order below has a status column.
-> **Next step:** step 4, `workboy review`: part 1 (the script setup, steps 1 to 9 below) and part 2 (the agent stages that write CHANGES.md, REVIEW-<date>.md and RECORD.md, in `review_stages.py`) are built; next is part 3, posting approved findings and recording the owner's verdicts.
+> **State:** every step in the build order is built (2026-12-11); the guide to every command is the tool's `README.md`.
+> **Next step:** use it on real work; ideas for later are at the bottom.
 
 ## What workboy becomes
 
