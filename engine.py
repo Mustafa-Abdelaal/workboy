@@ -2052,7 +2052,9 @@ def cmd_start(args, profile):
     if not args.pipeline:
         cfg = fm.repo_config(main_dir)
         if not cfg or not cfg["pipeline"]:
-            raise fm.WorkboyError("give --pipeline, or set `pipeline` in the repo's .workboy.toml")
+            import repoconfig
+            raise fm.WorkboyError("give --pipeline, or set `pipeline` in the repo's settings file ("
+                                  + (cfg["path"] if cfg else repoconfig.places(main_dir)) + ")")
         args.pipeline = cfg["pipeline"]
     pipe = load_pipeline(args.pipeline, getattr(args, "set", None), main_dir)
     if getattr(args, "no_push", False):

@@ -49,7 +49,7 @@ def profile_names():
 
 
 def repo_config(repo_dir):
-    """The repo's .workboy.toml as a validated dict, or None when it has none."""
+    """The repo's settings (data/repos/<name>.toml, else .workboy.toml; repoconfig.where) as a validated dict, or None."""
     try:
         return repoconfig.load(repo_dir)
     except repoconfig.ConfigError as e:
@@ -57,7 +57,7 @@ def repo_config(repo_dir):
 
 
 def pick_profile(explicit, repo=None):
-    """Profile name: an explicit --profile, else `profile` of the repo's .workboy.toml, else "pms"."""
+    """Profile name: an explicit --profile, else `profile` of the repo's settings file, else "pms"."""
     if explicit:
         return explicit
     p = subprocess.run(["git", "-C", os.path.abspath(repo or os.getcwd()), "rev-parse", "--path-format=absolute",
@@ -816,10 +816,21 @@ def cmd_worktrees_clean(args, profile):
     return worktrees.cmd_clean(args, profile)
 
 
+def cmd_config_where(args, profile):
+    """Print the settings file in effect for the repo, or "none" with the two places it may live."""
+    repo = os.path.abspath(args.repo or os.getcwd())
+    path = repoconfig.where(repo)
+    if path:
+        print(path)
+    else:
+        print(f"none (looked for {repoconfig.places(repo)})")
+    return 0
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="workboy")
     ap.add_argument("--profile", default=None, choices=profile_names(),
-                    help="profile (default: `profile` in the repo's .workboy.toml, else pms)")
+                    help="profile (default: `profile` in the repo's settings, data/repos/<name>.toml or .workboy.toml, else pms)")
     sub = ap.add_subparsers(dest="group", required=True)
     wt = sub.add_parser("worktree").add_subparsers(dest="cmd", required=True)
 
@@ -856,7 +867,7 @@ def build_parser():
     rn = sub.add_parser("run", help="pipeline runs").add_subparsers(dest="cmd", required=True)
     s = rn.add_parser("start")
     s.add_argument("slug")
-    s.add_argument("--pipeline", help="pipeline file (default: `pipeline` in the repo's .workboy.toml)")
+    s.add_argument("--pipeline", help="pipeline file (default: `pipeline` in the repo's settings file)")
     s.add_argument("--spec", nargs="+", required=True)
     s.add_argument("--answers", choices=["owner", "judgement", "manager"], default="owner")
     s.add_argument("--no-push", action="store_true",
@@ -912,6 +923,12 @@ def build_parser():
     qr.add_argument("--dry-run", action="store_true", help="list what would run, start nothing")
     qr.add_argument("--detach", action="store_true", help="run in the background and print the log path")
     qr.set_defaults(fn=cmd_queue_run)
+
+    cf = sub.add_parser("config", help="the repo's workboy settings").add_subparsers(dest="cmd", required=True)
+    cw = cf.add_parser("where", help="print which settings file is in effect (data/repos/<name>.toml, else "
+                       ".workboy.toml), or none")
+    cw.add_argument("--repo")
+    cw.set_defaults(fn=cmd_config_where)
 
     wk = sub.add_parser("worktrees", help="the list of every git worktree on this machine (data/worktrees.md)"
                         ).add_subparsers(dest="cmd", required=True)

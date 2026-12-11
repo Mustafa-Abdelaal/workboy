@@ -1,6 +1,7 @@
 """Profile for repos whose own scripts are the command interface (no containers, no databases).
 
-Everything repo-specific comes from `.workboy.toml` in the repo root: `tools` (name -> command), `env`, `allow`,
+Everything repo-specific comes from the repo's settings file (data/repos/<name>.toml, else `.workboy.toml` in the
+repo root): `tools` (name -> command), `env`, `allow`,
 `test_lock_tools`. The worktree is a sibling folder `<repo>-run-<slug>` on branch `run/<slug>`, based on origin/main.
 """
 
@@ -131,7 +132,8 @@ def tool(fm, rec, name, args):
     cfg = config(fm, rec)
     if name not in cfg["tools"]:
         known = ", ".join(cfg["tools"]) or "none"
-        print(f"workboy tool: this repo has no tool '{name}' (.workboy.toml defines: {known})", file=sys.stderr)
+        import repoconfig
+        print(f"workboy tool: this repo has no tool '{name}' ({repoconfig.label(cfg)} defines: {known})", file=sys.stderr)
         return 2
     if rec.get("status") == "closed":
         raise fm.WorkboyError(f"run '{rec['slug']}' is closed")

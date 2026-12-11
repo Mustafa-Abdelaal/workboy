@@ -12,6 +12,7 @@ You give workboy a piece of work, and it does it in a fresh copy of the repo. A 
 |---|---|
 | `run` | Build one piece of work through a **pipeline** (a list of stages) in a fresh worktree |
 | `queue` | Build a whole feature's tickets one after the other, unattended |
+| `config` | Show which settings file a repo uses |
 | `worktree` | Make, check, list and remove the worktree of one run by hand |
 | `tool` | The safe commands an agent may run inside a run (tests, style, static analysis) |
 | `worktrees` | The list of every worktree on the machine, and cleaning up the old ones |
@@ -42,14 +43,25 @@ There is also `python3 rulemap.py`, a helper that shows which rule files an agen
 
 Most commands work on the repo you are standing in: run them from the repo's folder (or one of its worktrees), or pass `--repo <path>`. Running `workboy run start` from `~/Projects/workboy` without `--repo` would start a run on workboy itself. The review commands that take a review key (`run`, `resume`, `verdicts`, `post`) find the repo in the review's own files.
 
-### `.workboy.toml`: settings per repo
+### Where a repo's settings live
 
-An optional file in the repo's root. Every key is optional; an unknown key or a wrong type stops the command with a list of what is wrong (checked by `repoconfig.py`).
+A repo's workboy settings are one small TOML file. workboy looks in two places and uses the first it finds:
+
+1. **The data folder: `~/Projects/workboy/data/repos/<name>.toml`**, where `<name>` is the folder name of the repo's main checkout (`pharmacy-management-system.toml` for `~/Projects/pharmacy-management-system`). A worktree of the repo finds the same file, because workboy maps it back to the main checkout first.
+2. **The repo itself: `.workboy.toml`** in the repo's root.
+
+Why the data folder comes first: team repos such as PMS should carry no workboy files at all, since teammates don't use workboy, and your settings stay private in your own data repo. A repo that is yours alone (isupply-mail) can keep `.workboy.toml` next to its code. If both files exist, workboy uses the data-folder file and prints one warning naming both.
+
+`workboy config where [--repo <path>]` prints the file in effect, or `none` with the two places it looked.
+
+### The settings file: every key
+
+Both places take the same keys. Every key is optional; an unknown key or a wrong type stops the command with a list of what is wrong and the path of the file (checked by `repoconfig.py`).
 
 | Key | What it sets |
 |---|---|
 | `profile` | Which profile the repo uses (see below) |
-| `pipeline` | The pipeline file `run start` and `queue run` use, relative to the repo or absolute |
+| `pipeline` | The pipeline file `run start` and `queue run` use, relative to the repo or absolute (`~` works; use it in a data-folder file) |
 | `[tools]` | Tool name to shell command, for example `check = "scripts/check"` |
 | `[env]` | Environment variables for tools and shell stages; a leading `~` is expanded |
 | `allow` | Extra permission rules for agents, for example `"Bash(cargo check*)"` |
@@ -87,11 +99,11 @@ CARGO_TARGET_DIR = "~/.cache/workboy/isupply-mail/target"
 
 ### Profiles
 
-A **profile** is a file in `profiles/` that holds everything repo-specific: how a worktree is made and removed, and which tools exist. workboy picks one in this order: `--profile` on the command line, then `profile` in `.workboy.toml`, then `pms`.
+A **profile** is a file in `profiles/` that holds everything repo-specific: how a worktree is made and removed, and which tools exist. workboy picks one in this order: `--profile` on the command line, then `profile` in the repo's settings file, then `pms`.
 
 - **`pms`**: the Laravel pharmacy system (rx-backend). Each run gets a worktree at `~/Projects/pms-run-<slug>`, its own php container on the shared Docker network, and its own databases named `rx_run_<slug>...`. Tools: `test`, `pint`, `phpstan`, `artisan`, `checks`. Never edit it for another repo.
 - **`scratch`**: plain git, no containers or databases. The tests use it. Tools: `test`, `checks`.
-- **`scripts`**: for repos whose own `scripts/` folder is the interface. The worktree is a sibling folder `<repo>-run-<slug>`; the tools come from `[tools]` in `.workboy.toml`.
+- **`scripts`**: for repos whose own `scripts/` folder is the interface. The worktree is a sibling folder `<repo>-run-<slug>`; the tools come from `[tools]` in the repo's settings file.
 
 `--profile` on the top level goes before the command group: `workboy --profile scratch worktree new try-1`.
 
@@ -110,6 +122,7 @@ A **profile** is a file in `profiles/` that holds everything repo-specific: how 
 |---|---|
 | `backlog/BACKLOG.md` | Every open piece of work across all projects |
 | `timeline/` | The plan for each limit week, `week-ending-<reset date>.md` |
+| `repos/<name>.toml` | Settings per repo, for repos that should carry no workboy file (see "Where a repo's settings live") |
 | `plans/` | Plans; `plans/<repo>/<feature>/tickets/` holds tickets for `workboy queue` |
 | `parked/` | One note per paused piece of work, from `/park`, the queue or a parked review |
 | `reviews/<key>/` | Everything one PR review writes (see "Files a review writes") |
@@ -134,7 +147,7 @@ A **run** builds one piece of work: it makes a worktree, then walks the pipeline
     workboy run start <slug> --spec <file> [<file> ...] [options]
 
 - `--spec <file> ...` (required): the spec files the agents work from, copied into the run.
-- `--pipeline <file>`: the pipeline. Default: `pipeline` in `.workboy.toml`; without either, it stops.
+- `--pipeline <file>`: the pipeline. Default: `pipeline` in the repo's settings file; without either, it stops.
 - `--answers owner|judgement|manager`: who answers an agent's question. `owner` (default) waits for you; `judgement` tells the agent once to decide itself and note it in `decisions.md`; `manager` asks an Opus manager agent, which falls back to you (or to judgement) when it has no basis.
 - `--no-push`: drop the publish stage; nothing is pushed and the worktree stays.
 - `--no-evidence`: record no model evidence for this run (for trial runs).
@@ -165,6 +178,10 @@ Example: `workboy run start eta-stmt --spec ~/specs/eta-statement.md --answers j
 
 All of them accept `--repo <path>`.
 
+### A repo's settings: `workboy config`
+
+**`config where [--repo <path>]`** prints the settings file workboy uses for the repo (see "Where a repo's settings live"), or `none` and the two places it looked. Example: `workboy config where --repo ~/Projects/pharmacy-management-system`
+
 ### The queue: `workboy queue`
 
 The queue builds a feature's tickets one by one. A **ticket** is a Markdown file in `<map>/tickets/`, written by the `/plan` skill (see "Planning and building a feature"). The **map folder** is the feature's folder that holds `tickets/`.
@@ -187,7 +204,7 @@ The queue builds a feature's tickets one by one. A **ticket** is a Markdown file
 
 Example: `workboy queue run --repo ~/Projects/isupply-mail --map ~/Projects/workboy/data/plans/isupply-mail/wayfinder --max 1`
 
-The repo needs a `.workboy.toml`. One queue per repo at a time. A ticket that parks, fails or waits ends the queue and writes a note in `data/parked/` saying where it stopped and the command that resumes it.
+The repo needs a settings file (`data/repos/<name>.toml` or `.workboy.toml`) with at least `pipeline`. One queue per repo at a time. A ticket that parks, fails or waits ends the queue and writes a note in `data/parked/` saying where it stopped and the command that resumes it.
 
 ### One run's worktree: `workboy worktree`
 
@@ -338,7 +355,7 @@ All in `data/reviews/<key>/`.
 
 Each agent gets only the rule files for the folders it works in. A repo gives the list in one of two ways.
 
-**1. A `[rules]` table in `.workboy.toml`:**
+**1. A `[rules]` table in the repo's settings file:**
 
 ```toml
 [rules]
@@ -387,8 +404,9 @@ Short notes on what a run does on its own; the details are in `engine.py` and th
 
 - **`the Azure CLI is not signed in to Azure DevOps`**: run `az login` (or `az devops login` with a personal access token), then run the command again.
 - **`the GitHub CLI is not signed in`**: run `gh auth login`.
-- **`give --pipeline, or set pipeline in the repo's .workboy.toml`**: `run start` doesn't know which pipeline to run. Pass `--pipeline ~/Projects/workboy/pipelines/pms-feature.toml` (a relative path is read from the folder you are in) or add the key.
-- **`<path> has no .workboy.toml`** from `queue run`: the queue only runs repos that have one; add it with at least `pipeline`.
+- **`give --pipeline, or set pipeline in the repo's settings file (...)`**: `run start` doesn't know which pipeline to run. Pass `--pipeline ~/Projects/workboy/pipelines/pms-feature.toml` (a relative path is read from the folder you are in) or add the key.
+- **`<path> has no workboy settings; add <data>/repos/<name>.toml or <path>/.workboy.toml`** from `queue run`: the queue only runs repos with a settings file; add one (the data-folder one for team repos) with at least `pipeline`.
+- **`warning: two settings files for this repo; using A and ignoring B`**: the repo has both; delete the one you don't want.
 - **`<path> is not inside a git repository`**: you ran the command outside the repo. `cd` into it or pass `--repo`.
 - **`review <key> is already set up (parked); resume it with ...`**: the review exists; run the `workboy review resume` command it prints.
 - **`the review's test database could not be confirmed safe`**: a `.env` file names a database that isn't the run's own, or your main `.env` is unreadable (for example owned by root after a Sail run). Fix the file; nothing ran.

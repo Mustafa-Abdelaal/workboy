@@ -346,7 +346,7 @@ def entry_block(setup):
 
 
 def review_skill(setup):
-    """The repo's own review skill, if it has one: `.workboy.toml [review].skill`, else a known path."""
+    """The repo's own review skill, if it has one: the settings file's [review].skill (data/repos/<name>.toml or .workboy.toml), else a known path."""
     wt = setup["worktree"]["path"]
     import workboy as fm
     cfg = (fm.repo_config(setup["repo"]["path"]) or {}).get("review") or {}
@@ -882,7 +882,7 @@ def review_slices(run, slices, changes_md, record, candidates):
 # ---------------------------------------------------------------- stage 5: the deep check
 
 def deep_words(setup):
-    """{kind: [compiled regex]}: changed lines matching one send their hunk to the deep check. From .workboy.toml
+    """{kind: [compiled regex]}: changed lines matching one send their hunk to the deep check. From the settings file
     [review].deep_words, else the profile's REVIEW_DEEP_WORDS, else DEEP_WORDS."""
     table = review_cfg(setup).get("deep_words") or profile_attr(setup, "REVIEW_DEEP_WORDS") or DEEP_WORDS
     out = {}
@@ -899,7 +899,7 @@ def review_cfg(setup):
     import workboy as fm
     try:
         return (fm.repo_config((setup.get("repo") or {}).get("path")) or {}).get("review") or {}
-    except Exception:   # a broken .workboy.toml was reported by the setup; the defaults do here
+    except Exception:   # a broken settings file was reported by the setup; the defaults do here
         return {}
 
 

@@ -32,6 +32,7 @@ import time
 import argparse
 
 import engine
+import repoconfig
 import runstatus
 import tooling
 import workboy as fm
@@ -427,7 +428,7 @@ def run_queue(repo, map_dir, max_runs=None, budget_usd=None, dry=False, answers=
     map_dir = os.path.abspath(os.path.join(main_dir, map_dir))
     cfg = fm.repo_config(main_dir)
     if not cfg:
-        raise QueueError(f"{main_dir} has no .workboy.toml")
+        raise QueueError(f"{main_dir} has no workboy settings; add {repoconfig.places(main_dir)}")
     if dry:
         return dry_run(main_dir, map_dir, load_tickets(map_dir), max_runs, say)
     lock = take_lock(main_dir)

@@ -1,8 +1,15 @@
-"""Per-repo settings: `.workboy.toml` in the repo root. Pure parsing, no side effects.
+"""Per-repo settings. Pure parsing; the only side effect is one warning when a repo has two settings files.
+
+Two places, the first that exists wins:
+  1. <data dir>/repos/<name>.toml, where <name> is the folder name of the repo's main checkout (a worktree maps to its
+     main checkout). Lets a team repo carry no workboy file at all. The data dir is runstatus.data_dir().
+  2. `.workboy.toml` in the repo root (the folder passed in).
+When both exist the data-folder file is used and a warning names both.
 
 Keys (all optional):
   profile            name of a file in profiles/ (without .py)
-  pipeline           pipeline file, relative to the repo or absolute (used when `run start` gets no --pipeline)
+  pipeline           pipeline file, relative to the repo or absolute, a leading ~ expanded (used when `run start` gets
+                     no --pipeline); in a data-folder file give it absolute or with ~
   tools              table: tool name -> shell command run in the worktree
   env                table: environment variables for tools and shell stages (a leading ~ is expanded)
   allow              extra Claude permission rules for workers, e.g. "Bash(cargo check*)"
@@ -20,9 +27,12 @@ Keys (all optional):
 
 import os
 import re
+import subprocess
+import sys
 import tomllib
 
 FILENAME = ".workboy.toml"
+REPOS_DIR = "repos"           # <data dir>/repos/<main checkout folder name>.toml
 KEYS = ("profile", "pipeline", "tools", "env", "allow", "commit_trailers", "test_lock_tools", "land_push", "worker_hooks",
         "review", "rules")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -90,7 +100,7 @@ def _review(rv, errs):
 RULES_KEYS = ("index", "always", "paths", "words")
 
 
-def _rules(rc, errs):
+def _rules(rc, errs, name=FILENAME):
     """The [rules] table: index (a path), always (a list of rule files), paths and words (tables of rule file = string
     list). Returns the table with a "warnings" list (unknown keys); wrong types are errors."""
     out = {"warnings": []}
@@ -99,7 +109,7 @@ def _rules(rc, errs):
         return out
     for k in rc:
         if k not in RULES_KEYS:
-            out["warnings"].append(f"{FILENAME} rules: unknown key '{k}' ignored (known: {', '.join(RULES_KEYS)})")
+            out["warnings"].append(f"{name} rules: unknown key '{k}' ignored (known: {', '.join(RULES_KEYS)})")
     if "index" in rc:
         ix = rc["index"]
         if not isinstance(ix, str) or not ix.strip() or os.path.isabs(ix) or ".." in ix.split("/"):
@@ -126,10 +136,61 @@ def empty(repo_dir=None):
             "review": {}, "rules": None}
 
 
+def main_checkout(repo_dir):
+    """The main checkout of the repo that holds `repo_dir` (a worktree maps to it); `repo_dir` itself outside git."""
+    start = os.path.abspath(repo_dir or os.getcwd())
+    try:
+        p = subprocess.run(["git", "-C", start, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                           text=True, capture_output=True)
+    except OSError:
+        return start
+    if p.returncode != 0 or not p.stdout.strip():
+        return start
+    common = os.path.abspath(p.stdout.strip())
+    return os.path.dirname(common)   # <main>/.git -> <main>, as workboy.resolve_repo does
+
+
+def data_path(repo_dir):
+    """<data dir>/repos/<folder name of the main checkout>.toml (it may not exist)."""
+    import runstatus
+    return os.path.join(runstatus.data_dir(), REPOS_DIR, os.path.basename(main_checkout(repo_dir)) + ".toml")
+
+
+def repo_path(repo_dir):
+    return os.path.join(os.path.abspath(repo_dir or os.getcwd()), FILENAME)
+
+
+_WARNED = set()
+
+
+def where(repo_dir, warn=True):
+    """The settings file in effect for the repo at `repo_dir`, or None. The data-folder file wins over the repo's
+    .workboy.toml; with both, one warning per process names both."""
+    data, local = data_path(repo_dir), repo_path(repo_dir)
+    if os.path.isfile(data):
+        if warn and os.path.isfile(local) and (data, local) not in _WARNED:
+            _WARNED.add((data, local))
+            print(f"workboy: warning: two settings files for this repo; using {data} and ignoring {local}",
+                  file=sys.stderr)
+        return data
+    return local if os.path.isfile(local) else None
+
+
+def places(repo_dir):
+    """Both places a repo's settings may live, for messages: 'A or B'."""
+    return f"{data_path(repo_dir)} or {repo_path(repo_dir)}"
+
+
+def label(cfg):
+    """How messages name the file a config came from: `.workboy.toml` for the repo file, else its full path."""
+    path = (cfg or {}).get("path")
+    return FILENAME if not path or os.path.basename(path) == FILENAME else path
+
+
 def load(repo_dir):
-    """The validated config of the repo at `repo_dir`, or None when it has no .workboy.toml."""
-    path = os.path.join(repo_dir, FILENAME)
-    if not os.path.isfile(path):
+    """The validated config of the repo at `repo_dir` (from `where`), or None when it has no settings file."""
+    path = where(repo_dir)
+    if path is None:
         return None
     try:
         with open(path, "rb") as f:
@@ -189,7 +250,7 @@ def load(repo_dir):
     if "review" in raw:
         cfg["review"] = _review(raw["review"], errs)
     if "rules" in raw:
-        cfg["rules"] = _rules(raw["rules"], errs)
+        cfg["rules"] = _rules(raw["rules"], errs, label(cfg))
     if errs:
         raise ConfigError(f"{path}:\n  - " + "\n  - ".join(errs))
     return cfg

@@ -3,7 +3,7 @@ reviews code in a repo.
 
 A repo's rule list comes from, in this order:
 
-1. `.workboy.toml` [rules]:
+1. [rules] in the repo's settings file (data/repos/<name>.toml, else `.workboy.toml`; repoconfig.where):
 
        [rules]
        index = "docs/rules/index.md"        # optional: also read this markdown rules index (format below)
@@ -194,7 +194,7 @@ def _read_index(repo_dir, index_rel):
 
 def load(repo_dir):
     """The repo's rule list: {"source", "rules": [{file, always, globs, exclude, new, words}], "warnings"}, or None
-    when the repo has none. A broken .workboy.toml counts as no list (the warning is lost; `rulemap.py` shows it)."""
+    when the repo has none. A broken settings file counts as no list (the warning is lost; `rulemap.py` shows it)."""
     try:
         cfg = repoconfig.load(repo_dir) or {}
     except repoconfig.ConfigError:
@@ -202,7 +202,8 @@ def load(repo_dir):
     rc = cfg.get("rules")
     if rc:
         rules, warnings = [], list(rc.get("warnings") or [])
-        source = repoconfig.FILENAME + " [rules]"
+        name = repoconfig.label(cfg)
+        source = name + " [rules]"
         if rc.get("index"):
             got, w = _read_index(repo_dir, rc["index"])
             warnings += w
@@ -215,14 +216,14 @@ def load(repo_dir):
             _merge(rules, r)
         for f, toks in (rc.get("paths") or {}).items():
             r = _new_rule(os.path.normpath(f))
-            add_tokens(r, toks, warnings, f"{repoconfig.FILENAME} rules.paths")
+            add_tokens(r, toks, warnings, f"{name} rules.paths")
             _merge(rules, r)
         for f, words in (rc.get("words") or {}).items():
             r = _new_rule(os.path.normpath(f))
             r["words"] = list(words)
             _merge(rules, r)
         if not rules:
-            print(f"warning: {repoconfig.FILENAME} [rules] in {repo_dir} gives no rule files ("
+            print(f"warning: {name} [rules] for {repo_dir} gives no rule files ("
                   + ("; ".join(warnings) or "the table is empty") + "); the old rule matching is used", file=sys.stderr)
             return None
         return {"source": source, "rules": rules, "warnings": warnings}
@@ -350,7 +351,7 @@ def main(argv):
     repo, paths = argv[0], argv[1:]
     rl = load(repo)
     if rl is None:
-        print("no rule list (no [rules] in .workboy.toml, no rules index with a Paths column)")
+        print("no rule list (no [rules] in the repo's settings file, no rules index with a Paths column)")
         return 1
     print(f"rule list: {rl['source']}, {len(rl['rules'])} rule files")
     for w in check(repo, rl):

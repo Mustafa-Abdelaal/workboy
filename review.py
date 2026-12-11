@@ -27,6 +27,7 @@ import sys
 import time
 from urllib.parse import urlparse
 
+import repoconfig
 import rulemap
 import runstatus
 import workboy as fm
@@ -698,14 +699,15 @@ def kinds_of(path, table):
 
 
 def review_config(main_dir, profile):
-    """The kinds table, the rule keyword table and the rules index path, from .workboy.toml [review], else the profile,
+    """The kinds table, the rule keyword table and the rules index path, from the repo's settings file [review]
+    (data/repos/<name>.toml or .workboy.toml), else the profile,
     else the defaults here."""
     cfg = fm.repo_config(main_dir) or {}
     rv = cfg.get("review") or {}
     return {"kinds": rv.get("kinds") or getattr(profile, "REVIEW_KINDS", None) or DEFAULT_KINDS,
             "rule_keywords": rv.get("rule_keywords") or getattr(profile, "REVIEW_RULE_KEYWORDS", None) or DEFAULT_RULE_KEYWORDS,
             "rules_index": rv.get("rules_index") or getattr(profile, "REVIEW_RULES_INDEX", None) or DEFAULT_RULES_INDEX,
-            "source": ".workboy.toml" if rv.get("kinds") else ("profile" if getattr(profile, "REVIEW_KINDS", None) else "defaults")}
+            "source": repoconfig.label(cfg) if rv.get("kinds") else ("profile" if getattr(profile, "REVIEW_KINDS", None) else "defaults")}
 
 
 def changed_files(wt, target_ref):
