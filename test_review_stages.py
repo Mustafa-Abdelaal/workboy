@@ -423,7 +423,7 @@ class OffloadRating(unittest.TestCase):
         self.assertEqual(rs.offload_result(2, 0, 0), "partial")      # nobody ruled
 
     def test_rated_from_the_reviewers_rulings(self):
-        run = mock.Mock()
+        run = mock.Mock(replay=False)
         run.offload = {"id": "abc", "total": 3, "found": 2, "ids": ["S1", "S2"]}
         results = [{"sweep": [{"id": "S1", "ruling": "confirmed"}, {"id": "S2", "ruling": "rejected"}]}]
         with mock.patch.object(rs.subprocess, "run") as sp:
@@ -610,8 +610,13 @@ class WholeRun(Repo):
         setup, _ = self.go(flaky)
         review = self.read(setup["review"]["file"])
         self.assertIn("the reviewer of refunds flow gave no usable answer", review)
-        self.assertIn("**Result:** INCOMPLETE: the reviewer of refunds flow failed (not reviewed: "
-                      "app/Services/WalletService.php", review)
+        self.assertIn("**Result:** INCOMPLETE: the reviewer of refunds flow failed (2 file(s) not reviewed, listed in the "
+                      "summary)", review)
+        summary = review[review.index("## Summary"):review.index("## Findings")]
+        self.assertIn("**Not reviewed, because the reviewer of refunds flow failed:**\n\n- `app/Services/WalletService.php`\n"
+                      "- `app/Services/NewThing.php`", summary)
+        self.assertEqual(review.count("app/Services/NewThing.php`\n"), 1)        # the list is in the summary only
+        self.assertIn("| reviewer: refunds flow | sonnet | 0.10 | failed", review)
         self.assertNotIn("No findings: the reviewers found nothing", review)
         self.assertEqual(setup["status"], "reviewed-incomplete")
         self.assertIn("INCOMPLETE: the reviewer of refunds flow failed", self.read("RECORD.md"))
@@ -631,7 +636,10 @@ class WholeRun(Repo):
             return orig(prompt, *a)
         setup, _ = self.go(flaky)
         review = self.read(setup["review"]["file"])
-        self.assertIn("**Result:** INCOMPLETE: the deep check failed (not checked: app/Services/WalletService.php", review)
+        self.assertIn("**Result:** INCOMPLETE: the deep check failed (1 file(s) not checked, listed in the summary; its "
+                      "Critical and Major findings are not confirmed)", review)
+        self.assertIn("**Not checked, because the deep check failed:**\n\n- `app/Services/WalletService.php`\n", review)
+        self.assertIn("| deep check | opus | 0.10 | failed: no usable answer |", review)
         self.assertNotIn("Opus ran the deep check", review)
         self.assertIn("the Opus deep check failed", review)
         self.assertEqual(setup["status"], "reviewed-incomplete")
@@ -793,3 +801,165 @@ class Settle(WholeRun):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- long answers, unusable answers, --reparse
+
+FIXTURES = os.path.join(HERE, "fixtures", "review")
+
+
+def fixture(name):
+    with open(os.path.join(FIXTURES, name)) as f:
+        return f.read()
+
+
+def stream_log(path, text, cost, model):
+    """Append one `claude -p` run to a step log, as stream-json, the way claude_adapter writes it."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    events = [{"type": "system", "subtype": "init", "model": model, "session_id": "S"},
+              {"type": "assistant", "message": {"content": [{"type": "text", "text": "working"}]}},
+              {"type": "result", "subtype": "success", "is_error": False, "result": text, "total_cost_usd": cost,
+               "modelUsage": {model: {}}}]
+    with open(path, "a") as f:
+        f.write("\n--- claude -p ... ---\n" + "\n".join(json.dumps(e) for e in events) + "\n")
+
+
+class RealAnswers(unittest.TestCase):
+    """Trimmed copies of two answers from a real review (PR 17173) that were lost: the stream parser kept only the last
+    12,000 characters of an answer, so a long one lost its opening brace."""
+
+    def test_real_answers_parse_with_their_shape(self):
+        cmap = rs.extract_json(fixture("change-map-answer.txt"))
+        self.assertEqual(set(cmap), {"summary", "files", "routes", "unusual"})
+        self.assertTrue(cmap["files"][0]["path"])
+        deep = rs.extract_json(fixture("deep-check-answer.txt"))
+        self.assertEqual(set(deep), {"rulings", "findings", "corrections", "cleared", "not_verified"})
+        f = rs.normalise_finding(deep["findings"][0])
+        self.assertEqual(f["severity"], "Major")
+        self.assertEqual(rs.finding_problems(f), [])
+
+    def test_a_long_answer_survives_the_stream(self):
+        import claude_adapter as ca
+        deep = rs.extract_json(fixture("deep-check-answer.txt"))
+        deep["cleared"] = deep["cleared"] * 30                    # past the old 12,000-character cut, like the real one
+        text = "```json\n" + json.dumps(deep, indent=2) + "\n```"
+        self.assertGreater(len(text), 20000)
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "log")
+            stream_log(log, text, 1.63, "claude-opus-5-5")
+            r = ca.parse_stream(log)
+        self.assertEqual(r["text"], text)
+        self.assertEqual(rs.extract_json(r["text"])["findings"][0]["severity"], "Major")
+
+    def test_unusable_answers_still_fail(self):
+        whole = fixture("deep-check-answer.txt")
+        self.assertIsNone(rs.extract_json("I ran out of turns before I could finish the check."))
+        self.assertIsNone(rs.extract_json(whole[:len(whole) // 2]))          # cut off half way
+        self.assertIsNone(rs.extract_json(whole[len(whole) // 2:]))          # its start lost (the old bug)
+
+
+class Logged:
+    """A stubbed agent that also saves each answer in its step folder as `claude -p` would. Prompts starting with one
+    of `cut` hand the run only the end of the answer (the old parser bug); the log keeps it whole."""
+
+    def __init__(self, inner, cut=()):
+        self.inner, self.cut = inner, cut
+
+    def __call__(self, prompt, model, effort, step_dir, cwd, budget, timeout):
+        res = self.inner(prompt, model, effort, step_dir, cwd, budget, timeout)
+        stream_log(os.path.join(step_dir, "log"), res["text"], res["cost"], model)
+        if any(prompt.lstrip().startswith(c) for c in self.cut):
+            return dict(res, text=res["text"][-60:])
+        return res
+
+
+class Reparse(Repo):
+    """`review run --reparse`: every stage's answer read back from its saved log; no model is called."""
+    live_threads = None
+    fetch, go, read = WholeRun.fetch, WholeRun.go, WholeRun.read
+
+    def reparse(self):
+        def no_model(*a, **k):
+            raise AssertionError("a reparse called a model")
+        setup = rv.load_setup(self.key)
+        import argparse
+        with mock.patch.object(rs, "call_agent", side_effect=no_model) as agent, \
+                mock.patch.object(rs, "offload_sweep", side_effect=no_model) as off, \
+                mock.patch.object(rs, "fetch_threads", side_effect=no_model), \
+                mock.patch.object(rs.subprocess, "run", wraps=subprocess.run) as sp:
+            self.assertEqual(rs.cmd_run(argparse.Namespace(key=self.key, reparse=True, repo=None), None), 0)
+        agent.assert_not_called()
+        off.assert_not_called()
+        self.assertFalse([c for c in sp.call_args_list if c.args and c.args[0][:1] == ["offload"]])
+        return rv.load_setup(self.key)
+
+    def first_pass(self, cut=()):
+        setup, _ = self.go(Logged(Agents(self), cut))
+        dir_ = rv.review_dir(self.key)
+        offload = [{"file": "app/Services/WalletService.php", "line": 10, "rule": "TX3", "quote": "$balance = $balance - $amount;",
+                    "problem": "balance written without a lock"}]
+        write(os.path.join(dir_, "steps", "sweep-offload", "answer.txt"), "```json\n" + json.dumps(offload) + "\n```")
+        return setup
+
+    def test_lost_answers_come_back_without_a_model(self):
+        setup = self.first_pass(cut=("You are drafting", "You are the deep check"))
+        review = self.read(setup["review"]["file"])
+        self.assertIn("INCOMPLETE: the change map failed", review)
+        self.assertIn("| change map | haiku | 0.25 | failed: no usable answer |", review)
+        self.assertIn("| deep check | opus | 0.25 | failed: no usable answer |", review)
+        name, cost = setup["review"]["file"], setup["cost_usd"]
+
+        setup = self.reparse()
+        self.assertEqual(setup["review"]["file"], name)                  # the same review file, rewritten
+        self.assertEqual(sorted(os.listdir(rv.review_dir(self.key))).count(name), 1)
+        self.assertFalse(any(n.endswith("-2.md") for n in os.listdir(rv.review_dir(self.key))))
+        review = self.read(name)
+        self.assertNotIn("INCOMPLETE", review)
+        self.assertIn("### F1 · Critical · DB2 · Migration drops the refunds column default", review)   # the deep check's
+        self.assertIn("| change map | haiku | 0.25 | done |", review)
+        self.assertIn("| deep check | opus | 0.25 | done |", review)
+        self.assertIn("offload (saved answer)", review)
+        self.assertAlmostEqual(setup["cost_usd"], cost)                  # counted once, not twice
+        self.assertIn("| POST /api/refunds |", self.read("CHANGES.md"))
+        record = self.read("RECORD.md")
+        self.assertEqual(record.count(f"({name})"), 1)                  # the round is rebuilt, not added
+        self.assertNotIn("INCOMPLETE", record)
+        self.assertIn("| F1 | Critical | DB2 |", record)
+        self.assertEqual(setup["status"], "reviewed")
+
+    def test_a_stage_with_no_saved_log_stays_failed(self):
+        self.first_pass()
+        shutil.rmtree(os.path.join(rv.review_dir(self.key), "steps", "planner"))
+        setup = self.reparse()
+        review = self.read(setup["review"]["file"])
+        self.assertIn("no saved answer for the planner", review)
+        self.assertIn("| planner | sonnet | 0.00 | failed: no saved answer |", review)
+        self.assertIn("INCOMPLETE: the planner failed", review)
+
+    def test_an_older_pass_without_a_record_copy(self):
+        self.first_pass()
+        os.remove(os.path.join(rv.review_dir(self.key), "steps", rs.RECORD_BEFORE))   # a pass from before the copy
+        self.reparse()
+        self.assertEqual(self.read("RECORD.md").count("| 20"), 1)          # still one round
+
+    def test_refused_when_the_record_has_earlier_rounds_and_no_copy(self):
+        self.first_pass()
+        self.go(Logged(Agents(self)))                                     # a second round
+        os.remove(os.path.join(rv.review_dir(self.key), "steps", rs.RECORD_BEFORE))
+        with self.assertRaises(rs.StageError):
+            self.reparse()
+
+    def test_unchecked_files_listed_once(self):
+        agents = Agents(self)
+
+        def junk_deep(prompt, *a):
+            if prompt.lstrip().startswith("You are the deep check"):
+                return {"text": "I could not finish.", "cost": 0.1, "error": False, "model": "opus"}
+            return agents(prompt, *a)
+        places = [{"file": "app/Services/WalletService.php", "start": n, "end": n, "kinds": ["money"]} for n in (3, 10, 15)]
+        with mock.patch.object(rs, "deep_places", return_value=places):
+            setup, _ = self.go(junk_deep)
+        review = self.read(setup["review"]["file"])
+        self.assertIn("the deep check failed (1 file(s) not checked, listed in the summary;", review)
+        self.assertEqual(review.count("- `app/Services/WalletService.php`"), 1)
+        self.assertEqual(setup["review"]["unread"][0]["files"], ["app/Services/WalletService.php"])

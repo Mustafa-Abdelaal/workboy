@@ -334,11 +334,14 @@ def parse_stream(path, offset=0):
         elif e.get("type") == "result":
             result = e
     r = result or {}
-    text = r.get("result") or "\n".join(other[-40:])
+    # The model's final answer is kept whole: a review stage's JSON answer can run past 15,000 characters, and cutting
+    # its start (the old 12,000-character cap) lost the opening brace and with it the whole answer. Only the fallback,
+    # the last non-JSON lines of a run that wrote no result, is capped.
+    text = r.get("result") or "\n".join(other[-40:])[-12000:]
     failed = result is None or bool(r.get("is_error"))
     if r.get("modelUsage"):
         model = next(iter(r["modelUsage"]))
-    out = {"text": text[-12000:], "cost": float(r.get("total_cost_usd") or 0), "error": failed,
+    out = {"text": text, "cost": float(r.get("total_cost_usd") or 0), "error": failed,
            "subtype": r.get("subtype", "no result"), "session_id": session, "model": model,
            "turns": r.get("num_turns"), "denials": [d.get("tool_name", "?") for d in (r.get("permission_denials") or [])
                                                     if isinstance(d, dict)],

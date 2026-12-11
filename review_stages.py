@@ -28,6 +28,7 @@ import difflib
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 
@@ -160,11 +161,24 @@ def call_agent(prompt, model, effort, step_dir, cwd, budget, timeout):
             "model": res.get("model") or model, "seconds": round(time.time() - t0, 1)}
 
 
+def replay_agent(step_dir, model):
+    """`review run --reparse`: the answer a stage gave last time, read back from its saved log (the stream-json
+    `claude -p` wrote). Calls no model. A step with no log comes back as an error with `missing` set."""
+    import claude_adapter
+    log = os.path.join(step_dir, "log")
+    if not os.path.isfile(log):
+        return {"text": "", "cost": 0.0, "error": True, "model": model, "seconds": 0, "missing": True}
+    r = claude_adapter.parse_stream(log)
+    return {"text": r["text"] or "", "cost": float(r["cost"] or 0.0), "error": bool(r["error"]),
+            "model": r.get("model") or model, "seconds": 0, "replayed": True}
+
+
 class Run:
     """One pass of the stages over a setup: keeps cost per stage and the status line up to date."""
 
-    def __init__(self, setup):
+    def __init__(self, setup, replay=False):
         self.setup = setup
+        self.replay = replay               # `review run --reparse`: answers come from the saved step logs, no model runs
         self.dir = rv.review_dir(setup["key"])
         self.wt = setup["worktree"]["path"]
         self.base, self.head = diff_range(setup)
@@ -173,6 +187,7 @@ class Run:
         setup.setdefault("warnings", [])   # part 1's setup warnings; kept as they are
         self.warnings = []                 # this pass's stage warnings, reset every run
         self.failures = []                 # stages that failed this pass: the review is incomplete when any
+        self.unread = []                   # (heading, files) a failed stage left unread: listed once, in the summary
         setup["stage_warnings"] = self.warnings
         self.offload = None                # {"id", "total", "found", "ids"} of an offload sweep, rated after the reviewers
 
@@ -183,10 +198,33 @@ class Run:
         """Call one agent for `stage`; records its cost under `label`. Returns the call result."""
         if model is None:
             model, effort = model_for(stage)
-        res = call_agent(prompt, model, effort, os.path.join(self.steps, rv.slugify(label)), self.wt,
-                         BUDGET[stage], TIMEOUT[stage])
-        self.add_cost(label, res.get("model") or model, res.get("cost") or 0.0, "failed" if res.get("error") else "done")
+        step_dir = os.path.join(self.steps, rv.slugify(label))
+        res = self.call_agent(prompt, model, effort, step_dir, self.wt, BUDGET[stage], TIMEOUT[stage])
+        self.add_cost(label, res.get("model") or model, res.get("cost") or 0.0, "failed" if res.get("error") else "done",
+                      self.missing_note(label, res, step_dir))
         return res
+
+    def call_agent(self, prompt, model, effort, step_dir, cwd, budget, timeout):
+        """The model call, or on a reparse its saved answer. Safe to run in the reviewers' thread pool."""
+        if self.replay:
+            return replay_agent(step_dir, model)
+        return call_agent(prompt, model, effort, step_dir, cwd, budget, timeout)
+
+    def missing_note(self, label, res, step_dir):
+        """On a reparse, a step with no saved log: warned about, and the note for its cost-table row."""
+        if not res.get("missing"):
+            return None
+        self.warn(f"no saved answer for the {label} (no log in {os.path.relpath(step_dir, self.dir)}); it stays failed")
+        return "no saved answer"
+
+    def unusable(self, label, why="no usable answer"):
+        """A stage whose call ended but whose answer could not be used: `failed` in the cost table, not `done`."""
+        rec = self.setup["stages"].get(label)
+        if rec is None:
+            return
+        rec["status"] = "failed"
+        rec.setdefault("note", why)
+        rv.save_setup(self.setup)
 
     def add_cost(self, label, model, cost, status, note=None):
         """Called from the main thread only (results of parallel calls are recorded as they arrive)."""
@@ -203,9 +241,13 @@ class Run:
         self.warnings.append(msg)
         rv.say(f"warning: {msg}")
 
-    def fail(self, what):
-        """A stage that failed: named in the review's Result line, RECORD.md and the status."""
+    def fail(self, what, unread_heading=None, files=()):
+        """A stage that failed: named in the review's Result line, RECORD.md and the status. `files` it left unread
+        are listed once each, under `unread_heading`, in the review's summary only."""
         self.failures.append(what)
+        files = list(dict.fromkeys(files))
+        if unread_heading and files:
+            self.unread.append((unread_heading, files))
 
     def old_path(self, path):
         f = next((x for x in self.setup["changed_files"] or [] if x["path"] == path), None)
@@ -336,6 +378,7 @@ def change_map(run):
     data = extract_json(res["text"]) if not res.get("error") else None
     cmap = normalise_map(data if isinstance(data, dict) else {}, files)
     if not isinstance(data, dict):
+        run.unusable("change map")
         run.warn("the change map model gave no usable answer; CHANGES.md lists the files from git only")
         run.fail("the change map failed (CHANGES.md lists the files from git only)")
         cmap["drafted_by"] = None
@@ -472,6 +515,7 @@ def plan_slices(run, changes_md):
     res = run.ask("planner", "planner", prompt)
     data = extract_json(res["text"]) if not res.get("error") else None
     if not isinstance(data, dict):
+        run.unusable("planner")
         run.warn("the planner gave no usable answer; one reviewer reads the whole PR")
         run.fail("the planner failed (one reviewer read the whole PR)")
         data = {}
@@ -526,12 +570,14 @@ def sweep(run):
     run.phase("mechanical rule sweep")
     diff, _ = diffs_block(run, files, SWEEP_DIFF_CHARS)
     brief = _raw("sweep")
-    raw, how = offload_sweep(run, brief, rule_files, diff)
+    raw, how = saved_offload_sweep(run) if run.replay else offload_sweep(run, brief, rule_files, diff)
     if raw is None:
         prompt = (brief + "\n\nRule files (read them): " + ", ".join(rule_files) + "\n\nThe diff:\n\n" + diff)
         res = run.ask("sweep", "sweep (haiku)", prompt)
         raw = extract_json(res["text"]) if not res.get("error") else None
         how = "Haiku (offload declined or failed)"
+        if not isinstance(raw, list):
+            run.unusable("sweep (haiku)")
     if not isinstance(raw, list):
         run.warn("the mechanical sweep gave no usable answer; no sweep this round")
         return [], "no usable answer"
@@ -543,7 +589,25 @@ def sweep(run):
     return confirmed, note
 
 
+def offload_answer_path(run):
+    return os.path.join(run.steps, "sweep-offload", "answer.txt")
+
+
+def saved_offload_sweep(run):
+    """On a reparse: the offload sweep's saved answer, when this pass used offload. (None, None) otherwise."""
+    path = offload_answer_path(run)
+    if not os.path.isfile(path):
+        return None, None
+    with open(path, errors="replace") as f:
+        data = extract_json(f.read())
+    return (data, "offload (saved answer)") if isinstance(data, list) else (None, None)
+
+
 def offload_sweep(run, brief, rule_files, diff):
+    """The sweep through `offload ask`. A usable answer is saved under steps/ so `review run --reparse` can read it."""
+    saved = offload_answer_path(run)
+    if os.path.isfile(saved):
+        os.remove(saved)
     try:
         p = subprocess.run(["offload", "ask", "--task", "review", "--claude", "haiku", brief, *rule_files, "-"],
                            cwd=run.wt, input=diff, text=True, capture_output=True, timeout=TIMEOUT["sweep"])
@@ -557,7 +621,12 @@ def offload_sweep(run, brief, rule_files, diff):
     if m:
         run.setup["_offload_id"] = m.group(1)
     data = extract_json(p.stdout)
-    return (data, "offload") if isinstance(data, list) else (None, None)
+    if not isinstance(data, list):
+        return None, None
+    os.makedirs(os.path.dirname(saved), exist_ok=True)
+    with open(saved, "w") as f:
+        f.write(p.stdout)
+    return data, "offload"
 
 
 def offload_result(total, confirmed, ruled):
@@ -573,7 +642,7 @@ def offload_result(total, confirmed, ruled):
 def rate_offload(run, results):
     """Rate the offload sweep after the reviewers ruled on its candidates. Never raises."""
     o = run.offload
-    if not o:
+    if not o or run.replay:   # a reparse rates nothing: the offload answer was rated, or not, when it was given
         return None
     rulings = {x["id"]: norm(x.get("ruling")).lower() for r in results for x in r["sweep"] if x.get("id") in o["ids"]}
     confirmed = sum(1 for v in rulings.values() if v.startswith("confirm"))
@@ -713,6 +782,8 @@ def complete_findings(run, findings, stage, label, model, effort):
     res = run.ask(stage, f"{label} (fixing findings)", prompt_text("fix-findings", problems=problems), model, effort)
     data = extract_json(res["text"]) if not res.get("error") else None
     fixed = data.get("findings") if isinstance(data, dict) else None
+    if not isinstance(fixed, list):
+        run.unusable(f"{label} (fixing findings)")
     by_index = {}
     for x in fixed if isinstance(fixed, list) else []:   # paired by the index each answer carries, not by position
         if isinstance(x, dict) and isinstance(x.get("index"), int) and not isinstance(x.get("index"), bool):
@@ -762,11 +833,14 @@ def review_slices(run, slices, changes_md, record, candidates):
         model, effort = model_for("reviewer", sl["model"])
         jobs.append((sl, prompt, model, effort))
     names = [sl["name"] for sl in slices]
+
+    def step_dir(sl):
+        return os.path.join(run.steps, rv.slugify("reviewer " + sl["name"]))
     run.phase("reviewing: " + ", ".join(names))
     results = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=parallel()) as pool:
-        futs = {pool.submit(call_agent, prompt, model, effort, os.path.join(run.steps, rv.slugify("reviewer " + sl["name"])),
-                            run.wt, BUDGET["reviewer"], TIMEOUT["reviewer"]): (sl, model, effort)
+        futs = {pool.submit(run.call_agent, prompt, model, effort, step_dir(sl), run.wt, BUDGET["reviewer"],
+                            TIMEOUT["reviewer"]): (sl, model, effort)
                 for sl, prompt, model, effort in jobs}
         for fut in concurrent.futures.as_completed(futs):
             sl, model, effort = futs[fut]
@@ -774,7 +848,9 @@ def review_slices(run, slices, changes_md, record, candidates):
                 res = fut.result()
             except Exception as e:   # one reviewer's crash must not lose the others' work
                 res = {"text": "", "cost": 0.0, "error": True, "model": model, "note": str(e)}
-            run.add_cost(f"reviewer: {sl['name']}", res.get("model") or model, res.get("cost"), "failed" if res.get("error") else "done")
+            label = f"reviewer: {sl['name']}"
+            run.add_cost(label, res.get("model") or model, res.get("cost"), "failed" if res.get("error") else "done",
+                         run.missing_note(label, res, step_dir(sl)))
             results[sl["name"]] = (sl, res, model, effort)
             left = [n for n in names if n not in results]
             if left:
@@ -784,10 +860,11 @@ def review_slices(run, slices, changes_md, record, candidates):
         sl, res, model, effort = results[name]
         data = extract_json(res["text"]) if not res.get("error") else None
         if not isinstance(data, dict):
-            run.warn(f"the reviewer of {name} gave no usable answer; its files were not reviewed: "
-                     + ", ".join(sl["files"][:10]))
-            run.fail(f"the reviewer of {name} failed (not reviewed: " + ", ".join(sl["files"][:10])
-                     + (f" and {len(sl['files']) - 10} more" if len(sl["files"]) > 10 else "") + ")")
+            files = list(dict.fromkeys(sl["files"]))
+            run.unusable(f"reviewer: {name}")
+            run.warn(f"the reviewer of {name} gave no usable answer; its {len(files)} file(s) were not reviewed")
+            run.fail(f"the reviewer of {name} failed ({len(files)} file(s) not reviewed, listed in the summary)",
+                     f"Not reviewed, because the reviewer of {name} failed", files)
             out.append({"slice": sl, "ok": False, "findings": [], "corrections": [], "sweep": [], "flags": [], "not_verified": []})
             continue
         run.phase(f"checking the findings of: {name}")
@@ -907,10 +984,11 @@ def deep_check(run, changes_md, findings, flags, high_risk=()):
         res = run.ask("deep-check", label, prompt, model, effort)
         data = extract_json(res["text"]) if not res.get("error") else None
         if not isinstance(data, dict):
+            run.unusable(label)
             run.warn(f"the {label} gave no usable answer; its Critical and Major findings are not confirmed and its "
                      "money, permission, sync and migration changes were not checked")
             out["failed"] = True
-            out["unchecked"] += [p["file"] for p in pl if p["file"] not in out["unchecked"]]
+            out["unchecked"] = list(dict.fromkeys(out["unchecked"] + [p["file"] for p in pl]))   # a file per hunk: once each
             continue
         for r in data.get("rulings") or []:
             try:
@@ -929,8 +1007,10 @@ def deep_check(run, changes_md, findings, flags, high_risk=()):
         out["not_verified"] += [str(x) for x in data.get("not_verified") or []]
     out["unruled"] = [i for i, _ in to_rule if i not in out["rulings"]]
     if out.get("failed"):
-        run.fail("the deep check failed (" + (f"not checked: {', '.join(out['unchecked'][:10])}; " if out["unchecked"] else "")
-                 + "its Critical and Major findings are not confirmed)")
+        n = len(out["unchecked"])
+        run.fail("the deep check failed (" + (f"{n} file(s) not checked, listed in the summary; " if n else "")
+                 + "its Critical and Major findings are not confirmed)",
+                 "Not checked, because the deep check failed", out["unchecked"])
     return out
 
 
@@ -988,6 +1068,21 @@ def fetch_threads(setup):
     import review_post as rp
     target = rp.pr_target(setup)
     return target, rp.read_threads(target)
+
+
+def saved_threads(setup):
+    """On a reparse: (target, threads) as setup.json saved them on the pass being rebuilt, so the settle answers pair
+    with the same threads, offline. Only each thread's first comment is kept there."""
+    pr = setup.get("pr") or {}
+    host = "github" if "github.com" in str(pr.get("url") or setup.get("pr_ref") or "") else "azure"
+    target = {"host": host, "id": str(pr.get("id")),
+              "sha": setup["shas"].get("feature") or setup["shas"].get("head")}
+    live = [{"id": str(t.get("id")), "status": t.get("status") or "active",
+             "open": (t.get("status") or "active") in ("active", "pending"), "file": (t.get("file") or "").lstrip("/") or None,
+             "line": t.get("line"), "system": t.get("system", False), "deleted": False, "node": None,
+             "comments": [{"id": 1, "author": t.get("author"), "text": t.get("text") or ""}]}
+            for t in setup.get("threads") or []]
+    return target, live
 
 
 def strip_markers(text):
@@ -1101,7 +1196,7 @@ def settle_threads(run, record):
         return out
     run.phase("settling the earlier comment threads")
     try:
-        target, live = fetch_threads(run.setup)
+        target, live = saved_threads(run.setup) if run.replay else fetch_threads(run.setup)
     except Exception as e:
         run.warn(f"the PR's comment threads could not be read ({e}); no earlier thread is settled")
         run.fail("the earlier comment threads were not settled (the PR's threads could not be read)")
@@ -1133,6 +1228,7 @@ def settle_threads(run, record):
                 if isinstance(a, dict) and isinstance(a.get("ref"), int) and not isinstance(a.get("ref"), bool):
                     answers.setdefault(a["ref"], a)
         else:
+            run.unusable(label)
             run.warn(f"the {label} step gave no usable answer; {len(batch)} earlier thread(s) are not settled")
         for i, e in enumerate(batch):
             out["settlements"].append(make_settlement(e, answers.get(i + 1), target, res.get("model") or model, label, now))
@@ -1444,14 +1540,14 @@ def thread_summary(text, limit=110):
     return s or "(empty comment)"
 
 
-def write_record(run, record, findings, outcome, review_name, settlements=()):
+def write_record(run, record, findings, outcome, review_name, settlements=(), date=None):
     s, path = run.setup, os.path.join(run.dir, "RECORD.md")
     pr = s.get("pr") or {}
     head7 = (s["shas"].get("feature") or run.head)[:10]
     prs = [r for r in record["prs"] if str(r.get("pr")) != str(pr.get("id"))]
     prs.append({"pr": str(pr.get("id")), "branches": f"{pr.get('source_branch')} into {pr.get('target_branch')}",
                 "status": pr.get("status") or "", "link": pr.get("url") or ""})
-    rounds = record["rounds"] + [{"date": datetime.date.today().isoformat(), "reviewed through": f"`{head7}`",
+    rounds = record["rounds"] + [{"date": date or datetime.date.today().isoformat(), "reviewed through": f"`{head7}`",
                                   "outcome": f"{outcome} ({review_name})"}]
     rows = {r["id"]: r for r in record["findings"]}
     for f in findings:
@@ -1682,6 +1778,8 @@ def render_review(run, name, findings, ctx):
         out.append("No findings from the stages that ran, but the review is incomplete: " + "; ".join(failures) + ".")
     else:
         out.append("No findings: the reviewers found nothing that would go wrong for users.")
+    for heading, files in ctx.get("unread") or []:
+        out += ["", f"**{heading}:**", ""] + [f"- `{p}`" for p in files]
     out += ["", "## Findings", ""]
     out += [render_finding(f) for f in findings] or ["None.", ""]
     if ctx["mechanical"]:
@@ -1718,14 +1816,22 @@ def render_review(run, name, findings, ctx):
 
 # ---------------------------------------------------------------- the whole run
 
-def run_stages(setup):
-    """All stages on a ready setup. Returns 0; raises on an error that stops the review (status: failed)."""
+def run_stages(setup, replay=False):
+    """All stages on a ready setup. Returns 0; raises on an error that stops the review (status: failed).
+    `replay`: `review run --reparse`, every stage's answer read back from its saved log; no model is called."""
     if not (setup.get("shas") or {}).get("head") or setup.get("changed_files") is None:
         raise StageError(f"review {setup['key']} is not set up yet; run `workboy review resume {setup['key']}` first")
     if not os.path.isdir(setup["worktree"].get("path") or ""):
         raise StageError(f"the review worktree {setup['worktree'].get('path')} is gone; start the review again")
+    record_before = None
+    if replay:
+        record_before = pass_record(setup)   # raises before anything changes when the record can't be rebuilt
+        # this pass's cost is counted again from the saved logs: take the old count off first
+        setup["cost_usd"] = round(setup.get("cost_usd", 0.0) - sum(float(r.get("cost_usd") or 0.0)
+                                                                   for r in (setup.get("stages") or {}).values()), 4)
     setup["agent_stages"] = True
-    run = Run(setup)
+    run = Run(setup, replay)
+    run.record_before = record_before
     try:
         return _run(run)
     except Exception as e:
@@ -1739,7 +1845,11 @@ def _run(run):
     if not s["changed_files"]:
         run.warn("the PR changes no files")
     record_path = os.path.join(run.dir, "RECORD.md")
-    record = read_record(record_path)
+    if run.replay:
+        record = run.record_before
+    else:
+        record = read_record(record_path)
+        save_record_before(run, record_path)
 
     settled = settle_threads(run, record)
     settlements = settled["settlements"]
@@ -1754,7 +1864,8 @@ def _run(run):
     rv.save_setup(s)
 
     candidates, sweep_note = sweep(run)
-    run.setup["stages"].setdefault("sweep", {"model": "offload or haiku", "cost_usd": 0.0, "status": "done"})["note"] = sweep_note
+    run.setup["stages"].setdefault("sweep", {"model": "offload or haiku", "cost_usd": 0.0,
+                                             "status": "failed" if sweep_note == "no usable answer" else "done"})["note"] = sweep_note
 
     results = review_slices(run, slices, changes_md, record, candidates)
     rate_offload(run, results)
@@ -1801,28 +1912,67 @@ def _run(run):
     mechanical = [dict(c, note=rulings[c["id"]].get("note")) for c in candidates
                   if norm(rulings.get(c["id"], {}).get("ruling")).lower().startswith("confirm")]
     raised = {f["id"] for f in merged} | {x["label"] for x in settlements if x.get("label")}
-    ctx = {"warnings": list(dict.fromkeys(s["warnings"] + run.warnings)), "who": who, "failures": run.failures, "mechanical": mechanical, "rejected": rejected,
+    ctx = {"warnings": list(dict.fromkeys(s["warnings"] + run.warnings)), "who": who, "failures": run.failures,
+           "unread": run.unread, "mechanical": mechanical, "rejected": rejected,
            "dropped": dropped, "not_verified": [x for r in results for x in r["not_verified"]] + deep["not_verified"],
            "not_raised": [r for r in record["findings"] if r["status"] in ("open", "regressed") and r["id"] not in raised],
            "settlements": settlements, "settle_ran": settled["ran"]}
-    name = review_name(run.dir)
+    earlier = s.get("review") or {}
+    name = earlier.get("file") if run.replay and earlier.get("file") else review_name(run.dir)   # a reparse rewrites its review
+    date = earlier.get("date") if run.replay and earlier.get("date") else datetime.date.today().isoformat()
     text = render_review(run, name, merged, ctx)
     runstatus_write_text(os.path.join(run.dir, name), text)
     with open(os.path.join(run.dir, name[:-3] + ".json"), "w") as f:
         json.dump({"key": s["key"], "pr": s.get("pr"), "reviewed_through": s["shas"].get("feature"), "head": run.head,
                    "base": run.base, "findings": merged, "rejected": rejected, "mechanical": mechanical,
                    "settlements": settlements}, f, indent=2)
-    write_record(run, record, merged, result_words(merged, run.failures), name, settlements)
-    s["review"] = {"file": name, "findings": len(merged), "date": datetime.date.today().isoformat(),
-                   "failures": list(run.failures)}
+    write_record(run, record, merged, result_words(merged, run.failures), name, settlements, date)
+    s["review"] = {"file": name, "findings": len(merged), "date": date, "failures": list(run.failures),
+                   "unread": [{"heading": h, "files": f} for h, f in run.unread]}
     s["park_reason"] = incomplete_words(run.failures)
     rv.set_phase(s, "review written", "reviewed-incomplete" if run.failures else "reviewed")
     rv.say(f"review: {os.path.join(run.dir, name)} ({result_words(merged, run.failures)}; ${s.get('cost_usd', 0):.2f})")
     return 0
 
 
+RECORD_BEFORE = "record-before.md"   # under steps/: RECORD.md as it was when the last pass started (empty: there was none)
+
+
+def save_record_before(run, record_path):
+    """Keep RECORD.md as it was before this pass, so `--reparse` can rebuild this pass's round instead of adding one."""
+    os.makedirs(run.steps, exist_ok=True)
+    dest = os.path.join(run.steps, RECORD_BEFORE)
+    if os.path.isfile(record_path):
+        shutil.copyfile(record_path, dest)
+    else:
+        open(dest, "w").close()
+
+
+def pass_record(setup):
+    """The record as it was before the pass being reparsed. From the copy the pass saved; for a pass from before that
+    copy existed, a record whose only round is that pass counts as no record (its owner rulings and other PRs kept).
+    Raises when the record holds earlier rounds too and no copy was saved."""
+    dir_ = rv.review_dir(setup["key"])
+    saved = os.path.join(dir_, "steps", RECORD_BEFORE)
+    if os.path.isfile(saved):
+        return read_record(saved) if os.path.getsize(saved) else read_record(os.path.join(dir_, "no-record"))
+    rec = read_record(os.path.join(dir_, "RECORD.md"))
+    if not rec["exists"]:
+        return rec
+    name = (setup.get("review") or {}).get("file") or ""
+    if name and len(rec["rounds"]) == 1 and name in (rec["rounds"][0].get("outcome") or ""):
+        return dict(rec, rounds=[], findings=[], exists=False)
+    raise StageError(f"review {setup['key']}: RECORD.md has rounds before the one to rebuild and no copy from before it "
+                     f"(steps/{RECORD_BEFORE}), so it can't be rebuilt without losing them")
+
+
 def cmd_run(args, profile):
     setup = rv.load_setup(args.key)
+    if getattr(args, "reparse", False):
+        if not (setup.get("shas") or {}).get("head") or not setup.get("review") \
+                or not os.path.isdir(os.path.join(rv.review_dir(args.key), "steps")):
+            raise StageError(f"review {args.key} has no earlier pass to reparse; run `workboy review run {args.key}` first")
+        return run_stages(setup, replay=True)
     ok = setup.get("status") in ("ready", "reviewed", "reviewed-incomplete") or (setup.get("status") == "failed" and setup.get("agent_stages"))
     if not ok or not (setup.get("shas") or {}).get("head"):
         raise StageError(f"review {args.key} is {setup.get('status')}; its setup must finish first "

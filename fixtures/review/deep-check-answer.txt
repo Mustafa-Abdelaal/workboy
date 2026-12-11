@@ -1,0 +1,56 @@
+```json
+{
+  "rulings": [],
+  "findings": [
+    {
+      "title": "The pharmacy list's missing items carry a product id the customer app has never seen, so it can't match them to cart lines",
+      "severity": "Major",
+      "severity_reason": "The list shows the names correctly today. But the only identifier in the new mobile API block holds a different kind of id from every other `product_id` and `product.id` the app receives, so any attempt to match a missing item to a cart line or a product fails without an error. Once a mobile build ships against this field, changing it is a breaking change.",
+      "rule": null,
+      "where": {
+        "file": "app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
+        "line": 57,
+        "line_end": 60,
+        "class_method": "PharmacyResource::stock()",
+        "responsibility": "`PharmacyResource` turns a landlord pharmacy into its JSON shape for the customer app. `stock()` builds the new `stock` block: how many of the open order request's lines this pharmacy can fill, and which ones it can't.",
+        "entry": "`GET /customer/pharmacies` (customer app pharmacy list), when the customer's open order request has lines"
+      },
+      "whats_wrong": "`stock()` writes each missing line as `'product_id' => (string) $item->product_masterfile_id`, which is the product's MasterFile id. Everywhere else in the customer API, a product is identified by its landlord primary key. `ProductResource` (used for each cart line's `product`) exposes only `'id' => $product->id`. `POST /customer/order-requests/items` takes `product_id` and looks it up with `ProductService::findById`, so it also means the primary key. No resource under `app/Http/Resources` exposes a masterfile id anywhere else, so the app has nothing to compare this value against. The block also doesn't include the order request item's own `id`, which `PATCH` and `DELETE /customer/order-requests/items/{item}` need. Only the name is usable.",
+      "why_it_matters": "The story asks that the customer can see which items a pharmacy is missing and can update or remove them. The natural way for the app to do that is to look up `missing_items[].product_id` among the cart's `items[].product.id`, or to call `items/{item}` with it. Both silently find nothing, because the two ids are different values with the same field name. The customer then sees a missing-items list they can't act on, or the app shows every line as available.",
+      "likelihood": "happens in normal use",
+      "path_traced": true,
+      "steps": [
+        "Customer has an open order request with Panadol (qty 1) and Brufen (qty 1). Pharmacy A stocks only Panadol.",
+        "`GET /customer/pharmacies` returns Pharmacy A with `stock.missing_items = [{\"product_id\": \"<Brufen masterfile_id>\", \"name\": \"Brufen\"}]`.",
+        "`GET` on the order request returns the Brufen line with `product.id = <Brufen primary key>`, a different value.",
+        "The app looks for the cart line whose `product.id` equals the missing item's `product_id` and finds none."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Return the identifiers the app already uses: the order request item `id` (so the app can call `PATCH` or `DELETE items/{item}` directly) and the product primary key as `product_id`. The list already selects the item `id`, and `requestProducts()` loads full product rows, so both values are there. Update the feature doc's JSON example and the tests that assert `product_id` is the masterfile id.",
+        "code": "'missing_items' => $missingItems->map(fn (OrderRequestItem $item): array => [\n    'id' => (string) $item->id,\n    'product_id' => $item->product?->id,\n    'name' => (string) ($item->product?->name ?? $item->product_masterfile_id),\n])->all(),",
+        "exact": false
+      },
+      "confidence": "read only"
+    }
+  ],
+  "corrections": [
+    {
+      "summary": "Adds a stock check to the customer app. A new `PharmacyStockAvailabilityService` owns the rule checkout already used: a pharmacy can fill an order request line when its `PharmacyItem` is active, not `stop_selling`, priced above 0, and its stock in large units covers the quantity. Checkout now delegates to that service with no behaviour change. `GET /customer/pharmacies` drops pharmacies that can fill none of the open request's lines and adds a `stock` block to each one. Adding an item, or raising a line's quantity, returns 422 when the selected pharmacy can't fill it, or, with none selected, when no serving pharmacy can. Lowering a quantity is never refused. Every write stays in the landlord DB; tenant stock is only read, by switching into each tenant."
+    },
+    {
+      "file": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php",
+      "what": "New. `pharmacyItems()` reads `pharmacy_items` for several tenant pharmacies in one tenant query. `availableItems()` is the fill rule, moved here unchanged from checkout. `fillableItemsByPharmacy()` switches into one tenant, checks that it supports the insurance company, and returns the fillable lines per landlord pharmacy (null when the tenant is unsupported or unreachable). `handle()` is the yes/no check for one product and quantity that the item writes use; it walks tenants one at a time and stops at the first that can fill.",
+      "why": "One owner, so the list, the item writes and checkout apply the same rule.",
+      "unusual": "Switches the current tenant several times in one HTTP request and restores the previous tenant in `finally`."
+    }
+  ],
+  "cleared": [
+    "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php:112 · `availableItems()` is the old private predicate moved unchanged. The added `$product->trashed()` check is redundant, because line 97 already drops deleted products.",
+    "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php:222 · `loadAvailability()` gets the same predicate, and line 214 already filters deleted products, so the per-line `is_available` flag is unchanged."
+  ],
+  "not_verified": [
+    "Whether the customer app actually uses `stock.missing_items[].product_id` as a key or only shows the name. This decides whether the finding hurts today or only once someone builds on it. Asking the mobile team, or reading the app's handling of `GET /customer/pharmacies`, would settle it."
+  ]
+}
+```

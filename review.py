@@ -1396,6 +1396,9 @@ def add_parser(sub):
                       "then CHANGES.md, REVIEW-<date>.md and RECORD.md")
     n.add_argument("key")
     n.add_argument("--repo")
+    n.add_argument("--reparse", action="store_true",
+                   help="call no model: read every stage's answer back from its saved log in steps/, then rebuild "
+                        "CHANGES.md, REVIEW-<date>.md and RECORD.md")
     n.set_defaults(fn=lambda a, p: review_stages.cmd_run(a, p))
     import review_post
     review_post.add_parsers(rv)   # `review verdicts` and `review post`

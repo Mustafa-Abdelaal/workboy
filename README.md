@@ -241,6 +241,7 @@ The deleted rows leave the list and the sidecar.
 target branch in, and then runs the agent stages that write the review. The files land in `data/reviews/<key>/`.
 
 - `--setup-only` stops after the setup; `workboy review run <key>` runs (or reruns) the agent stages later.
+- `workboy review run <key> --reparse` calls no model: it reads every stage's answer back from its saved log in `steps/`, then rebuilds CHANGES.md, the review file and RECORD.md. Use it when a stage's answer was lost by a parsing bug. A stage with no saved log stays failed.
 - `workboy review resume <key>` fetches again (for example after the author fixed conflicts) and reviews again.
 
 The stages, in order:

@@ -1,0 +1,44 @@
+```json
+{
+  "summary": "The customer app now checks pharmacy stock in three places. The pharmacy list shows only the pharmacies that can fill at least one line of the customer's open order request, and each pharmacy gets a stock block with its filled count and missing lines. Adding a new line, or raising an existing line's quantity, is refused when the selected pharmacy (or, with none selected, every pharmacy serving the area) cannot fill that quantity. The stock rule now lives in one new service that checkout and the other two places share. Tenant means a pharmacy group's own database. PharmacyItem means one pharmacy's stock row for one item.",
+  "files": [
+    {
+      "path": "app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
+      "layer": "resources",
+      "what": "Adds a `stock` key built by the new private method `stock()`. It holds available_items_count, requested_items_count and missing_items (each with product_id and name). The key only appears when the pharmacy has the `availableItems` relation loaded, which only the customer pharmacy list does.",
+      "why": "The customer app needs each pharmacy's own availability on the list screen.",
+      "unusual": "The general pharmacy list (`GET /pharmacies`) uses the same resource, but it never loads that relation, so its output does not change. The `name` in missing_items falls back to the product masterfile id if the product row is gone.",
+      "risk": "low"
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php",
+      "layer": "services",
+      "what": "The private `availableItems()` method is removed and both call sites now call `PharmacyStockAvailabilityService::availableItems()`. The private `pharmacyPrices()` now calls the shared `pharmacyItems()` and reads one pharmacy's entry from it. The constructor drops `PharmacyItemService` and adds the shared service.",
+      "why": "Checkout, the item writes and the pharmacy list must all use the same fill rule, so a pharmacy shown as able to fill a line can also pass checkout.",
+      "unusual": "The shared predicate gained a check that the product is not trashed. Checkout already removes trashed products before it calls the predicate (lines 73 and 210 use `availableCatalogItems()`), so checkout results should not change. The design doc calls the change 'no behavior change', which holds only because of that earlier filter.",
+      "risk": "high"
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php",
+      "layer": "services",
+      "what": "Adds the private `validateStock()`, called after `validateProduct()` and before the order request lock. It skips the check when the line already exists with an equal or higher saved quantity. Otherwise it asks the shared service whether the selected pharmacy, or any serving pharmacy when none is selected, can fill the quantity. If not, it throws a ValidationException on the `quantity` field with the out-of-stock message in the product's name. The location comes from the open request, or the default address when there is no open request. The insurance company comes from the open request, or the customer's default card.",
+      "why": "A line the pharmacy cannot fill should be refused at add time, not saved and then failed at submit.",
+      "unusual": "If a customer has no default address, `$defaultAddress?->location_id` is null, the location becomes an empty string, and the add is refused with the 'delivers to your area' message. The PR does not say whether that case can happen. The stock check runs before the lock, so stock can drop between the check and the save; the line is then saved and only fails at submit.",
+      "risk": "high"
+    }
+  ],
+  "routes": [
+    {
+      "route": "GET /api/v1/customer/pharmacies (the customer's pharmacy list)",
+      "what_changed": "When the open request has lines, pharmacies that can fill none of them are gone from the list. Each remaining pharmacy shows how many lines it fills and which lines are missing.",
+      "risk": "medium",
+      "risk_reason": "A wrong filter hides a pharmacy the customer could use, or shows one that cannot fill the order. Money is not touched directly.",
+      "qc": "Open request with three lines in Smouha. One pharmacy fills two, one fills none (it must be gone), and one fills all three. Check each kept pharmacy's stock block: counts, and missing_items names in English and Arabic. Make the tenant unreachable and check you get an empty page, not an error. Make a request with no lines and check the list matches the old one, with no stock key. Check next_cursor still moves across pages."
+    }
+  ],
+  "unusual": [
+    "STOP & ESCALATE candidate: `StocksPharmacyItems::countPharmacyItemQueries()` registers a DB listener that is never removed, so it keeps counting in every later test in the same run. CLAUDE.md treats state leaking between tests as an escalation, so this needs an owner decision before merge.",
+    "The stock test pool is hung on the shared test tenant, and `runInTenant()` resets the default connection. Confirm that landlord rows and default connection state do not leak between tests, since CLAUDE.md treats that as an escalation too."
+  ]
+}
+```
