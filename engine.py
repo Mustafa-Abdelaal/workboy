@@ -29,6 +29,7 @@ import traceback
 import adapters
 import claude_adapter
 import runsdoc
+import rulemap
 import runstatus
 import workboy as fm
 import tooling
@@ -547,17 +548,45 @@ def run_publish(spec):
 
 # ---------------------------------------------------------------- rules context and evidence
 
-def rules_context(st, profile, wt):
-    """Absolute paths of the rule files that match the files changed in {base}..{head} (profile hook `rule_files`)."""
+def changed_so_far(st, wt):
+    """(changed, added) repo-relative paths of {base}..{head}."""
+    rng = f"{st['base_head']}..{head_of(wt) or 'HEAD'}"
+    changed = fm.git(wt, "diff", "--name-only", rng, check=False).stdout.split("\n")
+    added = fm.git(wt, "diff", "--name-only", "--diff-filter=A", rng, check=False).stdout.split("\n")
+    return [c for c in changed if c], [a for a in added if a]
+
+
+def rule_matches(st, wt):
+    """The repo's rule files for this run (rulemap.rules_for): the files changed so far plus the run's scope (the
+    paths a queue ticket names as its work). None when the repo has no rule list."""
+    rl = rulemap.load(wt)
+    if rl is None:
+        return None
+    changed, added = changed_so_far(st, wt)
+    return rulemap.rules_for(wt, paths=changed, added=added, scope=st.get("scope") or [],
+                             read=rulemap.file_reader(wt), rule_list=rl)
+
+
+def rules_context(st, profile, wt, matches=False):
+    """Absolute paths of the rule files that match the files changed in {base}..{head}: from the repo's rule list
+    (rule_matches; pass `matches` when already computed), else the profile hook `rule_files`."""
+    if matches is False:
+        matches = rule_matches(st, wt)
+    if matches is not None:
+        out = []
+        for m in matches:
+            p = os.path.join(wt, m["file"])
+            if os.path.isfile(p):
+                out.append(p)
+            else:
+                event(st, f"context @rules: {m['file']} does not exist in the worktree; skipped")
+        return out
     hook = getattr(profile, "rule_files", None)
     if not hook:
         event(st, "context @rules: the profile has no rule_files; skipped")
         return []
-    rng = f"{st['base_head']}..{head_of(wt) or 'HEAD'}"
-    changed = fm.git(wt, "diff", "--name-only", rng, check=False).stdout.split("\n")
-    added = fm.git(wt, "diff", "--name-only", "--diff-filter=A", rng, check=False).stdout.split("\n")
     out = []
-    for r in hook([c for c in changed if c], [a for a in added if a]):
+    for r in hook(*changed_so_far(st, wt)):
         p = os.path.join(wt, r)
         if os.path.isfile(p):
             out.append(p)
@@ -1128,9 +1157,12 @@ def launch(st):
             os.remove(report)
         skip = (sid, visit) if stage.get("split") else None   # every step of a split visit sees what its lead saw
         ctx = []
+        matches = rule_matches(st, wt)
+        if matches:
+            spec["rule_list"] = [{"file": m["file"], "reasons": m["reasons"]} for m in matches]
         for c in stage["context"]:
             if c == "@rules":
-                for rp in rules_context(st, profile, wt):
+                for rp in rules_context(st, profile, wt, matches):
                     if rp not in ctx:
                         ctx.append(rp)
                 continue
@@ -2063,7 +2095,8 @@ def cmd_start(args, profile):
           "died": {}, "answers": {}, "escalated": {}, "nudges": {}, "manager_calls": {}, "budget_waive": False,
           "park_kind": None, "entered": None, "stalls": {}, "progress": {}, "continue": None, "plans": {},
           "loop": None, "base_head": head_of(rec["path"]), "created": now(), "vars": run_vars,
-          "no_evidence": bool(getattr(args, "no_evidence", False)), "env": extra_env}
+          "no_evidence": bool(getattr(args, "no_evidence", False)), "env": extra_env,
+          "scope": list(getattr(args, "scope", None) or [])}
     save_state(st)
     event(st, f"run started (pipeline {pipe['name']}, answers {mode}{', no evidence' if st['no_evidence'] else ''})")
     seed = getattr(profile, "seed_worktree", None)

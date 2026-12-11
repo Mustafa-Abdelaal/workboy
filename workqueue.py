@@ -12,7 +12,12 @@ Tickets are markdown files `<map dir>/tickets/*.md` with a small frontmatter blo
     assignee:               empty = nobody has claimed it
     blocked-by: [01-bootstrap-workspace]     slugs = file names without .md
     may-edit: [scripts/, Cargo.lock]         optional, paths a worker may touch although they are protected
+    touches: [src/store/, migrations/]       optional, the files or folders the ticket's work is in
     ---
+
+The run's scope (the paths the repo's rule list is matched on, so the brief names the rule files to read; see
+rulemap.py) is `touches` when set, else every backticked path in the body that exists in the repo; `may-edit` is
+always added.
 
 The frontier is every open afk ticket nobody has claimed whose blockers all exist and are closed, in file name order.
 """
@@ -33,7 +38,7 @@ import workboy as fm
 
 TERMINAL = engine.TERMINAL
 STOP_STATES = ("waiting",)          # a run that waits for an answer or an approval has no one to answer it
-LIST_KEYS = ("blocked-by", "may-edit")
+LIST_KEYS = ("blocked-by", "may-edit", "touches")
 SLUG_MAX = 24
 
 
@@ -91,6 +96,48 @@ def parse_frontmatter(text):
     return out
 
 
+def split_frontmatter(text):
+    """(frontmatter lines, body): the frontmatter is the first `---` ... `---` block only; the body is everything after
+    it, `---` rules included. Text without a leading `---` line is all body."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    if not lines or lines[0].strip() != "---":
+        return [], text
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            return lines[1:i], "\n".join(lines[i + 1:])
+    return lines[1:], ""
+
+
+def close_ticket_file(path):
+    """Set `status: closed` in the ticket's frontmatter (added when missing). Returns True when the file changed."""
+    with open(path, errors="replace") as f:
+        text = f.read()
+    lines = text.replace("\r\n", "\n").split("\n")
+    if not lines or lines[0].strip() != "---":
+        lines = ["---", "status: closed", "---"] + lines
+    else:
+        end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+        if end is None:
+            return False
+        for i in range(1, end):
+            if re.match(r"^status\s*:", lines[i]):
+                if re.match(r"^status\s*:\s*closed\b", lines[i]):
+                    return False
+                lines[i] = "status: closed"
+                break
+        else:
+            lines.insert(end, "status: closed")
+    with open(path, "w") as f:
+        f.write("\n".join(lines))
+    return True
+
+
+def map_outside_repo(main_dir, map_dir):
+    """Is the ticket map outside the repo (so no run's commit can close its tickets)?"""
+    a, b = os.path.realpath(main_dir), os.path.realpath(map_dir)
+    return os.path.commonpath([a, b]) != a
+
+
 def _slug_of(name):
     name = name.strip()
     name = name.split("/")[-1]
@@ -109,7 +156,9 @@ class Ticket:
         self.label = fmt.get("label") or ""
         self.blocked_by = [_slug_of(b) for b in fmt.get("blocked-by", [])]
         self.may_edit = list(fmt.get("may-edit", []))
-        m = re.search(r"^#\s+(.+)$", text.split("\n---", 2)[-1] if text.startswith("---") else text, re.M)
+        self.touches = list(fmt.get("touches", []))
+        self.body = split_frontmatter(text)[1]
+        m = re.search(r"^#\s+(.+)$", self.body, re.M)
         self.title = m.group(1).strip() if m else self.slug
 
     @property
@@ -199,6 +248,26 @@ def pick_run_slug(common, ticket_slug):
 
 def run_env(ticket):
     return {"WORKBOY_RUN": "1", "WORKBOY_MAY_EDIT": ":".join(ticket.may_edit)}
+
+
+BODY_PATH_RE = re.compile(r"`([A-Za-z0-9_.][^`\s]*/[^`\s]*|[A-Za-z0-9_-][^`\s/]*\.[A-Za-z0-9]+)`")
+
+
+def work_paths(main_dir, ticket):
+    """The paths the ticket's work is in: `touches`, else backticked paths in its body that exist in the repo
+    (folders get a trailing /); plus `may-edit`. Order kept, no repeats."""
+    if ticket.touches:
+        found = list(ticket.touches)
+    else:
+        found = []
+        for m in BODY_PATH_RE.finditer(ticket.body):
+            p = m.group(1).rstrip(".,:;")
+            full = os.path.join(main_dir, p)
+            if os.path.isdir(full):
+                found.append(p.rstrip("/") + "/")
+            elif os.path.isfile(full):
+                found.append(p)
+    return list(dict.fromkeys(found + list(ticket.may_edit)))
 
 
 def rel_to(main_dir, path):
@@ -305,7 +374,8 @@ def start_ticket(args_repo, main_dir, map_dir, ticket, cfg, answers, say):
                             no_evidence=False, set=None, base=None if cfg["land_push"] else "main",
                             branch=None, repo=main_dir,
                             var=[f"{k}={v}" for k, v in run_vars(main_dir, map_dir, ticket).items()],
-                            env=[f"{k}={v}" for k, v in run_env(ticket).items()])
+                            env=[f"{k}={v}" for k, v in run_env(ticket).items()],
+                            scope=work_paths(main_dir, ticket))
     engine.cmd_start(ns, profile)
     say(f"queue: started run '{slug}' for ticket {ticket.slug}")
     return slug
@@ -390,6 +460,15 @@ def run_queue(repo, map_dir, max_runs=None, budget_usd=None, dry=False, answers=
                 say(f"queue: run '{slug}' is {st['status']} at stage '{st.get('stage')}': {st.get('park_reason') or ''}\n"
                     f"queue: stopped. Note written to {note}")
                 return 1
+            if map_outside_repo(main_dir, map_dir) and os.path.isfile(ticket.path):
+                # the run works in a worktree of the repo and cannot close a ticket kept outside it: the queue does
+                if close_ticket_file(ticket.path):
+                    msg = f"queue: ticket {ticket.slug} lives outside the repo; the queue set `status: closed` in {ticket.path}"
+                    say(msg)
+                    try:
+                        engine.event(st, msg)
+                    except (OSError, KeyError, TypeError):
+                        pass
             again = None
             if os.path.isfile(ticket.path):
                 with open(ticket.path, errors="replace") as f:

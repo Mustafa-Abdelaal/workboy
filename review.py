@@ -27,6 +27,7 @@ import sys
 import time
 from urllib.parse import urlparse
 
+import rulemap
 import runstatus
 import workboy as fm
 
@@ -686,26 +687,7 @@ def park(setup, files):
 
 # ---------------------------------------------------------------- changed files, kinds, rule files
 
-def glob_re(pat):
-    if pat.endswith("/"):
-        pat += "**"
-    out, i = "", 0
-    while i < len(pat):
-        if pat.startswith("**/", i):
-            out, i = out + "(?:.*/)?", i + 3
-        elif pat.startswith("**", i):
-            out, i = out + ".*", i + 2
-        elif pat[i] == "*":
-            out, i = out + "[^/]*", i + 1
-        elif pat[i] == "?":
-            out, i = out + "[^/]", i + 1
-        else:
-            out, i = out + re.escape(pat[i]), i + 1
-    return re.compile("^" + out + "$")
-
-
-def glob_match(pat, path):
-    return bool(glob_re(pat).match(path))
+glob_re, glob_match = rulemap.glob_re, rulemap.glob_match   # one glob syntax for kinds and rule lists
 
 
 def kinds_of(path, table):
@@ -806,7 +788,12 @@ def row_matches(when, f, kinds, keywords):
 
 
 def pick_rule_files(wt, files, conf):
-    """Adds "kinds" and "rule_files" to each changed file. Returns {"index", "warning", "files"}."""
+    """Adds "kinds" and "rule_files" to each changed file. Returns {"index", "warning", "files"}, plus "source" and
+    "reasons" ({rule file: [why]}) when the repo has a rule list (rulemap.py); without one the rules index's "Load when"
+    text is matched by kind keywords as before."""
+    rl = rulemap.load(wt)
+    if rl is not None:
+        return pick_from_rule_list(wt, files, conf, rl)
     index_rel = conf["rules_index"]
     path = os.path.join(wt, index_rel)
     info = {"index": index_rel, "warning": None, "files": []}
@@ -838,6 +825,28 @@ def pick_rule_files(wt, files, conf):
         info["warning"] = ((info["warning"] + "; ") if info["warning"] else "") + \
             "named in the index but missing: " + ", ".join(sorted(missing))
     return info
+
+
+def pick_from_rule_list(wt, files, conf, rl):
+    """pick_rule_files through the repo's rule list: every reason a rule file matched is kept."""
+    for f in files:
+        f["kinds"] = kinds_of(f["path"], conf["kinds"])
+        f["rule_files"] = []
+    live = [f for f in files if f["status"] != "D"]
+    matches = rulemap.rules_for(wt, paths=[f["path"] for f in live],
+                                added=[f["path"] for f in live if f["status"] == "A"],
+                                read=rulemap.file_reader(wt), rule_list=rl)
+    by_path = {f["path"]: f for f in live}
+    for m in matches:
+        for p in m["paths"]:
+            if p in by_path:
+                by_path[p]["rule_files"].append(m["file"])
+    warns = list(rl["warnings"])
+    missing = [m["file"] for m in matches if not os.path.isfile(os.path.join(wt, m["file"]))]
+    if missing:
+        warns.append("named in the rule list but missing: " + ", ".join(missing))
+    return {"index": rl["source"], "source": "rule list", "warning": "; ".join(warns) or None,
+            "files": [m["file"] for m in matches], "reasons": {m["file"]: m["reasons"] for m in matches}}
 
 
 # ---------------------------------------------------------------- entry points (Laravel)
@@ -1119,7 +1128,10 @@ def write_setup_md(setup):
         if counts:
             L.append("By kind: " + ", ".join(f"{k} {n}" for k, n in sorted(counts.items(), key=lambda x: -x[1])) + ".")
         rf = setup.get("rules") or {}
-        if rf.get("files"):
+        if rf.get("reasons"):
+            L.append(f"Rule files picked (from the rule list in {rf.get('index')}):")
+            L += rulemap.brief_lines([{"file": x, "reasons": rf["reasons"].get(x) or []} for x in rf["files"]])
+        elif rf.get("files"):
             L.append("Rule files picked: " + ", ".join(f"`{x}`" for x in rf["files"]) + ".")
         if rf.get("warning"):
             L.append(f"Rules note: {rf['warning']}.")

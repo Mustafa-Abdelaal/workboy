@@ -13,6 +13,9 @@ Keys (all optional):
   review             table for `workboy review`: kinds (kind = ["path pattern", ...], replaces the defaults),
                      rule_keywords (kind = ["word", ...]), rules_index ("docs/rules/index.md" by default),
                      deep_words (kind = ["regex", ...]: changed lines matching one go to the deep check)
+  rules              table: which rule files go with which paths (rulemap.py has the format): index (a markdown
+                     rules index with a Paths column), always = ["rule file", ...], paths (rule file = ["glob", ...]),
+                     words (rule file = ["word", ...]). Unknown keys inside it are warnings, not errors.
 """
 
 import os
@@ -21,7 +24,7 @@ import tomllib
 
 FILENAME = ".workboy.toml"
 KEYS = ("profile", "pipeline", "tools", "env", "allow", "commit_trailers", "test_lock_tools", "land_push", "worker_hooks",
-        "review")
+        "review", "rules")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DEFAULT_TEST_LOCK_TOOLS = ["test", "check"]
@@ -84,10 +87,43 @@ def _review(rv, errs):
     return out
 
 
+RULES_KEYS = ("index", "always", "paths", "words")
+
+
+def _rules(rc, errs):
+    """The [rules] table: index (a path), always (a list of rule files), paths and words (tables of rule file = string
+    list). Returns the table with a "warnings" list (unknown keys); wrong types are errors."""
+    out = {"warnings": []}
+    if not isinstance(rc, dict):
+        errs.append("rules must be a table")
+        return out
+    for k in rc:
+        if k not in RULES_KEYS:
+            out["warnings"].append(f"{FILENAME} rules: unknown key '{k}' ignored (known: {', '.join(RULES_KEYS)})")
+    if "index" in rc:
+        ix = rc["index"]
+        if not isinstance(ix, str) or not ix.strip() or os.path.isabs(ix) or ".." in ix.split("/"):
+            errs.append("rules.index must be a path inside the repo (relative, no '..')")
+        else:
+            out["index"] = ix.strip()
+    if "always" in rc:
+        out["always"] = _strings(rc, "always", errs)
+    for key in ("paths", "words"):
+        if key not in rc:
+            continue
+        t = rc[key]
+        if not isinstance(t, dict) or not all(isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v)
+                                              for v in t.values()):
+            errs.append(f"rules.{key} must be a table of \"rule file\" = [\"...\", ...]")
+        else:
+            out[key] = {n: list(v) for n, v in t.items()}
+    return out
+
+
 def empty(repo_dir=None):
     return {"path": None, "profile": None, "pipeline": None, "tools": {}, "env": {}, "allow": [],
             "commit_trailers": [], "test_lock_tools": list(DEFAULT_TEST_LOCK_TOOLS), "land_push": True, "worker_hooks": False,
-            "review": {}}
+            "review": {}, "rules": None}
 
 
 def load(repo_dir):
@@ -152,6 +188,8 @@ def load(repo_dir):
             cfg["worker_hooks"] = raw["worker_hooks"]
     if "review" in raw:
         cfg["review"] = _review(raw["review"], errs)
+    if "rules" in raw:
+        cfg["rules"] = _rules(raw["rules"], errs)
     if errs:
         raise ConfigError(f"{path}:\n  - " + "\n  - ".join(errs))
     return cfg

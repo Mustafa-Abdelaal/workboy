@@ -55,6 +55,30 @@ class Frontmatter(unittest.TestCase):
                          ("open", "hitl", "", [], [], "05-thing", "Thing"))   # unknown mode = never unattended
 
 
+class TicketBody(unittest.TestCase):
+    def test_rules_inside_the_body_are_kept(self):
+        text = "---\nstatus: open\n---\n# Real title\n\nFirst part `a/b.py`.\n\n---\n\n# a\nSecond part.\n"
+        t = wq.Ticket("/x/01-t.md", text)
+        self.assertEqual(t.title, "Real title")
+        self.assertIn("First part", t.body)
+        self.assertIn("Second part", t.body)
+        self.assertEqual(wq.split_frontmatter("# no header\n---\nx")[1], "# no header\n---\nx")
+
+    def test_close_ticket_file(self):
+        d = os.path.realpath(__import__("tempfile").mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "t.md")
+        write(p, "---\nstatus: open\nmode: afk\n---\n# T\n\n---\nstatus: open in the body stays\n")
+        self.assertTrue(wq.close_ticket_file(p))
+        self.assertEqual(read(p), "---\nstatus: closed\nmode: afk\n---\n# T\n\n---\nstatus: open in the body stays\n")
+        self.assertFalse(wq.close_ticket_file(p))
+        write(p, "---\nmode: afk\n---\n# T\n")
+        self.assertTrue(wq.close_ticket_file(p))
+        self.assertEqual(wq.Ticket(p, read(p)).status, "closed")
+        self.assertTrue(wq.map_outside_repo("/a/repo", "/a/other/map"))
+        self.assertFalse(wq.map_outside_repo("/a/repo", "/a/repo/docs/map"))
+
+
 class Tickets(unittest.TestCase):
     def setUp(self):
         self.d = os.path.join(os.path.realpath(__import__("tempfile").mkdtemp()), "map")
@@ -264,6 +288,31 @@ class QueueRuns(QueueBase):
         rc, out = self.run_queue()
         self.assertEqual(rc, 1)
         self.assertIn("not closed", out)
+
+    def test_map_outside_the_repo_is_closed_by_the_queue(self):
+        p = self.pipeline('''
+            [[stage]]
+            id = "touch"
+            kind = "shell"
+            cmd = "echo x >> notes.txt"
+            [[stage]]
+            id = "pub"
+            kind = "publish"
+            mode = "land"
+        ''', cleanup=True)
+        shutil.copy(p, os.path.join(self.repo, "p.toml"))
+        git("add", "-A", cwd=self.repo)
+        git("commit", "-q", "-m", "pipe", cwd=self.repo)
+        outside = os.path.realpath(__import__("tempfile").mkdtemp(prefix="workboy-outside-map-"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        write(os.path.join(outside, "tickets", "t01-a.md"), ticket_text())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = wq.run_queue(self.repo, outside, say=lambda m: print(m))
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(wq.load_tickets(outside)["t01-a"].status, "closed")
+        self.assertIn("the queue set `status: closed`", out.getvalue())
+        self.assertIn("the queue set `status: closed`", read(os.path.join(engine.rdir(self.common, "t01-a"), "events.log")))
 
     def test_closed_run_slug_gets_a_suffix(self):
         self.tickets(t01_a={})

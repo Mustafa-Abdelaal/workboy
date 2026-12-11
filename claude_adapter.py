@@ -196,6 +196,21 @@ def context_block(paths):
     return "\n\n".join(parts) + "\n"
 
 
+def rules_block(matches):
+    """The repo's rule files that match this work (engine.rule_matches), each with why, to read before editing."""
+    if not matches:
+        return ""
+    lines = []
+    for m in matches:
+        rs = m.get("reasons") or []
+        more = f" (and {len(rs) - 3} more)" if len(rs) > 3 else ""
+        lines.append(f"- `{m['file']}`: " + "; ".join(rs[:3]) + more)
+    return ("## Rule files: read these before editing\n"
+            "These are the repo's rule files that match the paths this work touches, with why each one matched. Read "
+            "them before your first edit; you do not need the repo's rules index or table of contents. A line that "
+            "starts with \"if you add\" applies only when you create such a file.\n\n" + "\n".join(lines) + "\n")
+
+
 # ---------------------------------------------------------------- prompt
 
 def answers_block(mode, decisions_path):
@@ -229,6 +244,9 @@ def build_prompt(spec, home, stage_text, tools_note="", escalation_text="", with
     ctx = context_block(spec.get("context") or [])
     if ctx:
         parts.append(ctx)
+    rules = rules_block(spec.get("rule_list") or [])
+    if rules:
+        parts.append(rules)
     if escalation_text:
         parts.append("## An earlier attempt did not finish\n" + escalation_text.rstrip() + "\n")
     parts.append("## Your stage\n" + stage_text.rstrip() + "\n")
