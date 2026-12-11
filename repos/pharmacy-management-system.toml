@@ -1,0 +1,11 @@
+# workboy settings for PMS (rx-backend, ~/Projects/pharmacy-management-system). Kept here, in the private data
+# folder, so the team repo carries no workboy file. See the README section "Where a repo's settings live".
+profile = "pms"
+pipeline = "~/Projects/workboy/pipelines/pms-ticket.toml"   # one /plan ticket per run; pms-feature.toml needs --pipeline
+commit_trailers = ["Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"]   # used only by a publish stage with mode = "land"
+test_lock_tools = ["test", "phpstan"]
+land_push = true
+worker_hooks = false   # workers run without PMS's own Claude Code hooks
+
+[review]
+rules_index = "docs/rules/index.md"
