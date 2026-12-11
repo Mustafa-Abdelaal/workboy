@@ -212,10 +212,10 @@ Goal: each agent loads as little as possible and still gets everything it needs.
 | 1 | Writing rules in `~/.claude/CLAUDE.md`: talk like a normal person, codes only where the reader can look them up, explain made-up names every time, full context for code, plain PR comments | ✅ done 2026-12-10 |
 | 2 | workboy as its own repo at `~/Projects/workboy`, the old workboard moved into `data/`, links at the old paths, every reference updated | ✅ done 2026-12-10 |
 | 3 | Every run reports its progress into `data/runs/` | ✅ done 2026-12-10 (workboy commit `41b5ed3`, `runstatus.py`) |
-| 4 | `workboy review`, then retire the pr-review skill | all three parts built 2026-12-11: setup, agent stages, then verdicts, posting and settling old threads (workboy commits `b280cfc`, `5266da0`, `review_post.py`); next: a first real review of an open PR, then retire the pr-review skill |
-| 5 | `workboy dashboard` | |
-| 6 | The plan skill in thoth | |
-| 7 | The per-repo list of which rules go with which folders, PMS first | |
+| 4 | `workboy review`, then retire the pr-review skill | ✅ done 2026-12-11: setup, agent stages, verdicts, posting, settling earlier threads, `--reparse` (commits `b280cfc`, `5266da0`, `594a78d`); first real review on PR 17173 posted thread 115291; old pr-review skill retired |
+| 5 | `workboy dashboard` | ✅ done 2026-12-11 (commit `681d542`, `dashboard.py`) |
+| 6 | The plan skill in thoth | ✅ done 2026-12-11 (`isupply-thoth/skills.local/plan`, linked as `/plan`) |
+| 7 | The per-repo list of which rules go with which folders, PMS first | ✅ built 2026-12-11 (commit `155676e`, `rulemap.py`); PMS's index gets its Paths column on branch `docs/rules-index-load-when`, not pushed |
 
 ## Later: where workboy could go
 
