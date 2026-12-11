@@ -1,7 +1,7 @@
 # workboy v2: the plan
 
 > **Read this first.** The agreed plan (2026-12-10) for turning workboy into the owner's one tool for building, reviewing and tracking work.
-> **State:** every step in the build order is built (2026-12-11); the guide to every command is the tool's `README.md`.
+> **State:** every step in the build order is built (2026-12-11); the PMS docs branch for step 7 waits for the owner's review; the guide to every command is the tool's `README.md`.
 > **Next step:** use it on real work; ideas for later are at the bottom.
 
 ## What workboy becomes
@@ -215,7 +215,7 @@ Goal: each agent loads as little as possible and still gets everything it needs.
 | 4 | `workboy review`, then retire the pr-review skill | ✅ done 2026-12-11: setup, agent stages, verdicts, posting, settling earlier threads, `--reparse` (commits `b280cfc`, `5266da0`, `594a78d`); first real review on PR 17173 posted thread 115291; old pr-review skill retired |
 | 5 | `workboy dashboard` | ✅ done 2026-12-11 (commit `681d542`, `dashboard.py`) |
 | 6 | The plan skill in thoth | ✅ done 2026-12-11 (`isupply-thoth/skills.local/plan`, linked as `/plan`) |
-| 7 | The per-repo list of which rules go with which folders, PMS first | ✅ built 2026-12-11 (commit `155676e`, `rulemap.py`); PMS's index gets its Paths column on branch `docs/rules-index-load-when`, not pushed |
+| 7 | The per-repo list of which rules go with which folders, PMS first | ✅ tool built 2026-12-11 (commit `155676e`, `rulemap.py`). PMS docs restructure (slim `CLAUDE.md`, module index with entry docs, path-scoped rule files, known-issues index, insurance folder, six new module docs) is on local branch `docs/agent-context` in `~/Projects/pms-docs-agent-context`, waiting for the owner's review and push; it includes the old `docs/rules-index-load-when` commit |
 
 ## Later: where workboy could go
 
@@ -226,3 +226,5 @@ Not now. Written down so it isn't lost:
 - **Backlog in the dashboard:** add, size, order and start backlog items from the page, so `data/backlog/` is managed there.
 - **Hosting** for remote runs, once the local version is solid.
 - **Sharing workboy with the team**, once it's stable. The tool repo already holds no private data, which keeps that option open.
+
+- 2026-12-11: repo settings can live in `data/repos/<repo>.toml` (with a `repo =` key naming the checkout), so team repos carry no workboy file; PMS's is `data/repos/pharmacy-management-system.toml`. New pipeline `pipelines/pms-ticket.toml` builds one `/plan` ticket; a ticket whose run only pushed a branch is marked `pushed` and its dependents wait until it's merged into `origin/main` (workboy commits `9bde007`, `6256734`, `2ee83cb`).
