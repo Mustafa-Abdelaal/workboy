@@ -1,6 +1,8 @@
 // workboy dashboard page. The server sends raw files and JSON; this file renders them.
 // Untrusted text (review files hold PR text other people wrote) only ever reaches the page as text nodes, or as
 // Markdown rendered by marked with raw HTML escaped and then rebuilt node by node through an allowlist (sanitize).
+// The decorations added after that (status pills, table column shapes, the table of contents) only split existing
+// text nodes and wrap them in our own elements, built with createElement and textContent.
 // Nothing here assigns innerHTML.
 "use strict";
 
@@ -19,7 +21,7 @@ const REVIEW_RE = /^reviews\/([A-Za-z0-9][A-Za-z0-9._-]*)\/(REVIEW-\d{4}-\d{2}-\
 const LABEL_RE = /^\W*([FT]\d+)\b/i;
 
 const S = { mode: "files", file: null, files: [], open: new Set([""]), runs: [], run: null, tail: null, logSize: 0,
-            drafts: {}, rawView: false };
+            drafts: {}, rawView: false, filter: "", tocObs: null };
 
 // ---------------------------------------------------------------- small helpers
 
@@ -33,6 +35,22 @@ function el(tag, attrs, ...kids) {
   }
   for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) e.append(c);   // strings become text nodes
   return e;
+}
+
+const SVGNS = "http://www.w3.org/2000/svg";
+function icon(name, cls) {   // one of the symbols drawn in index.html
+  const s = document.createElementNS(SVGNS, "svg");
+  s.setAttribute("class", "ico" + (cls ? " " + cls : ""));
+  s.setAttribute("aria-hidden", "true");
+  const u = document.createElementNS(SVGNS, "use");
+  u.setAttribute("href", "#i-" + name);
+  s.append(u);
+  return s;
+}
+
+function store(key, value) {   // localStorage holds only display preferences
+  try { if (value === undefined) return localStorage.getItem(key); localStorage.setItem(key, value); } catch {}
+  return null;
 }
 
 async function getJSON(url) {
@@ -62,11 +80,40 @@ function when(iso) {
   return isNaN(d) ? iso : d.toLocaleString();
 }
 
+function ago(ms) {   // "3 min ago"; ms is a time in milliseconds
+  if (!ms || isNaN(ms)) return "";
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 45) return "just now";
+  if (s < 3600) return Math.round(s / 60) + " min ago";
+  if (s < 86400) return Math.round(s / 3600) + " h ago";
+  if (s < 86400 * 14) return Math.round(s / 86400) + " d ago";
+  return new Date(ms).toLocaleDateString();
+}
+
 function q(params) { return new URLSearchParams(params).toString(); }
 
 function decode(s) {   // null when the text is not valid percent-encoding (a bare "%" in a link)
   try { return decodeURIComponent(s); } catch { return null; }
 }
+
+// ---------------------------------------------------------------- theme
+
+const THEMES = ["system", "light", "dark"];
+function applyTheme(t) {
+  if (!THEMES.includes(t)) t = "system";
+  const root = document.documentElement;
+  if (t === "system") delete root.dataset.theme; else root.dataset.theme = t;
+  const b = document.getElementById("theme");
+  b.replaceChildren(icon(t === "light" ? "sun" : t === "dark" ? "moon" : "auto"));
+  b.title = t === "system" ? "theme: follows the system (click for light)" : `theme: ${t} (click to change)`;
+  b.dataset.theme = t;
+}
+applyTheme(store("wb-theme"));
+document.getElementById("theme").addEventListener("click", (ev) => {
+  const t = THEMES[(THEMES.indexOf(ev.currentTarget.dataset.theme) + 1) % THEMES.length];
+  store("wb-theme", t);
+  applyTheme(t);
+});
 
 // ---------------------------------------------------------------- Markdown, rendered then sanitised
 
@@ -136,6 +183,7 @@ function renderMarkdown(text, baseDir) {
       a.addEventListener("click", (ev) => { ev.preventDefault(); if (target) go("file", target); });
     } catch { inert(a); }
   }
+  try { decorate(box); } catch { /* decoration is a nicety; the sanitised text is already in place */ }
   return box;
 }
 
@@ -156,6 +204,206 @@ function joinPath(dir, rel) {   // undefined when rel is not valid percent-encod
   return parts.join("/");
 }
 
+// ---------------------------------------------------------------- decoration of rendered Markdown
+// Everything below works on the sanitised tree and only ever creates our own elements with text content.
+
+// Known status words, lower case, and the colour family each gets. Longest first, so "not fixed" wins over "fixed".
+const TONE = new Map([
+  ["critical", "crit"], ["major", "red"], ["minor", "amber"], ["nit", "gray"],
+  ["not fixed", "red"], ["partly fixed", "amber"], ["partially fixed", "amber"], ["fixed", "green"],
+  ["disputed", "violet"], ["won't fix", "gray"], ["wont fix", "gray"],
+  ["running", "blue"], ["in progress", "blue"], ["active", "blue"], ["open", "blue"],
+  ["done", "green"], ["merged", "green"], ["passed", "green"], ["closed", "gray"],
+  ["failed", "red"], ["blocked", "red"], ["incomplete", "red"],
+  ["parked", "amber"], ["waiting", "amber"], ["paused", "amber"],
+  ["approved", "green"], ["approve", "green"], ["rejected", "red"], ["reject", "red"],
+  ["pending", "gray"], ["todo", "gray"], ["planned", "gray"], ["next", "violet"],
+]);
+const PHRASES = [...TONE.keys()].sort((a, b) => b.length - a.length);
+const SEVERITY = new Set(["Critical", "Major", "Minor", "Nit"]);   // may lead a sentence: "Major The list…"
+const EMOJI_RE = /(✅|✔️|❌|⚠️?|ℹ️?|🟢|🔴|🟡)/u;
+const EMOJI_TONE = { "✅": "green", "✔️": "green", "❌": "red", "⚠": "amber", "⚠️": "amber", "ℹ": "blue", "ℹ️": "blue",
+                     "🟢": "green", "🔴": "red", "🟡": "amber" };
+
+function pill(text, tone, extra) { return el("span", { class: `pill t-${tone}${extra ? " " + extra : ""}` }, text); }
+
+function firstText(node) {   // the first text node at the start of node, unless it sits in code or a link
+  let n = node;
+  while (n && n.nodeType === Node.ELEMENT_NODE) {
+    if (/^(CODE|PRE|A|INPUT)$/.test(n.tagName) || n.classList.contains("pill")) return null;
+    n = n.firstChild;
+    while (n && n.nodeType === Node.TEXT_NODE && !n.nodeValue.trim() && n.nextSibling) n = n.nextSibling;
+  }
+  return n && n.nodeType === Node.TEXT_NODE ? n : null;
+}
+
+// Turns the leading words of one text node into pills: "T1 · not fixed · Major The list…" or "done 2026-12-10".
+// heading: only a labelled heading (T1, F2, …) gets pills, so a plain "## Next steps" stays a heading.
+// A status word counts only when it stands alone or is followed by a separator (· : — , ( or a date); a severity
+// word in its usual capitals may also lead a sentence. Returns true when it changed anything.
+function leadPills(node, heading) {
+  const tn = firstText(node);
+  if (!tn) return false;
+  let rest = tn.nodeValue;
+  const out = [];
+  if (heading) {
+    const id = rest.match(/^\s*([FT]\d+)\b/);
+    if (!id) return false;
+    out.push(rest.slice(0, id.index + id[0].length - id[1].length), el("span", { class: "tag" }, id[1]));
+    rest = rest.slice(id.index + id[0].length);
+    const sep = rest.match(/^\s*·\s*/);
+    if (!sep) { tn.replaceWith(...out, rest); return true; }
+    out.push(" ", el("span", { class: "sep" }, "·"), " ");
+    rest = rest.slice(sep[0].length);
+  }
+  for (let i = 0; i < 6 && rest; i++) {
+    const lead = rest.match(/^\s+/);
+    if (lead) { out.push(lead[0]); rest = rest.slice(lead[0].length); }
+    const em = rest.match(EMOJI_RE);
+    if (em && em.index === 0) {
+      out.push(el("span", { class: `emo t-${EMOJI_TONE[em[0]] || "gray"}` }, em[0]));
+      rest = rest.slice(em[0].length);
+      continue;
+    }
+    const low = rest.toLowerCase();
+    const word = PHRASES.find((p) => low.startsWith(p));
+    if (word) {
+      const text = rest.slice(0, word.length), after = rest.slice(word.length);
+      const ends = /^(\s*([·:—–|,(]|-\s|$)|\s+\d{4}-\d{2}-\d{2})/.test(after);
+      const sevLead = SEVERITY.has(text) && /^\s/.test(after);
+      if (!ends && !sevLead) break;
+      out.push(pill(text, TONE.get(word), word === "running" ? "pulse" : ""));
+      rest = after;
+    } else {
+      const code = heading ? rest.match(/^[A-Z]{1,3}\d{1,3}\b/) : null;   // a rule code such as L14
+      if (!code) break;
+      out.push(el("span", { class: "tag soft" }, code[0]));
+      rest = rest.slice(code[0].length);
+    }
+    const sep = rest.match(/^\s*·\s*/);
+    if (!sep) break;
+    out.push(" ", el("span", { class: "sep" }, "·"), " ");
+    rest = rest.slice(sep[0].length);
+  }
+  if (!out.some((o) => typeof o !== "string")) return false;
+  if (rest) out.push(rest);
+  tn.replaceWith(...out.filter((o) => o !== ""));
+  return true;
+}
+
+function emojiPills(box) {   // ✅ ❌ ⚠️ ℹ️ anywhere in prose, outside code
+  const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => n.parentElement.closest("code, pre, .emo") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
+  const hits = [];
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) if (EMOJI_RE.test(n.nodeValue)) hits.push(n);
+  for (const n of hits) {
+    const parts = n.nodeValue.split(new RegExp(EMOJI_RE.source, "gu"));
+    n.replaceWith(...parts.map((p, i) => i % 2 ? el("span", { class: `emo t-${EMOJI_TONE[p] || "gray"}` }, p) : p)
+                         .filter((p) => p !== ""));
+  }
+}
+
+// Each column gets a shape from its own text: short values stay on one line, long prose gets room to breathe,
+// long unbroken tokens (paths, ids) may break anywhere instead of pushing the table wide.
+function shapeTable(t) {
+  const rows = [...t.rows];
+  const body = [...t.tBodies].flatMap((b) => [...b.rows]);
+  const cols = Math.max(0, ...rows.map((r) => r.cells.length));
+  for (let c = 0; c < cols; c++) {
+    const texts = body.map((r) => (r.cells[c] ? r.cells[c].textContent.trim() : "")).filter(Boolean);
+    const head = t.tHead && t.tHead.rows[0] && t.tHead.rows[0].cells[c] ? t.tHead.rows[0].cells[c].textContent.trim() : "";
+    const max = Math.max(0, ...texts.map((s) => s.length));
+    const avg = texts.length ? texts.reduce((a, s) => a + s.length, 0) / texts.length : 0;
+    const words = texts.length ? texts.reduce((a, s) => a + s.split(/\s+/).length, 0) / texts.length : 0;
+    let cls;
+    if (texts.length && texts.every((s) => /^[-+]?[$€£]\s?[\d.,]+$|^[-+]?\d[\d,]*\.\d+%?$|^[-+]?\d+%$|^—$/.test(s))) cls = "c-num";
+    else if (max <= 24) cls = "c-tight";
+    else if (words < 2.5) cls = "c-code";
+    else if (avg >= 70) cls = "c-prose";
+    else cls = "c-text";
+    for (const r of rows) if (r.cells[c]) r.cells[c].classList.add(cls);
+    if ((cls === "c-tight" || cls === "c-num") && head.length > 24 && t.tHead) t.tHead.rows[0].cells[c].classList.add("wrap");
+  }
+}
+
+function softBreaks(cell) {   // a path may break after each slash instead of mid-word
+  const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+  const hits = [];
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) if (/[/\\]|::/.test(n.nodeValue)) hits.push(n);
+  for (const n of hits) {
+    const parts = n.nodeValue.split(/(?<=[/\\]|::)/);
+    n.replaceWith(...parts.flatMap((p, i) => (i < parts.length - 1 ? [p, document.createElement("wbr")] : [p])));
+  }
+}
+
+function shortDir(d) { return d.length > 30 ? d.slice(0, 6) + "…" + d.slice(-22) : d; }
+
+function slug(i) { return "sec-" + i; }
+
+function decorate(box) {
+  for (const t of box.querySelectorAll("table")) {
+    shapeTable(t);
+    const wrap = el("div", { class: "tbl" });
+    const outer = el("div", { class: "tbl-outer" }, wrap);
+    t.replaceWith(outer);
+    wrap.append(t);
+    wrap.addEventListener("scroll", () => edge(wrap), { passive: true });
+    for (const td of t.querySelectorAll("td")) { leadPills(td, false); if (td.classList.contains("c-code")) softBreaks(td); }
+  }
+  box.querySelectorAll("h1, h2, h3, h4").forEach((h, i) => { h.id = slug(i); leadPills(h, true); });
+  for (const bq of box.querySelectorAll("blockquote")) {
+    const first = bq.querySelector("p > strong:first-child");
+    if (first && /read this first/i.test(first.textContent)) bq.classList.add("lead");
+  }
+  emojiPills(box);
+}
+
+function fitTables(root) {   // a table wider than its column scrolls inside its own box, never the page
+  for (const w of (root || document).querySelectorAll(".tbl")) {
+    w.classList.remove("scroll");
+    const t = w.firstElementChild;
+    if (t && t.offsetWidth > w.clientWidth + 1) w.classList.add("scroll");
+    edge(w);
+  }
+}
+
+function edge(w) {   // a soft shadow on the right edge while more of a scrolling table hides there
+  const outer = w.parentElement;
+  if (outer && outer.classList.contains("tbl-outer"))
+    outer.classList.toggle("more", w.classList.contains("scroll") && w.scrollLeft + w.clientWidth < w.scrollWidth - 2);
+}
+window.addEventListener("resize", () => fitTables());
+
+function buildToc(box) {
+  if (S.tocObs) { S.tocObs.disconnect(); S.tocObs = null; }
+  const hs = [...box.querySelectorAll("h2, h3")];
+  if (hs.length < 4) return null;
+  const links = new Map();
+  const list = el("ol");
+  for (const h of hs) {
+    const a = el("a", { href: "#", class: h.tagName === "H3" ? "sub" : null, title: h.textContent.trim(),
+                        onclick: (ev) => { ev.preventDefault(); h.scrollIntoView({ behavior: "smooth", block: "start" }); } },
+                 h.textContent.trim());
+    links.set(h, a);
+    list.append(el("li", {}, a));
+  }
+  const nav = el("nav", { class: "toc", "aria-label": "on this page" },
+                 el("div", { class: "toc-title" }, icon("list"), "On this page"), list);
+  const view = document.getElementById("view");
+  let queued = false;
+  const mark = () => {   // the current section: the last heading above the bar's bottom edge
+    queued = false;
+    const top = view.getBoundingClientRect().top + 90;
+    const cur = hs.filter((h) => h.getBoundingClientRect().top < top).pop() || hs[0];
+    for (const [h, a] of links) a.classList.toggle("on", h === cur);
+  };
+  const onScroll = () => { if (!queued) { queued = true; requestAnimationFrame(mark); } };
+  view.addEventListener("scroll", onScroll, { passive: true });
+  S.tocObs = { disconnect: () => view.removeEventListener("scroll", onScroll) };
+  requestAnimationFrame(mark);
+  return nav;
+}
+
 // ---------------------------------------------------------------- navigation
 
 function go(mode, arg) {
@@ -170,9 +418,9 @@ function route() {
   else S.mode = "files";
   document.getElementById("tab-files").classList.toggle("on", S.mode === "files");
   document.getElementById("tab-runs").classList.toggle("on", S.mode === "runs");
-  document.getElementById("tree").classList.toggle("hidden", S.mode !== "files");
+  document.getElementById("side").classList.toggle("hidden", S.mode !== "files");
   if (S.mode === "files") { if (S.file) for (const d of dirsOf(S.file)) S.open.add(d); drawTree(); showFile(); }
-  else showRuns();
+  else { if (S.tocObs) { S.tocObs.disconnect(); S.tocObs = null; } showRuns(); }
 }
 
 function dirsOf(path) {
@@ -183,137 +431,265 @@ function dirsOf(path) {
 
 // ---------------------------------------------------------------- file browser
 
+try { for (const p of JSON.parse(store("wb-open") || "[]")) if (typeof p === "string") S.open.add(p); } catch {}
+function saveOpen() { store("wb-open", JSON.stringify([...S.open].slice(0, 200))); }
+
 async function loadTree() {
   try { S.files = await getJSON("/api/tree"); } catch (e) { S.files = []; }
   drawTree();
 }
 
+function fileIcon(path) {
+  if (/\.md$/i.test(path)) return icon("file-text", "f-md");
+  if (/\.json$/i.test(path)) return icon("braces", "f-json");
+  return icon("file", "f-other");
+}
+
+function isBackup(path) { return /\.bak(-[\w-]+)?$/i.test(path); }
+
+function fileLink(path, label, meta) {
+  return el("a", { href: "#file=" + encodeURIComponent(path), class: "row file" + (path === S.file ? " on" : "") +
+                   (isBackup(path) ? " dim" : ""), title: path },
+            fileIcon(path), el("span", { class: "name" }, label), meta ? el("span", { class: "meta" }, meta) : null);
+}
+
+function recentFiles(n) {
+  return S.files.filter((f) => !isBackup(f.path) && !/(^|\/)\./.test(f.path))
+                .sort((a, b) => b.mtime - a.mtime).slice(0, n);
+}
+
 function drawTree() {
+  const t = document.getElementById("tree");
+  const words = S.filter.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length) {
+    const hits = S.files.filter((f) => words.every((w) => f.path.toLowerCase().includes(w)));
+    const list = el("div", { class: "flat" }, hits.slice(0, 300).map((f) => {
+      const parts = f.path.split("/");
+      const a = fileLink(f.path, parts.pop());
+      if (parts.length) a.append(el("span", { class: "meta path" }, parts.join("/")));
+      return a;
+    }));
+    t.replaceChildren(el("div", { class: "side-label" }, `${hits.length} matching`),
+                      hits.length ? list : el("p", { class: "side-empty" }, "No file matches that filter."));
+    return;
+  }
   const root = { dirs: new Map(), files: [] };
   for (const f of S.files) {
     const parts = f.path.split("/");
     let node = root;
     for (const p of parts.slice(0, -1)) {
-      if (!node.dirs.has(p)) node.dirs.set(p, { dirs: new Map(), files: [] });
+      if (!node.dirs.has(p)) node.dirs.set(p, { dirs: new Map(), files: [], count: 0 });
       node = node.dirs.get(p);
+      node.count++;
     }
     node.files.push(f.path);
   }
   const build = (node, prefix) => {
-    const box = el("div");
+    const box = el("div", { class: prefix ? "kids" : "roots" });
     for (const [name, sub] of [...node.dirs.entries()].sort()) {
       const path = prefix ? prefix + "/" + name : name;
-      const d = el("details", { open: S.open.has(path) }, el("summary", {}, name + "/"));
-      d.addEventListener("toggle", () => { d.open ? S.open.add(path) : S.open.delete(path); });
+      const open = S.open.has(path);
+      const d = el("details", { open },
+        el("summary", { class: "row dir" + (S.file && S.file.startsWith(path + "/") ? " has-on" : "") },
+           icon("chevron", "chev"), icon(open ? "folder-open" : "folder", "f-dir"),
+           el("span", { class: "name" }, name), el("span", { class: "meta count" }, String(sub.count))));
+      d.addEventListener("toggle", () => {
+        d.open ? S.open.add(path) : S.open.delete(path);
+        d.querySelector(":scope > summary .f-dir use").setAttribute("href", d.open ? "#i-folder-open" : "#i-folder");
+        saveOpen();
+      });
       d.append(build(sub, path));
       box.append(d);
     }
-    for (const path of node.files.sort()) {
-      box.append(el("a", { href: "#file=" + encodeURIComponent(path), class: path === S.file ? "on" : null, title: path },
-                    path.split("/").pop()));
-    }
+    for (const path of node.files.sort()) box.append(fileLink(path, path.split("/").pop()));
     return box;
   };
-  const t = document.getElementById("tree");
-  t.replaceChildren(build(root, ""));
+  const parts = [];
+  const recent = recentFiles(5);
+  if (recent.length) {
+    parts.push(el("div", { class: "side-label" }, icon("clock"), "Recently changed"),
+               el("div", { class: "recent" }, recent.map((f) => {
+                 const parts = f.path.split("/");
+                 const a = fileLink(f.path, el("span", { class: "two" }, el("span", {}, parts.pop()),
+                                               el("span", { class: "dirpart" }, shortDir(parts.join("/")) || "data")),
+                                    ago(f.mtime * 1000));
+                 a.classList.add("tall");
+                 return a;
+               })));
+  }
+  parts.push(el("div", { class: "side-label" }, icon("folder"), "data"));
+  parts.push(S.files.length ? build(root, "") : el("p", { class: "side-empty" }, "data/ is empty."));
+  t.replaceChildren(...parts);
+}
+
+const filterBox = document.getElementById("filter");
+filterBox.addEventListener("input", () => { S.filter = filterBox.value; drawTree(); });
+filterBox.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") { filterBox.value = ""; S.filter = ""; drawTree(); filterBox.blur(); }
+  if (ev.key === "Enter") { const a = document.querySelector("#tree .flat a"); if (a) a.click(); }
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "/" && S.mode === "files" && !/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)) {
+    ev.preventDefault(); filterBox.focus(); filterBox.select();
+  }
+});
+
+function crumbs(path) {
+  const parts = path.split("/");
+  const box = el("div", { class: "crumbs" }, icon("folder", "f-dir"));
+  parts.forEach((p, i) => {
+    if (i) box.append(el("span", { class: "slash" }, "/"));
+    box.append(el("span", { class: i === parts.length - 1 ? "here" : null }, p));
+  });
+  return box;
+}
+
+function bar(...kids) { return el("div", { class: "bar" }, ...kids); }
+
+function emptyFiles(view) {
+  const recent = recentFiles(8);
+  view.replaceChildren(el("div", { class: "page" }, el("div", { class: "empty" },
+    icon("brand", "big"),
+    el("h1", {}, "Your data folder"),
+    el("p", {}, "Pick a file on the left, or press / to filter. Markdown is shown rendered and reloads by itself when the file changes."),
+    recent.length ? el("div", { class: "recent-cards" }, recent.map((f) =>
+      el("a", { class: "card-link", href: "#file=" + encodeURIComponent(f.path) }, fileIcon(f.path),
+         el("span", { class: "name" }, f.path), el("span", { class: "meta" }, ago(f.mtime * 1000))))) : null)));
 }
 
 async function showFile(keepScroll) {
   const view = document.getElementById("view");
-  if (!S.file) {
-    view.replaceChildren(el("p", {}, "Pick a file on the left. Markdown is shown rendered; it reloads when it changes."));
-    return;
-  }
+  if (!S.file) { if (S.tocObs) { S.tocObs.disconnect(); S.tocObs = null; } emptyFiles(view); return; }
   const path = S.file, scroll = view.scrollTop;
   let text;
   try { text = await getText("/api/file?" + q({ path })); }
-  catch (e) { view.replaceChildren(el("p", { class: "err" }, `${path}: ${e.message}`)); return; }
+  catch (e) {
+    view.replaceChildren(bar(crumbs(path)), el("div", { class: "page" }, el("p", { class: "err" }, `${path}: ${e.message}`)));
+    return;
+  }
   if (path !== S.file || S.mode !== "files") return;
   const isMd = /\.md$/i.test(path);
-  const crumbs = el("div", { class: "crumbs" }, el("span", {}, path));
-  if (isMd) crumbs.append(el("button", { onclick: () => { S.rawView = !S.rawView; showFile(true); } },
-                             S.rawView ? "show rendered" : "show raw"));
+  const info = S.files.find((f) => f.path === path);
+  const right = el("div", { class: "bar-right" });
+  if (info) right.append(el("span", { class: "meta", title: new Date(info.mtime * 1000).toLocaleString() },
+                            "changed " + ago(info.mtime * 1000)));
+  if (isMd) right.append(el("button", { class: "btn small", type: "button",
+                                        onclick: () => { S.rawView = !S.rawView; showFile(true); } },
+                            icon(S.rawView ? "eye" : "code"), S.rawView ? "Rendered" : "Raw"));
   let body;
   if (isMd && !S.rawView) body = renderMarkdown(text, path.split("/").slice(0, -1).join("/"));
   else {
     if (/\.json$/i.test(path)) { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* shown as is */ } }
     body = el("pre", { class: "raw" }, text);
   }
-  const parts = [crumbs];
+  const article = el("article", { class: "doc-main" });
   const m = path.match(REVIEW_RE);
-  if (m && isMd && !S.rawView) parts.push(await reviewPanel(m[1], m[2], body));
-  parts.push(body);
+  if (m && isMd && !S.rawView) article.append(await reviewPanel(m[1], m[2], body));
+  article.append(body);
   if (path !== S.file || S.mode !== "files") return;
-  view.replaceChildren(...parts);
-  if (keepScroll) view.scrollTop = scroll;
+  if (S.tocObs) { S.tocObs.disconnect(); S.tocObs = null; }
+  const toc = isMd && !S.rawView ? buildToc(body) : null;
+  const doc = el("div", { class: "doc" + (toc ? " with-toc" : "") }, article, toc);
+  view.replaceChildren(bar(crumbs(path), right), el("div", { class: "page" }, doc));
+  fitTables(view);
+  if (keepScroll) view.scrollTop = scroll; else view.scrollTop = 0;
 }
 
 // ---------------------------------------------------------------- review verdicts and posting
 
+const VERDICT_WORDS = { approve: "Approved", reject: "Rejected", pending: "No verdict yet", missing: "No Verdict line",
+                        unreadable: "Verdict line unreadable" };
+const VERDICT_TONE = { approve: "green", reject: "red", pending: "gray", missing: "gray", unreadable: "amber" };
+
+function verdictPill(v) { return pill(VERDICT_WORDS[v] || v, VERDICT_TONE[v] || "gray", "dot"); }
+
 async function reviewPanel(key, name, body) {
   let info;
   try { info = await getJSON("/api/review?" + q({ key, name })); }
-  catch (e) { return el("div", { class: "panel err" }, `verdict buttons unavailable: ${e.message}`); }
+  catch (e) { return el("div", { class: "panel err" }, `Verdict buttons unavailable: ${e.message}`); }
   const labels = new Map(info.labels.map((l) => [l.label, l]));
   for (const h of body.querySelectorAll("h2, h3, h4")) {
     const m = h.textContent.match(LABEL_RE);
     if (m && labels.has(m[1].toUpperCase())) h.after(verdictBox(key, name, labels.get(m[1].toUpperCase())));
   }
-  const panel = el("div", { class: "panel" },
-    el("strong", {}, "Verdicts"), el("ul", {}, info.summary.map((s) => el("li", {}, s))));
-  const out = el("pre", { class: "raw", hidden: true });
-  const confirmBox = el("div", { hidden: true });
-  const typed = el("input", { type: "text", placeholder: "type yes to post", autocomplete: "off" });
-  const postBtn = el("button", { disabled: true }, "Post to the PR");
-  const msg = el("span", { class: "msg" });
+  const out = el("pre", { class: "preview", hidden: true });
+  const outBox = el("div", { class: "preview-box", hidden: true },
+    el("div", { class: "preview-title" }, icon("eye"), "Exactly what would be posted"), out);
+  const typed = el("input", { type: "text", placeholder: "yes", autocomplete: "off", spellcheck: "false",
+                              "aria-label": "type yes to post" });
+  const postBtn = el("button", { class: "btn danger", type: "button", disabled: true }, icon("send"), "Post to the PR");
+  const msg = el("span", { class: "msg", role: "status" });
+  const confirmBox = el("div", { class: "confirm", hidden: true },
+    el("label", {}, icon("shield"), el("span", {}, "This posts to the PR for everyone to see. Type ", el("b", {}, "yes"),
+                                       " to confirm."), typed),
+    postBtn);
   let hash = null;
   typed.addEventListener("input", () => { postBtn.disabled = typed.value.trim().toLowerCase() !== "yes" || !hash; });
-  const previewBtn = el("button", { onclick: async () => {
-    msg.textContent = "asking the PR host for the preview…"; confirmBox.hidden = true; hash = null;
+  const previewBtn = el("button", { class: "btn primary", type: "button", onclick: async () => {
+    msg.textContent = "asking the PR host for the preview…"; msg.className = "msg busy"; confirmBox.hidden = true; hash = null;
     try {
       const r = await post("/api/review/preview", { key, name });
-      out.hidden = false; out.textContent = r.text + (r.other ? "\n" + r.other : "");
-      hash = r.hash; msg.textContent = r.can_post ? "read every comment above, then type yes" : "nothing to post";
+      outBox.hidden = false; out.hidden = false; out.textContent = r.text + (r.other ? "\n" + r.other : "");
+      hash = r.hash; msg.textContent = r.can_post ? "Read every comment below, then type yes." : "Nothing to post.";
+      msg.className = "msg";
       confirmBox.hidden = !r.can_post; typed.value = ""; postBtn.disabled = true;
-    } catch (e) { msg.textContent = e.message; }
-  } }, "Preview what would be posted");
+    } catch (e) { msg.textContent = e.message; msg.className = "msg err"; }
+  } }, icon("eye"), "Preview what would be posted");
   postBtn.addEventListener("click", async () => {
-    postBtn.disabled = true; msg.textContent = "posting…";
+    postBtn.disabled = true; msg.textContent = "posting…"; msg.className = "msg busy";
     try {
       const r = await post("/api/review/post", { key, name, typed: typed.value, hash });
       out.textContent = r.text + (r.other ? "\n" + r.other : "");
-      msg.textContent = r.posted ? "posted" : "nothing posted (see above)";
-    } catch (e) { msg.textContent = e.message; }
+      msg.textContent = r.posted ? "Posted." : "Nothing posted (see above)."; msg.className = "msg";
+    } catch (e) { msg.textContent = e.message; msg.className = "msg err"; }
     hash = null; confirmBox.hidden = true; typed.value = "";
   });
-  confirmBox.append(typed, " ", postBtn);
-  panel.append(el("div", {}, previewBtn, msg), out, confirmBox);
-  return panel;
+  const counts = {};
+  for (const l of info.labels) counts[l.verdict] = (counts[l.verdict] || 0) + 1;
+  const tally = el("div", { class: "tally" }, Object.entries(counts).map(([v, n]) =>
+    pill(`${n} ${(VERDICT_WORDS[v] || v).toLowerCase()}`, VERDICT_TONE[v] || "gray", "dot")));
+  return el("section", { class: "panel review-panel" },
+    el("div", { class: "panel-head" }, el("h2", {}, "Verdicts"), tally),
+    info.summary.length ? el("ul", { class: "summary" }, info.summary.map((s) => el("li", {}, s))) : null,
+    el("div", { class: "post-flow" },
+       el("h3", {}, icon("send"), "Post to the PR"),
+       el("p", { class: "meta" }, "Approved findings and settlements go to the PR. Preview first: nothing is posted until you have read the preview and typed yes."),
+       el("div", { class: "actions" }, previewBtn, msg), outBox, confirmBox));
 }
 
 function verdictBox(key, name, l) {
   const draftKey = `${key}/${name}/${l.label}`;
-  const reason = el("input", { type: "text", placeholder: "reason", value: S.drafts[draftKey] ?? l.reason ?? "" });
+  const reason = el("input", { type: "text", placeholder: "Reason",
+                               value: S.drafts[draftKey] ?? l.reason ?? "", "aria-label": `reason for ${l.label}` });
   reason.addEventListener("input", () => { S.drafts[draftKey] = reason.value; });
-  const msg = el("span", { class: "msg" });
+  const msg = el("span", { class: "msg", role: "status" });
+  const now = el("span", { class: "now" }, verdictPill(l.verdict));
+  const box = el("div", { class: "verdict v-" + l.verdict });
   const send = async (decision) => {
-    msg.textContent = "saving…";
+    msg.textContent = "saving…"; msg.className = "msg busy";
     try {
       const r = await post("/api/review/verdict", { key, name, label: l.label, decision, reason: reason.value });
       delete S.drafts[draftKey];
-      msg.textContent = `saved: ${r.verdict.verdict}`;
-    } catch (e) { msg.textContent = e.message; }
+      now.replaceChildren(verdictPill(r.verdict.verdict));
+      box.className = "verdict v-" + r.verdict.verdict;
+      msg.textContent = "saved"; msg.className = "msg ok";
+    } catch (e) { msg.textContent = e.message; msg.className = "msg err"; }
   };
-  const words = { approve: "approved", reject: "rejected", pending: "no verdict yet", missing: "no Verdict line",
-                  unreadable: "Verdict line unreadable" };
-  return el("div", { class: "verdict" },
-    el("span", { class: "now v-" + l.verdict }, `${l.label}: ${words[l.verdict] || l.verdict}`),
-    reason, " ",
-    el("button", { onclick: () => send("approve") }, "Approve"), " ",
-    el("button", { onclick: () => send("reject") }, "Reject"), msg);
+  box.append(now, reason,
+    el("button", { class: "btn approve", type: "button", onclick: () => send("approve") }, icon("check"), "Approve"),
+    el("button", { class: "btn reject", type: "button", onclick: () => send("reject") }, icon("x"), "Reject"), msg);
+  return box;
 }
 
 // ---------------------------------------------------------------- runs
+
+const STATE_TONE = { running: "blue", waiting: "amber", parked: "amber", failed: "red", done: "green", stopped: "gray",
+                     unknown: "gray" };
+
+function statePill(r) {
+  if (r.error) return pill("unreadable", "red", "dot");
+  return pill(r.state_words || r.state, STATE_TONE[r.state] || "gray", "dot" + (r.state === "running" ? " pulse" : ""));
+}
 
 async function loadRuns() {
   try { S.runs = await getJSON("/api/runs"); } catch (e) { S.runs = []; }
@@ -323,44 +699,74 @@ async function showRuns() {
   await loadRuns();
   if (S.mode !== "runs") return;
   const view = document.getElementById("view");
-  const head = ["Repo", "Kind", "Ticket or PR", "Stage", "State", "Started", "Updated", "Cost", "Worktree"];
-  const rows = S.runs.map((r) => el("tr", { class: r.folder === S.run ? "on" : null, onclick: () => go("run", r.folder) },
-    el("td", {}, r.repo || ""), el("td", {}, r.kind || ""), el("td", {}, r.title || ""), el("td", {}, r.stage || ""),
-    el("td", { class: "state-" + r.state }, r.error ? `unreadable: ${r.error}` : r.state_words),
-    el("td", {}, when(r.started)), el("td", {}, when(r.updated)),
-    el("td", {}, r.cost_usd != null ? "$" + Number(r.cost_usd).toFixed(2) : ""), el("td", {}, r.worktree || "")));
-  const parts = [el("h2", {}, "Runs"),
-    S.runs.length ? el("table", { class: "runs" }, el("thead", {}, el("tr", {}, head.map((h) => el("th", {}, h)))),
-                       el("tbody", {}, rows))
-                  : el("p", {}, "No runs in data/runs/ yet.")];
+  const head = ["State", "Ticket or PR", "Stage", "Started", "Updated", "Cost", "Worktree"];
+  const rows = S.runs.map((r) => el("tr", { class: r.folder === S.run ? "on" : null, tabindex: "0",
+                                            onclick: () => go("run", r.folder),
+                                            onkeydown: (ev) => { if (ev.key === "Enter") go("run", r.folder); } },
+    el("td", { class: "c-tight" }, statePill(r)),
+    el("td", {}, el("div", { class: "run-title" }, r.title || r.folder),
+       el("div", { class: "run-sub" }, [r.repo, r.kind, r.id !== r.title ? r.id : null].filter(Boolean).join(" · "))),
+    el("td", {}, r.error ? el("span", { class: "err" }, r.error) : (r.stage || "")),
+    el("td", { class: "c-tight", title: when(r.started) }, r.started ? ago(Date.parse(r.started)) : ""),
+    el("td", { class: "c-tight", title: when(r.updated) }, r.updated ? ago(Date.parse(r.updated)) : ""),
+    el("td", { class: "c-num" }, r.cost_usd != null ? "$" + Number(r.cost_usd).toFixed(2) : "—"),
+    el("td", { class: "wt", title: r.worktree || "" }, r.worktree ? r.worktree.replace(/^\/home\/[^/]+/, "~") : "")));
+  const total = S.runs.reduce((a, r) => a + (Number(r.cost_usd) || 0), 0);
+  const live = S.runs.filter((r) => r.state === "running" || r.state === "waiting").length;
+  const parts = [bar(el("div", { class: "crumbs" }, icon("activity"), el("span", { class: "here" }, "Runs")),
+                     el("div", { class: "bar-right" },
+                        el("span", { class: "meta" }, `${S.runs.length} runs · ${live} active · $${total.toFixed(2)} spent`)))];
+  const page = el("div", { class: "page" });
+  page.append(S.runs.length
+    ? el("div", { class: "tbl runs-tbl" }, el("table", { class: "runs" },
+        el("thead", {}, el("tr", {}, head.map((h) => el("th", { class: h === "Cost" ? "c-num" : null }, h)))),
+        el("tbody", {}, rows)))
+    : el("div", { class: "empty" }, icon("activity", "big"), el("h1", {}, "No runs yet"),
+         el("p", {}, "Runs started with `workboy run` or `workboy review` show up here, with their live log.")));
   const run = S.runs.find((r) => r.folder === S.run);
-  if (run) parts.push(runDetail(run));
+  if (run) page.append(runDetail(run));
   else stopTail();
+  parts.push(page);
   view.replaceChildren(...parts);
+  fitTables(view);
   if (run) startTail(run);
 }
 
 function runDetail(r) {
-  const msg = el("span", { class: "msg" });
+  const msg = el("span", { class: "msg", role: "status" });
   const act = async (action, extra) => {
     if (action === "stop" && !confirm(`Stop run ${r.id}? The running step may finish first.`)) return;
-    msg.textContent = `${action}…`;
-    try { const res = await post("/api/run/" + action, Object.assign({ run: r.folder }, extra || {})); msg.textContent = res.text.trim(); }
-    catch (e) { msg.textContent = e.message; }
+    msg.textContent = `${action}…`; msg.className = "msg busy";
+    try { const res = await post("/api/run/" + action, Object.assign({ run: r.folder }, extra || {})); msg.textContent = res.text.trim(); msg.className = "msg"; }
+    catch (e) { msg.textContent = e.message; msg.className = "msg err"; }
   };
-  const box = el("div", { class: "panel" }, el("h3", {}, `${r.title} (${r.repo || "?"}, ${r.id})`));
-  if (r.park_reason) box.append(el("p", {}, el("strong", {}, "Parked because: "), r.park_reason));
-  if (r.waiting_question) box.append(el("p", {}, el("strong", {}, "Waiting for: "), r.waiting_question));
-  if (r.resume_command) box.append(el("p", {}, "CLI: ", el("code", {}, r.resume_command)));
-  const buttons = el("div");
-  for (const a of r.actions.filter((a) => a !== "answer")) buttons.append(el("button", { onclick: () => act(a) }, a), " ");
+  const box = el("section", { class: "panel run-detail" },
+    el("div", { class: "panel-head" }, el("h2", {}, r.title || r.folder), statePill(r)));
+  const facts = el("dl", { class: "facts" });
+  const fact = (k, v) => { if (v) facts.append(el("div", {}, el("dt", {}, k), el("dd", {}, v))); };
+  fact("Repo", r.repo); fact("Kind", r.kind); fact("Run", r.id); fact("Stage", r.stage);
+  fact("Started", when(r.started)); fact("Updated", when(r.updated));
+  fact("Cost", r.cost_usd != null ? "$" + Number(r.cost_usd).toFixed(2) : null);
+  fact("Worktree", r.worktree ? el("code", {}, r.worktree) : null);
+  box.append(facts);
+  if (r.park_reason) box.append(el("div", { class: "note t-amber" }, el("strong", {}, "Parked because "), r.park_reason));
+  if (r.waiting_question) box.append(el("div", { class: "note t-amber" }, el("strong", {}, "Waiting for "), r.waiting_question));
+  if (r.resume_command) box.append(el("p", { class: "cli" }, el("span", { class: "meta" }, "From the terminal"), el("code", {}, r.resume_command)));
+  const buttons = el("div", { class: "actions" });
+  for (const a of r.actions.filter((a) => a !== "answer"))
+    buttons.append(el("button", { class: "btn " + (a === "stop" ? "danger" : "primary"), type: "button", onclick: () => act(a) },
+                      a.charAt(0).toUpperCase() + a.slice(1)));
   if (r.actions.includes("answer")) {
-    const ta = el("textarea", { placeholder: "your answer to the question above" });
-    buttons.append(ta, el("button", { onclick: () => act("answer", { text: ta.value }) }, "Send answer"));
+    const ta = el("textarea", { placeholder: "Your answer to the question above" });
+    box.append(ta);
+    buttons.append(el("button", { class: "btn primary", type: "button", onclick: () => act("answer", { text: ta.value }) }, icon("send"), "Send answer"));
   }
   if (!r.actions.length && r.kind === "review") buttons.append(el("p", { class: "msg" }, "A review run is driven by `workboy review`; its page is under reviews/ in Files."));
-  box.append(buttons, msg, el("h4", {}, "Log of the current stage"),
-             el("pre", { class: "log", id: "log" }, r.log ? "" : "no log yet"));
+  buttons.append(msg);
+  box.append(buttons, el("div", { class: "term" },
+    el("div", { class: "term-bar" }, icon("terminal"), el("span", {}, "Log of the current stage"),
+       el("span", { class: "term-live" + (r.state === "running" ? " on" : "") }, r.state === "running" ? "following" : "")),
+    el("pre", { class: "log", id: "log" }, r.log ? "" : "no log yet")));
   return box;
 }
 
@@ -398,8 +804,8 @@ async function refreshLog(folder, full) {
 function listen() {
   const live = document.getElementById("live");
   const es = new EventSource("/events?" + q({ token: TOKEN }));
-  es.onopen = () => { live.textContent = "live"; live.className = "ok"; };
-  es.onerror = () => { live.textContent = "reconnecting…"; live.className = "down"; };
+  es.onopen = () => { live.textContent = "live"; live.className = "live ok"; };
+  es.onerror = () => { live.textContent = "reconnecting…"; live.className = "live down"; };
   es.addEventListener("change", (ev) => {
     const paths = JSON.parse(ev.data).paths;   // null: reload everything
     const touched = (p) => paths === null || paths.includes(p);
