@@ -50,11 +50,13 @@ def provision(fm, slug, base, branch, repo):
         raise fm.WorkboyError(f"{wt} already exists")
     if fm.git(main_dir, "rev-parse", "--verify", "-q", f"{base}^{{commit}}", check=False).returncode != 0:
         raise fm.WorkboyError(f"base '{base}' is not a known commit")
-    if fm.git(main_dir, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0:
-        raise fm.WorkboyError(f"branch '{branch}' already exists")
-    fm.git(main_dir, "worktree", "add", "-q", "--no-track", "-b", branch, wt, base)
+    branch_reused = fm.branch_exists_checked(main_dir, branch, base)
+    if branch_reused:
+        fm.git(main_dir, "worktree", "add", "-q", wt, branch)
+    else:
+        fm.git(main_dir, "worktree", "add", "-q", "--no-track", "-b", branch, wt, base)
     rec = {"slug": slug, "status": "running", "profile": NAME, "repo": main_dir, "git_common_dir": common,
-           "path": wt, "branch": branch, "base": base, "databases": {}, "container": "",
+           "path": wt, "branch": branch, "base": base, "branch_reused": branch_reused, "databases": {}, "container": "",
            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     fm.save_run(common, rec)
     write_wrappers(fm, rec)

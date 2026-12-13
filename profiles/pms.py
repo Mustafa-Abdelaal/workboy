@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 
+import activity
+
 NAME = "pms"
 SERVICE = "laravel.test"            # the one compose service a run needs
 NETWORK = "rx-main_sail"            # external Docker network of the shared stack (mysql, redis, meilisearch)
@@ -250,10 +252,19 @@ def wrapper_path(fm, rec):
 
 
 def sail_wrapper_text(rec):
+    """bin/sail: sail with the run's own compose file. When the run's container is not running (Docker restarted, the
+    review command ended), it is started first with THAT compose file, never the repo's own docker-compose.yml."""
     import shlex
+    start = ""
+    if rec.get("container") and rec.get("project"):
+        q = shlex.quote
+        start = (f"if [ \"$(docker inspect -f '{{{{.State.Status}}}}' {q(rec['container'])} 2>/dev/null)\" != running ]; then\n"
+                 f"  docker compose -p {q(rec['project'])} -f {q(rec['compose_file'])} up -d --no-build >&2 || exit 1\n"
+                 "fi\n")
     return ("#!/bin/sh\n"
             f"export SAIL_FILES={shlex.quote(rec['compose_file'])}\n"
             f"cd {shlex.quote(rec['path'])} || exit 1\n"
+            + start +
             'exec vendor/bin/sail "$@"\n')
 
 
@@ -329,14 +340,19 @@ def run_stream(argv, timeout=None, cwd=None, input=None):
     """Run a command with its output going straight to ours. Returns the exit code (124 on timeout)."""
     sys.stdout.flush()
     sys.stderr.flush()
+    t0 = time.time()
     try:
-        return subprocess.run(argv, cwd=cwd, timeout=timeout).returncode
+        rc = subprocess.run(argv, cwd=cwd, timeout=timeout).returncode
     except subprocess.TimeoutExpired:
-        return 124
+        rc = 124
+    activity.log_cmd(None, argv, cwd, rc, time.time() - t0, text=f"{' '.join(map(str, argv))[:140]} -> exit {rc} (output went to the caller)")
+    return rc
 
 
 def run_capture(argv):
+    t0 = time.time()
     p = subprocess.run(argv, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    activity.log_cmd(None, argv, None, p.returncode, time.time() - t0, out=p.stdout)
     return p.returncode, p.stdout
 
 

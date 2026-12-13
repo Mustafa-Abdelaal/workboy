@@ -329,6 +329,25 @@ def tools_for(spec, profile, rec):
 
 # ---------------------------------------------------------------- stream-json
 
+# Claude's own usage-limit replies: "Claude AI usage limit reached|1700000000", "You've hit your limit", "You've hit
+# your 5-hour limit · resets 11:40pm", "5-hour limit reached ∙ resets 3pm". A reply that only mentions a rate limit (an
+# ordinary API error, a 429 that clears in seconds, an answer quoting the words) is not one.
+LIMIT_TEXT_RE = re.compile(r"^\W*(?:claude(?: ai)? usage limit reached\b|you(?:'|’)?ve hit your (?:[\w-]+ )?limit\b|"
+                           r"(?:[\w-]+ )?(?:usage )?limit reached\s*(?:[|∙·]|$))", re.I)
+LIMIT_TEXT_MAX = 300   # a limit reply is one short line
+
+
+def limit_text(result):
+    """True when a `result` event is an error whose text is Claude's usage-limit message (or that names the usage limit
+    as its API error). Never for a run that wrote no result, or for a long or ordinary error text."""
+    if not result or not result.get("is_error"):
+        return False
+    if str(result.get("api_error") or "").lower() == "usage_limit_reached":
+        return True
+    text = str(result.get("result") or "").strip()
+    return 0 < len(text) <= LIMIT_TEXT_MAX and bool(LIMIT_TEXT_RE.search(text))
+
+
 def parse_stream(path, offset=0):
     """Result text, cost, session and usage-limit state from the stream-json written after `offset`."""
     rate, result, other, session, model = None, None, [], None, None
@@ -363,9 +382,10 @@ def parse_stream(path, offset=0):
            "subtype": r.get("subtype", "no result"), "session_id": session, "model": model,
            "turns": r.get("num_turns"), "denials": [d.get("tool_name", "?") for d in (r.get("permission_denials") or [])
                                                     if isinstance(d, dict)],
-           "limit": False, "reset": None}
+           "limit": False, "reset": None, "usage": r.get("usage"), "model_usage": r.get("modelUsage"),
+           "duration_ms": r.get("duration_ms"), "stop_reason": r.get("stop_reason")}
     limited = rate and rate.get("status") not in (None, "allowed", "allowed_warning")
-    if failed and (limited or re.search(r"usage limit|hit your limit|limit reached|rate limit", text, re.I)):
+    if failed and (limited or limit_text(r)):
         reset = (rate or {}).get("resetsAt")
         if not reset:
             m = re.search(r"\|(\d{10})\b", text)
@@ -502,6 +522,25 @@ def continue_prompt(spec):
 
 # ---------------------------------------------------------------- the adapter
 
+def cmd_facts(cmd):
+    """Model, effort, permission mode and tool lists, read back from a claude command line (for the activity log)."""
+    def one(flag):
+        return cmd[cmd.index(flag) + 1] if flag in cmd and cmd.index(flag) + 1 < len(cmd) else None
+
+    def many(flag):
+        if flag not in cmd:
+            return None
+        out = []
+        for w in cmd[cmd.index(flag) + 1:]:
+            if w.startswith("--"):
+                break
+            out.append(w)
+        return out
+    return {"model": one("--model"), "effort": one("--effort"), "permission_mode": one("--permission-mode"),
+            "tools": many("--tools"), "allowed_tools": many("--allowedTools"), "disallowed_tools": many("--disallowedTools"),
+            "resume": one("--resume"), "max_budget_usd": one("--max-budget-usd"), "add_dirs": many("--add-dir")}
+
+
 class ClaudeAdapter:
     def home(self):
         return os.path.expanduser("~")
@@ -512,6 +551,7 @@ class ClaudeAdapter:
             env.pop(k, None)
         log = os.path.join(spec["step_dir"], "log")
         os.makedirs(spec["step_dir"], exist_ok=True)
+        t0 = time.time()
         with open(log, "ab") as f:
             f.write(f"\n--- claude {' '.join(cmd[:4])} ... ---\n".encode())
             f.flush()
@@ -528,7 +568,32 @@ class ClaudeAdapter:
         parsed = parse_stream(log, offset)
         parsed["exit_code"] = proc.returncode if not timed_out else 124
         parsed["timed_out"] = timed_out
+        self.keep_call(spec, cmd, prompt, parsed, time.time() - t0, offset, log)
         return parsed
+
+    def keep_call(self, spec, cmd, prompt, parsed, seconds, offset, log):
+        """Put this model call, whole, in the run's activity log (activity.model_call). Never raises."""
+        try:
+            import activity
+            with open(log, "rb") as f:
+                f.seek(offset)
+                stream = f.read().decode("utf-8", "replace")
+            facts = cmd_facts(cmd)
+            stage = ((spec.get("stage") or {}).get("id") if isinstance(spec.get("stage"), dict) else None) \
+                or os.path.basename(spec["step_dir"].rstrip("/"))
+            if spec.get("package"):
+                stage += "-" + str(spec["package"])
+            activity.model_call(
+                spec.get("run_dir"), stage, prompt, parsed.get("text") or "",
+                extra_files={"stream.jsonl": stream}, **{**facts, "model": parsed.get("model") or facts["model"]},
+                cost=parsed.get("cost"), usage=parsed.get("usage"), model_usage=parsed.get("model_usage"),
+                turns=parsed.get("turns"), seconds=round(seconds, 1), api_ms=parsed.get("duration_ms"),
+                session_id=parsed.get("session_id"), exit_code=parsed.get("exit_code"), subtype=parsed.get("subtype"),
+                error=parsed.get("error"), timed_out=parsed.get("timed_out"), limit=parsed.get("limit"),
+                denials=parsed.get("denials"), cwd=spec.get("worktree"), step_dir=spec.get("step_dir"),
+                visit=spec.get("visit"), attempt=spec.get("attempt"), argv=cmd)
+        except Exception:
+            pass
 
     def run(self, spec):
         import workboy as fm
@@ -606,5 +671,6 @@ class ClaudeAdapter:
         out = {"exit_code": res["exit_code"], "text": res["text"], "cost": res["cost"], "session_id": res["session_id"],
                "model": meta["model"], "limit_reset": None}
         if res["limit"]:
-            out["limit_reset"] = float(res["reset"]) if res["reset"] else time.time() + 1800
+            import usagelimit   # a number, a numeric string or an ISO time; none: half an hour from now
+            out["limit_reset"] = usagelimit.reset_epoch(res["reset"])
         return out

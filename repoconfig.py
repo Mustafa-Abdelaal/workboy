@@ -20,6 +20,7 @@ Keys (all optional, except `repo` in a data-folder file):
   commit_trailers    lines appended to the commit made by a publish stage with mode = "land"
   test_lock_tools    tools that take the machine-wide test lock (default: test, check)
   worker_hooks       true: workers run with the repo's own Claude Code hooks (default false: hooks disabled)
+  main_branch        the branch a review merges in and diffs against (default: origin's default branch, else main)
   land_push          true (default) or false: whether `land` fetches and pushes (a publish stage's `push` key wins)
   review             table for `workboy review`: kinds (kind = ["path pattern", ...], replaces the defaults),
                      rule_keywords (kind = ["word", ...]), rules_index ("docs/rules/index.md" by default),
@@ -38,7 +39,7 @@ import tomllib
 FILENAME = ".workboy.toml"
 REPOS_DIR = "repos"           # <data dir>/repos/<main checkout folder name>.toml
 KEYS = ("repo", "profile", "pipeline", "tools", "env", "allow", "commit_trailers", "test_lock_tools", "land_push", "worker_hooks",
-        "review", "rules")
+        "review", "rules", "main_branch")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DEFAULT_TEST_LOCK_TOOLS = ["test", "check"]
@@ -137,7 +138,7 @@ def _rules(rc, errs, name=FILENAME):
 def empty(repo_dir=None):
     return {"path": None, "profile": None, "pipeline": None, "tools": {}, "env": {}, "allow": [],
             "commit_trailers": [], "test_lock_tools": list(DEFAULT_TEST_LOCK_TOOLS), "land_push": True, "worker_hooks": False,
-            "review": {}, "rules": None}
+            "review": {}, "rules": None, "main_branch": None}
 
 
 def main_checkout(repo_dir):
@@ -278,6 +279,11 @@ def load(repo_dir):
     cfg["commit_trailers"] = _strings(raw, "commit_trailers", errs)
     if "test_lock_tools" in raw:
         cfg["test_lock_tools"] = _strings(raw, "test_lock_tools", errs)
+    if "main_branch" in raw:
+        if not isinstance(raw["main_branch"], str) or not raw["main_branch"].strip():
+            errs.append("main_branch must be a branch name")
+        else:
+            cfg["main_branch"] = raw["main_branch"].strip()
     if "land_push" in raw:
         if not isinstance(raw["land_push"], bool):
             errs.append("land_push must be true or false")

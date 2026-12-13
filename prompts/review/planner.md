@@ -8,7 +8,9 @@ cost more than one reviewer reading it all.
 - Split only when the PR holds separate pieces (two separate flows, several independent fixes) and each piece is
   worth a reviewer's startup cost on its own.
 - At most 4 slices.
-- Every changed file goes in exactly one slice. Tests travel with the code they test. A file shared by two pieces goes
+- Every changed file goes in exactly one slice, changed `.md` and spec files and test files included: they are under
+  review too. A doc or spec goes with the code it describes.
+- Tests travel with the code they test. A file shared by two pieces goes
   to the slice of its heaviest user; the other reviewer may still read it.
 - Give each slice a short plain name a person would understand ("payments flow", "pharmacy sign-up fix"), never a
   number or a code.

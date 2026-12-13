@@ -2,7 +2,9 @@
 one retry, dedupe, deep-check rulings, the record match, F-number continuation, the origin check against a temp git
 repo, and a whole run writing CHANGES.md, REVIEW-<date>.md and RECORD.md. No real model is called."""
 
+import contextlib
 import copy
+import io
 import json
 import os
 import re
@@ -10,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -716,6 +719,10 @@ class Settle(WholeRun):
                          [("T1", "501", True, "not fixed"), ("T2", "101", False, "not fixed")])
         self.assertEqual(saved[0]["written_by"]["model"], "sonnet")
         self.assertTrue(saved[0]["sha"])                         # the commit it was judged at, checked again by post
+        # judged on the reviewed code (feature branch with main merged in), not the PR's head or a pivot branch
+        self.assertEqual(saved[0]["judged_at"], setup["shas"]["head"])
+        self.assertIn(f"`{setup['shas']['head']}`", p)
+        self.assertIn("with the latest main branch merged in", p)
         record = self.read("RECORD.md")
         self.assertIn("| 12 | 101 | Why is there no lock here? | app/Services/WalletService.php:10 | Rev R | active; settled "
                       f"{rs.datetime.date.today().isoformat()}: not fixed (for the record only) |", record)
@@ -1104,9 +1111,6 @@ class FindingLayout(unittest.TestCase):
         self.assertTrue(md.rstrip().endswith("Verdict: approve | reject · reason:"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 # ---------------------------------------------------------------- long answers, unusable answers, --reparse
 
@@ -1268,3 +1272,151 @@ class Reparse(Repo):
         self.assertIn("the deep check failed (1 file(s) not checked, listed in the summary;", review)
         self.assertEqual(review.count("- `app/Services/WalletService.php`"), 1)
         self.assertEqual(setup["review"]["unread"][0]["files"], ["app/Services/WalletService.php"])
+
+
+class LimitAndReuse(Repo):
+    """Claude's usage limit stops new agents and waits; a pass that did not finish is carried on, using again the
+    answers it already got at the same head commit (what `workboy retry` relies on)."""
+    live_threads = None
+    fetch, go, read = WholeRun.fetch, WholeRun.go, WholeRun.read
+
+    def test_interrupted_pass_reuses_finished_answers(self):
+        agents = Agents(self)
+
+        def stop_at_deep(prompt, *a):
+            if prompt.lstrip().startswith("You are the deep check") and not getattr(stop_at_deep, "done", False):
+                stop_at_deep.done = True
+                raise KeyboardInterrupt
+            return agents(prompt, *a)
+        setup = copy.deepcopy(self.setup)
+        with self.assertRaises(KeyboardInterrupt):
+            self.go(stop_at_deep, setup)
+        saved = rv.load_setup(self.key)
+        self.assertEqual(saved["status"], "interrupted")
+        self.assertFalse(saved["pass"]["finished"])
+        first = [c[0] for c in agents.calls]
+        self.assertEqual(first, ["map", "plan", "review", "fix"])
+        setup, _ = self.go(stop_at_deep, saved)
+        self.assertEqual([c[0] for c in agents.calls][len(first):], ["deep"])   # only the unfinished stage ran again
+        self.assertTrue(setup["pass"]["finished"])
+        costs = self.read(setup["review"]["file"])
+        self.assertIn("answer from the unfinished earlier pass used again", costs)
+        # a finished pass is never reused: the next run calls every agent again
+        n = len(agents.calls)
+        self.go(agents, rv.load_setup(self.key))
+        self.assertEqual([c[0] for c in agents.calls if c[0] != "settle"][n:], ["map", "plan", "review", "fix", "deep"])
+
+    def test_new_head_commit_calls_every_agent_again(self):
+        setup = copy.deepcopy(self.setup)
+        setup["pass"] = {"head": "0" * 40, "base": self.base, "finished": False}
+        agents = Agents(self)
+        self.go(agents, setup)
+        self.assertEqual([c[0] for c in agents.calls], ["map", "plan", "review", "fix", "deep"])
+
+    def limited_agents(self, kinds, reset_in):
+        agents, hit = Agents(self), set()
+
+        def call(prompt, model, *a):
+            first = prompt.lstrip().split("\n", 1)[0]
+            kind = "map" if first.startswith("You are drafting") else "review" if first.startswith("You are reviewing") \
+                else None
+            if kind in kinds and kind not in hit:
+                hit.add(kind)
+                agents.calls.append((kind + "-limit", model, prompt))
+                return {"text": "", "cost": 0.0, "error": True, "model": model, "seconds": 0, "limit": True,
+                        "reset": time.time() + reset_in}
+            return agents(prompt, model, *a)
+        return agents, call
+
+    def test_limit_waits_then_carries_on(self):
+        agents, call = self.limited_agents({"map", "review"}, 0.3)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            setup, phases = self.go(call, copy.deepcopy(self.setup))
+        self.assertEqual([c[0] for c in agents.calls],
+                         ["map-limit", "map", "plan", "review-limit", "review", "fix", "deep"])
+        self.assertEqual(sum(1 for p in phases if p.startswith("waiting for usage limit until")), 2)
+        self.assertIn("workboy retry " + self.key, out.getvalue())
+        self.assertIn("/login", out.getvalue())
+        self.assertIsNone(setup.get("limit_until"))
+        self.assertNotIn("Incomplete", self.read(setup["review"]["file"]).split("\n## ")[0])
+
+    def repeat_limit_agents(self, kind, times, reset_in=-30):
+        """The `kind` agent hits the limit `times` times in a row (reset time already past by default), then answers."""
+        agents, hits = Agents(self), []
+
+        def call(prompt, model, *a):
+            first = prompt.lstrip().split("\n", 1)[0]
+            k = "map" if first.startswith("You are drafting") else "review" if first.startswith("You are reviewing") \
+                else None
+            if k == kind and len(hits) < times:
+                hits.append(time.time())
+                agents.calls.append((k + "-limit", model, prompt))
+                return {"text": "", "cost": 0.0, "error": True, "model": model, "seconds": 0, "limit": True,
+                        "reset": time.time() + reset_in}
+            return agents(prompt, model, *a)
+        return agents, call, hits
+
+    def test_a_past_reset_time_still_waits_and_waits_longer_each_time(self):
+        import usagelimit
+        agents, call, hits = self.repeat_limit_agents("map", 3)
+        with mock.patch.object(usagelimit, "BACKOFF_S", (0.2, 0.4, 0.6, 0.8)), contextlib.redirect_stdout(io.StringIO()):
+            setup, _ = self.go(call, copy.deepcopy(self.setup))
+        gaps = [b - a for a, b in zip(hits, hits[1:])]
+        self.assertGreaterEqual(gaps[0], 0.2)
+        self.assertGreaterEqual(gaps[1], 0.4)   # the 2nd hit in a row waits the 2nd, longer backoff
+        self.assertTrue(setup["pass"]["finished"])
+
+    def test_the_fifth_limit_in_a_row_stops_the_review_as_parked(self):
+        agents, call, hits = self.repeat_limit_agents("map", 99)
+        setup = copy.deepcopy(self.setup)
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(rs.LimitStuck) as got:
+            self.go(call, setup)
+        self.assertEqual(len(hits), 5)   # not forever
+        self.assertIn(f"workboy retry {self.key}", str(got.exception))
+        saved = rv.load_setup(self.key)
+        self.assertEqual(saved["status"], "interrupted")   # shown as parked; `workboy retry` carries it on
+        self.assertIn("5 times in a row", saved["park_reason"])
+        self.assertFalse(saved["pass"]["finished"])
+
+    def test_four_limits_then_an_answer_carries_on_and_resets_the_count(self):
+        agents, call, hits = self.repeat_limit_agents("map", 4)
+        with contextlib.redirect_stdout(io.StringIO()):
+            setup, _ = self.go(call, copy.deepcopy(self.setup))
+        self.assertEqual(len(hits), 4)
+        self.assertTrue(setup["pass"]["finished"])
+
+    def test_an_answer_resets_the_stage_count_of_limit_hits(self):
+        import threading
+        import types
+        ns = types.SimpleNamespace(replay=False, reuse=False, limit_until=None, limit_account=None, limit_stuck=None,
+                                   limit_lock=threading.Lock(), limit_hits={}, head="h", setup={"key": self.key})
+        ns.note_limit = lambda res, sd: rs.Run.note_limit(ns, res, sd)
+        ns.wait_for_limit = lambda: setattr(ns, "limit_until", None)
+        replies = iter([{"limit": True, "reset": 0}] * 3 + [{"text": "ok", "error": False}]
+                       + [{"limit": True, "reset": 0}] * 2 + [{"text": "ok", "error": False}])
+        with mock.patch.object(rs, "call_agent", side_effect=lambda *a: next(replies)), \
+                mock.patch.object(rs, "keep_answer"), mock.patch.object(rs, "drop_answer"):
+            rs.Run.call_agent(ns, "p", "m", None, "/x/03-map", ".", 1, 1)
+            self.assertEqual(ns.limit_hits, {})
+            ns.note_limit({"reset": 0}, "/x/03-map")
+            self.assertEqual(ns.limit_hits, {"/x/03-map": 1})   # counts from 1 again, not from 4
+            ns.limit_until = None
+            rs.Run.call_agent(ns, "p", "m", None, "/x/03-map", ".", 1, 1)
+        self.assertIsNone(ns.limit_stuck)
+
+    def test_limit_wait_ends_when_the_account_changes(self):
+        import usagelimit
+        agents, call = self.limited_agents({"map"}, 3600)
+        ids = iter(["acct-a"] + ["acct-b"] * 1000)
+        t0 = time.time()
+        with mock.patch.object(usagelimit, "account_id", side_effect=lambda env=None: next(ids)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.go(call, copy.deepcopy(self.setup))
+        self.assertLess(time.time() - t0, 60)
+        self.assertIn("a different Claude account is logged in now", out.getvalue())
+        self.assertEqual([c[0] for c in agents.calls][:2], ["map-limit", "map"])
+
+
+if __name__ == "__main__":
+    unittest.main()

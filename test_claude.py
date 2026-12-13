@@ -235,6 +235,26 @@ class StreamParsing(unittest.TestCase):
                               {"type": "result", "is_error": False, "result": "ok"}))
         self.assertFalse(r["limit"])
 
+    def test_real_five_hour_limit_reply_is_a_limit(self):
+        r = self.parse(stream({"type": "result", "is_error": True, "api_error": "usage_limit_reached",
+                               "result": "You've hit your 5-hour limit · resets 11:40pm (Africa/Cairo)"}))
+        self.assertTrue(r["limit"])
+        r = self.parse(stream({"type": "result", "is_error": True, "result": "You've hit your 5-hour limit · resets 3pm"}))
+        self.assertTrue(r["limit"])
+
+    def test_an_ordinary_error_that_mentions_a_rate_limit_is_not_a_usage_limit(self):
+        # Without this, a 429 or any error quoting "rate limit" counted as a usage limit with no reset time, so the
+        # stage waited zero seconds and repeated forever.
+        for text in ("API Error: 429 rate limit exceeded, please retry", "Request failed: rate limit reached for model",
+                     "the tests hit the usage limit reached branch in api/limits.py and failed\n" * 3):
+            r = self.parse(stream({"type": "result", "is_error": True, "result": text}))
+            self.assertTrue(r["error"])
+            self.assertFalse(r["limit"], text)
+
+    def test_a_successful_answer_quoting_the_limit_message_is_not_a_limit(self):
+        r = self.parse(stream({"type": "result", "is_error": False, "result": "Claude AI usage limit reached|1900000123"}))
+        self.assertFalse(r["limit"])
+
     def test_no_result_is_an_error_and_offset_skips_earlier_runs(self):
         first = stream({"type": "result", "is_error": False, "result": "old", "session_id": "OLD"})
         r = self.parse(first + "garbage line\n", offset=len(first.encode()))

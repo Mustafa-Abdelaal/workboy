@@ -30,6 +30,7 @@ if __name__ == "__main__":
 HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import activity  # noqa: E402
 import repoconfig  # noqa: E402
 import runsdoc  # noqa: E402  (after the path fix: workboy.py may run from anywhere)
 import runstatus  # noqa: E402
@@ -327,9 +328,11 @@ def generate_compose(base_compose_text, *, service, project, network, worktree, 
 # ---------------------------------------------------------------- shell plumbing
 
 def run(cmd, check=True, cwd=None, env=None, capture=True, input=None):
+    t0 = time.time()
     p = subprocess.run(cmd, cwd=cwd, env=env, text=True, input=input,
                        stdout=subprocess.PIPE if capture else None,
                        stderr=subprocess.PIPE if capture else None)
+    activity.log_cmd(None, cmd, cwd, p.returncode, time.time() - t0, out=p.stdout or "", err=p.stderr or "")
     if check and p.returncode != 0:
         raise WorkboyError(f"command failed ({p.returncode}): {' '.join(shlex.quote(c) for c in cmd[:6])}\n{(p.stderr or '').strip()[-800:]}")
     return p
@@ -376,14 +379,23 @@ def save_run(common, run_rec):
 
 
 def all_runs(common):
+    """Every readable run record. A corrupt run.json is skipped with a note (`workboy heal <slug>` rebuilds it), so one
+    broken file never stops a list."""
     d = runs_dir(common)
     res = []
     if os.path.isdir(d):
         for s in sorted(os.listdir(d)):
             p = os.path.join(d, s, "run.json")
             if os.path.isfile(p):
-                with open(p) as f:
-                    res.append(json.load(f))
+                try:
+                    with open(p) as f:
+                        rec = json.load(f)
+                except (OSError, ValueError):
+                    print(f"note: the run record {p} cannot be read; skipped it (repair it with: workboy heal {s})",
+                          file=sys.stderr)
+                    continue
+                if isinstance(rec, dict):
+                    res.append(rec)
     return res
 
 
@@ -408,16 +420,83 @@ def create_database(profile, name):
     if not name.startswith(profile.DB_PREFIX) or not DB_NAME_RE.match(name):
         raise WorkboyError(f"refusing to create '{name}'")
     sql(profile, f"CREATE DATABASE `{name}`")
+    activity.log(None, "db", f"database {name} created", database=name, action="create")
 
 
 def drop_database(profile, rec, name):
     drop_guard(name, rec, profile.DB_PREFIX)
     sql(profile, f"DROP DATABASE IF EXISTS `{name}`")
+    activity.log(None, "db", f"database {name} dropped", database=name, action="drop")
+
+
+class DockerDown(WorkboyError):
+    """Docker itself is not running (not one container missing). A review or run that meets it parks; it does not fail."""
+
+
+DOCKER_DOWN_HELP = ("Docker is not running on this machine. Start it with `sudo systemctl start docker`, "
+                    "then run the same workboy command again")
+DOCKER_WAIT_S = 600   # how long a command typed in a terminal waits for the owner to start Docker
+
+
+def docker_reachable():
+    """True when the Docker daemon answers (`docker info`). False when it is down or docker is not installed."""
+    try:
+        return run(["docker", "info", "--format", "{{.ServerVersion}}"], check=False).returncode == 0
+    except OSError:
+        return False
+
+
+def interactive():
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def ensure_docker():
+    """Make sure the Docker daemon runs. Tries `systemctl --no-ask-password start docker` (works when the owner's
+    account may start it without a password); in a terminal it then asks the owner to start it and waits; elsewhere
+    it raises DockerDown with the command to type. Returns a plain line when it started Docker, else None."""
+    if docker_reachable():
+        return None
+    started = False
+    if os.environ.get("WORKBOY_START_DOCKER", "1") != "0":   # 0: never try to start it (the test suite sets this)
+        try:
+            started = run(["systemctl", "--no-ask-password", "start", "docker"], check=False).returncode == 0
+        except OSError:
+            started = False
+    if started:
+        for _ in range(CONTAINER_WAIT_STEPS):
+            if docker_reachable():
+                return "Docker was not running; started it (systemctl start docker)"
+            nap(2)
+    if not interactive():
+        raise DockerDown(DOCKER_DOWN_HELP)
+    print("Docker is not running, and workboy may not start it without your password.\n"
+          "In another terminal, type:  sudo systemctl start docker\n"
+          f"workboy waits here for up to {DOCKER_WAIT_S // 60} minutes (Ctrl-C to stop).", flush=True)
+    waited = 0
+    while waited < DOCKER_WAIT_S:
+        nap(3)
+        waited += 3
+        if docker_reachable():
+            return "Docker was not running; it is now (started by hand)"
+    raise DockerDown(DOCKER_DOWN_HELP)
+
+
+def inspect_state(name):
+    """A container's state ("running", "exited", ...), "absent" when Docker runs but the container does not exist.
+    Raises DockerDown when Docker itself does not answer, so a dead daemon never reads as a missing container."""
+    p = run(["docker", "inspect", "-f", "{{.State.Status}}", name], check=False)
+    if p.returncode == 0:
+        return p.stdout.strip()
+    if not docker_reachable():
+        raise DockerDown(DOCKER_DOWN_HELP)
+    return "absent"
 
 
 def container_state(rec):
-    p = run(["docker", "inspect", "-f", "{{.State.Status}}", rec["container"]], check=False)
-    return p.stdout.strip() if p.returncode == 0 else "absent"
+    return inspect_state(rec["container"])
 
 
 CONTAINER_WAIT_STEPS = 30   # polls of 2 seconds: about 60 seconds for a started container to be "running"
@@ -454,8 +533,7 @@ def ensure_mysql_running(profile):
     if not name:
         return None
     def state():
-        p = run(["docker", "inspect", "-f", "{{.State.Status}}", name], check=False)
-        return p.stdout.strip() if p.returncode == 0 else "absent"
+        return inspect_state(name)
     st = state()
     if st == "running":
         return None
@@ -479,6 +557,9 @@ def heal_environment(profile, rec):
     lines = []
     if rec.get("profile", "pms") != "pms" or not rec.get("container"):
         return lines
+    line = ensure_docker()
+    if line:
+        lines.append(line)
     line = ensure_mysql_running(profile)
     if line:
         lines.append(line)
@@ -509,6 +590,7 @@ def base_file(repo, ref, candidates):
 
 def say(msg):
     print(msg, flush=True)
+    activity.log(None, "note", msg)
 
 
 # ---------------------------------------------------------------- commands
@@ -617,6 +699,42 @@ def cmd_check(args, profile):
     return 0
 
 
+def branch_exists_checked(main_dir, branch, base):
+    """True when the branch already exists and may be reused; False when it does not exist.
+    A reused branch must contain the base (base is an ancestor of the branch tip), else it has diverged."""
+    if git(main_dir, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode != 0:
+        return False
+    if git(main_dir, "merge-base", "--is-ancestor", base, f"refs/heads/{branch}", check=False).returncode != 0:
+        raise WorkboyError(f"branch '{branch}' has diverged from base '{base}' (base is not an ancestor of the branch); "
+                           f"not reusing it")
+    return True
+
+
+def run_compose_text(profile, main_dir, common, rec, base, compose_text, env_text, limits):
+    """The run's compose.yml text: only the one PHP service, under the run's own project and container name. Writes
+    the run's patched phpunit file next to it (and records it in rec["phpunit_override"])."""
+    state_dir = os.path.dirname(rec["compose_file"])
+    extra = []
+    pname, ptext = base_file(main_dir, base, profile.PHPUNIT_CANDIDATES)
+    rec["phpunit_override"] = None
+    if ptext is not None:
+        patched, changed = profile.patch_phpunit_xml(ptext, rec["planned_databases"]["test"])
+        if changed:
+            ppath = os.path.join(state_dir, pname)
+            os.makedirs(state_dir, exist_ok=True)
+            with open(ppath, "w") as f:
+                f.write(patched)
+            extra.append(f"{ppath}:/var/www/html/{pname}:ro")
+            rec["phpunit_override"] = ppath
+    variables = {k: v for k, v in (
+        (m.group(1), m.group(2).strip().strip("'\"")) for m in
+        (re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$", l) for l in env_text.split("\n")) if m)}
+    variables.update({"WWWUSER": str(os.getuid()), "WWWGROUP": str(os.getgid())})
+    return generate_compose(compose_text, service=profile.SERVICE, project=rec["project"], network=profile.NETWORK,
+                            worktree=rec["path"], common_dir=common, container_name=rec["container"],
+                            variables=variables, extra_volumes=extra, limits=limits)
+
+
 def cmd_new(args, profile):
     slug = validate_slug(args.slug)
     if profile.NAME != "pms":
@@ -643,12 +761,13 @@ def cmd_new(args, profile):
         raise WorkboyError(f"{wt} already exists")
     if git(main_dir, "rev-parse", "--verify", "-q", f"{base}^{{commit}}", check=False).returncode != 0:
         raise WorkboyError(f"base '{base}' is not a known commit")
-    if git(main_dir, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0:
-        raise WorkboyError(f"branch '{branch}' already exists")
+    branch_reused = branch_exists_checked(main_dir, branch, base)
     reuse = bool(getattr(args, "reuse_databases", False))   # a review heals its own leftovers: same names, no other run uses them
     if reuse:
         in_use = {v for r in all_runs(common) if r.get("status") != "closed" and r.get("slug") != slug
                   for v in list((r.get("databases") or {}).values()) + list((r.get("planned_databases") or {}).values())}
+    ensure_docker()
+    ensure_mysql_running(profile)   # the database checks below need the shared MySQL up
     for key in dbs:
         if database_exists(profile, dbs[key]) and not (reuse and dbs[key] not in in_use):
             raise WorkboyError(f"database {dbs[key]} already exists; not touching it")
@@ -687,12 +806,21 @@ def cmd_new(args, profile):
         "compose_file": os.path.join(state_dir, "compose.yml"),
         "phpunit_candidates": profile.PHPUNIT_CANDIDATES,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "branch_reused": branch_reused,
     }
     os.makedirs(state_dir, exist_ok=True)
+    activity.bind(state_dir)
     save_run(common, rec)
 
-    say(f"[1/8] git worktree add {wt} ({branch} from {base})")
-    git(main_dir, "worktree", "add", "-q", "-b", branch, wt, base)
+    if branch_reused:
+        say(f"[1/8] git worktree add {wt} (existing branch {branch}, reused)")
+        git(main_dir, "worktree", "add", "-q", wt, branch)
+    else:
+        say(f"[1/8] git worktree add {wt} ({branch} from {base})")
+        git(main_dir, "worktree", "add", "-q", "-b", branch, wt, base)
+    activity.log(None, "worktree", f"worktree created: {wt} (" + (f"existing branch {branch} reused; base {base}" if branch_reused
+                 else f"branch {branch} from {base}") + ")", action="create", path=wt,
+                 branch=branch, base=base, slug=slug, branch_reused=branch_reused)
     rec["worktree_created"] = True
     save_run(common, rec)
 
@@ -719,24 +847,7 @@ def cmd_new(args, profile):
         os.chmod(os.path.join(wt, name), 0o600)
 
     say("[4/8] compose file")
-    extra = []
-    pname, ptext = base_file(main_dir, base, profile.PHPUNIT_CANDIDATES)
-    rec["phpunit_override"] = None
-    if ptext is not None:
-        patched, changed = profile.patch_phpunit_xml(ptext, dbs["test"])
-        if changed:
-            ppath = os.path.join(state_dir, pname)
-            with open(ppath, "w") as f:
-                f.write(patched)
-            extra.append(f"{ppath}:/var/www/html/{pname}:ro")
-            rec["phpunit_override"] = ppath
-    variables = {k: v for k, v in (
-        (m.group(1), m.group(2).strip().strip("'\"")) for m in
-        (re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$", l) for l in env_text.split("\n")) if m)}
-    variables.update({"WWWUSER": str(os.getuid()), "WWWGROUP": str(os.getgid())})
-    text = generate_compose(compose_text, service=profile.SERVICE, project=project, network=profile.NETWORK,
-                            worktree=wt, common_dir=common, container_name=container,
-                            variables=variables, extra_volumes=extra, limits=limits)
+    text = run_compose_text(profile, main_dir, common, rec, base, compose_text, env_text, limits)
     with open(rec["compose_file"], "w") as f:
         f.write(text)
     rec["sail"] = f"cd {wt} && SAIL_FILES={rec['compose_file']} vendor/bin/sail"
@@ -756,37 +867,46 @@ def cmd_new(args, profile):
     say("      node_modules / built assets: not needed for PHP tests (skipped)")
 
     say("[6/8] starting container")
-    run(compose_cmd(rec, "up", "-d", "--no-build"), capture=True)
-    rec["status"] = "running"
-    save_run(common, rec)
+    try:
+        run(compose_cmd(rec, "up", "-d", "--no-build"), capture=True)
+        activity.log(None, "container", f"containers started (compose project {rec['project']})", action="up",
+                     project=rec["project"], container=rec["container"], ports=rec["ports"])
+        rec["status"] = "running"
+        save_run(common, rec)
 
-    if need_composer:
-        say("      composer install ...")
-        exec_in(rec, "composer", "install", "--no-interaction", "--prefer-dist", user=rec["exec_user"])
+        if need_composer:
+            say("      composer install ...")
+            exec_in(rec, "composer", "install", "--no-interaction", "--prefer-dist", user=rec["exec_user"])
 
-    say("[7/8] waiting for php artisan")
-    deadline = time.time() + 180
-    ver = None
-    while time.time() < deadline:
-        p = exec_in(rec, "php", "artisan", "--version", user=rec["exec_user"], check=False)
-        if p.returncode == 0 and "Laravel" in p.stdout:
-            ver = p.stdout.strip()
-            break
-        time.sleep(3)
-    if not ver:
-        raise WorkboyError(f"container did not answer php artisan --version in 180s; run left in place: workboy worktree rm {slug} --force")
-    say(f"      {ver}")
+        say("[7/8] waiting for php artisan")
+        deadline = time.time() + 180
+        ver = None
+        while time.time() < deadline:
+            p = exec_in(rec, "php", "artisan", "--version", user=rec["exec_user"], check=False)
+            if p.returncode == 0 and "Laravel" in p.stdout:
+                ver = p.stdout.strip()
+                break
+            time.sleep(3)
+        if not ver:
+            raise WorkboyError(f"container did not answer php artisan --version in 180s; run left in place: workboy worktree rm {slug} --force")
+        say(f"      {ver}")
 
-    say("[8/8] effective databases (read inside the container)")
-    d = effective_databases(rec)
-    t = effective_databases(rec, "testing")
-    say(f"      default environment: {d['default']}")
-    say(f"      testing environment: {t['default']}")
-    rec["ready_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    rec["seconds_to_ready"] = round(time.time() - t0, 1)
-    save_run(common, rec)
-    if hasattr(profile, "write_wrappers"):
-        profile.write_wrappers(sys.modules[__name__], rec)
+        say("[8/8] effective databases (read inside the container)")
+        d = effective_databases(rec)
+        t = effective_databases(rec, "testing")
+        say(f"      default environment: {d['default']}")
+        say(f"      testing environment: {t['default']}")
+        rec["ready_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        activity.log(None, "worktree", f"worktree ready in {round(time.time() - t0, 1)}s", action="ready", path=wt,
+                     databases=rec["databases"], effective_default_db=d["default"], effective_testing_db=t["default"])
+        rec["seconds_to_ready"] = round(time.time() - t0, 1)
+        save_run(common, rec)
+        if hasattr(profile, "write_wrappers"):
+            profile.write_wrappers(sys.modules[__name__], rec)
+    except BaseException:   # the run is left in place for `worktree rm`, but its containers do not keep running
+        import containers
+        containers.stop(rec, "making the worktree failed after its containers were started", common)
+        raise
     say(f"ready in {rec['seconds_to_ready']}s: {wt}  (run `workboy worktree check {slug}` before any test)")
     runsdoc.refresh(common)
     return 0
@@ -814,8 +934,14 @@ def cmd_rm(args, profile):
     slug = validate_slug(args.slug)
     main_dir, common = resolve_repo(args.repo)
     rec = load_run(common, slug)
+    activity.bind(os.path.join(runs_dir(common), slug))
     if rec.get("status") == "closed":
         raise WorkboyError(f"run '{slug}' is already closed")
+    if args.delete_branch and rec.get("branch_reused"):
+        raise WorkboyError(
+            f"run '{slug}' reused branch {rec.get('branch')}, which already existed (it may have a pull request), "
+            "so deleting it would delete that branch on this machine. Nothing was removed. "
+            "To delete it anyway, delete the branch by hand with git (git branch -D <branch>).")
     if rec.get("profile", "pms") != "pms":
         load_profile(rec["profile"]).teardown(sys.modules[__name__], rec, args.force, args.delete_branch)
         say(f"run '{slug}' closed")
@@ -838,6 +964,8 @@ def cmd_rm(args, profile):
     say("stopping this run's container")
     if os.path.isfile(rec["compose_file"]):
         run(compose_cmd(rec, "down", "--remove-orphans"), check=False)
+        activity.log(None, "container", f"containers stopped (compose project {rec['project']})", action="down",
+                     project=rec["project"], container=rec["container"])
     if container_state(rec) != "absent":
         run(["docker", "rm", "-f", rec["container"]], check=False)
 
@@ -850,6 +978,7 @@ def cmd_rm(args, profile):
         say("removing the worktree")
         cmd = ["worktree", "remove"] + (["--force"] if args.force else []) + [wt]
         git(main_dir, *cmd)
+        activity.log(None, "worktree", f"worktree removed: {wt}", action="remove", path=wt, branch=branch)
     if args.delete_branch:
         if git(main_dir, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0:
             git(main_dir, "branch", "-D", branch)
@@ -857,6 +986,7 @@ def cmd_rm(args, profile):
     rec["status"] = "closed"
     rec["closed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     save_run(common, rec)
+    activity.log(None, "cleanup", f"run '{slug}' closed", slug=slug, branch_deleted=bool(args.delete_branch))
     say(f"run '{slug}' closed (record kept in {run_json_path(common, slug)})")
     runsdoc.refresh(common)
     runstatus.write_from_disk(common, slug)
@@ -870,7 +1000,22 @@ def cmd_tool(args, profile):
     prof = load_profile(rec.get("profile", "pms"))
     if not hasattr(prof, "tool"):
         raise WorkboyError(f"profile '{prof.NAME}' has no tools")
-    return prof.tool(sys.modules[__name__], rec, args.name, list(args.args))
+    activity.bind(os.path.join(runs_dir(common), rec["slug"]))
+    t0 = time.time()
+    activity.log(None, "tool", f"tool {args.name} started: {' '.join(args.args)}".rstrip(), tool=args.name, args=list(args.args),
+                 phase="start", cwd=rec.get("path"))
+    if rec.get("profile", "pms") == "pms" and rec.get("status") != "closed" and rec.get("container"):
+        # the container may have stopped since the run began (Docker restarted, the review command ended): start it
+        line = ensure_container_running(rec)
+        if line:
+            say(line)
+    rc = None
+    try:
+        rc = prof.tool(sys.modules[__name__], rec, args.name, list(args.args))
+        return rc
+    finally:
+        activity.log(None, "tool", f"tool {args.name} finished: exit {rc}", tool=args.name, args=list(args.args),
+                     phase="end", exit_code=rc, seconds=round(time.time() - t0, 2))
 
 
 def cmd_queue_status(args, profile):
@@ -976,7 +1121,15 @@ def build_parser():
         p = rn.add_parser(name)
         p.add_argument("slug")
         p.add_argument("--repo")
+        if name == "resume":
+            p.add_argument("--heal-ai", action="store_true",
+                           help="when the automatic repair cannot fix the run's files, let Haiku try (see `workboy heal --ai`)")
         p.set_defaults(fn=name)
+    import retry   # `workboy run retry <slug>`, `workboy retry <key or slug>` (retry.py)
+    rt = rn.add_parser("retry", help="get a stuck run going again (usage-limit wait, dead or hung loop, parked run)")
+    rt.add_argument("slug")
+    retry.add_arguments(rt, "run's stuck step")
+    rt.set_defaults(fn="retry")
     an = rn.add_parser("answer")
     an.add_argument("slug")
     an.add_argument("text")
@@ -989,6 +1142,19 @@ def build_parser():
     ls = rn.add_parser("list")
     ls.add_argument("--repo")
     ls.set_defaults(fn="list")
+    import containers   # `workboy run reap` (containers.py)
+    rr = rn.add_parser("reap", help="stop the containers of recorded runs and reviews that nothing drives any more")
+    rr.add_argument("--repo", help="also look at this repo's runs (every repo with a run in data/runs/ is looked at)")
+    rr.add_argument("--dry-run", action="store_true", help="only list what would be stopped")
+    rr.set_defaults(fn=lambda a, p: containers.cmd_reap(a, p))
+
+    import finishrun   # `workboy finish` (finishrun.py)
+    fi = sub.add_parser("finish", help="clean a run up for good: containers, volumes, databases, worktree and run "
+                        "folder go (logs are archived), the feature backlog moves to the main backlog")
+    fi.add_argument("slug")
+    fi.add_argument("--repo")
+    finishrun.add_arguments(fi)
+    fi.set_defaults(fn=lambda a, p: finishrun.cmd_finish(a, p))
 
     qu = sub.add_parser("queue", help="work through a repo's ticket roadmap unattended").add_subparsers(dest="cmd", required=True)
     qs = qu.add_parser("status", help="counts, the next tickets in order, and the tickets waiting for the owner")
@@ -1022,6 +1188,13 @@ def build_parser():
 
     import review   # `workboy review start|resume` (review.py)
     review.add_parser(sub)
+
+    import heal   # `workboy heal <key or slug>` (heal.py)
+    heal.add_parser(sub)
+    retry.add_parser(sub)
+
+    import featurebacklog   # `workboy backlog add|list|transfer` (featurebacklog.py)
+    featurebacklog.add_parser(sub)
 
     import dashboard   # `workboy dashboard [start|stop|status]` (dashboard.py)
     dashboard.add_parser(sub)

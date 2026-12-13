@@ -20,6 +20,8 @@ For each changed place and flag below:
 3. Prove or rule out each case. A case you cannot settle goes in `not_verified` with what would settle it.
 4. Check a test covers the risky condition. A risky condition with no test is a finding even when the code is right.
 
+{{agreement}}
+
 For each finding to rule on: `confirm` it, `downgrade` it (give the new severity), or `reject` it, and say why in a
 sentence the owner can follow.
 

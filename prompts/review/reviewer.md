@@ -16,6 +16,7 @@ file. The change you review is `git diff {{base}}...{{head}}`; read one file's c
   right place?
 - A finding names who gets hurt and how, has a `file:line`, and comes with the concrete input or order of events that
   triggers it. Trace before you claim.
+- {{agreement}}
 - Do not run a mechanical style sweep: a separate step did that. Rule on its candidates below instead.
 - Where something touches money, permissions, landlord-tenant sync, migrations, concurrency or shared code with many
   callers and you could not trace it to the end, put it in `flags`: a stronger model checks every flag.

@@ -423,6 +423,11 @@ table.runs .pill { font-size: 12px; }
 .facts dd { margin: .1rem 0 0; font-size: 14px; overflow-wrap: anywhere; }
 .facts code { font: 12.5px var(--mono); }
 .note { padding: .7rem .95rem; border-radius: var(--radius); background: var(--s); color: var(--text); margin: .6rem 0; font-size: 14px; border: 1px solid color-mix(in oklch, var(--c) 25%, transparent); }
+.finish { margin: .4rem 0 .8rem; }
+.finish h3 { font-size: 14px; margin: .6rem 0 .3rem; }
+.finish ul { margin: .2rem 0 .6rem 1.2rem; padding: 0; }
+.finish .check { display: flex; align-items: center; gap: .4rem; font-size: 14px; }
+.finish-out { white-space: pre-wrap; font-size: 12.5px; margin: .4rem 0 0; max-height: 16rem; overflow: auto; }
 .note strong { color: var(--c); }
 .cli { display: flex; align-items: center; gap: .7rem; flex-wrap: wrap; font-size: 13px; }
 .cli code { font: 12.5px var(--mono); padding: .3rem .6rem; border-radius: 6px; background: var(--sunken); border: 1px solid var(--line-soft); }
@@ -539,3 +544,63 @@ pre.log {
 }
 .term-bar .btn.small { margin-left: .4rem; }
 .term-bar .term-live { margin-left: auto; }
+
+/* feature backlogs */
+.backlog { margin: 0 0 1.5rem; }
+.backlog h2 { margin: 0 0 .75rem; font-size: 16px; }
+.bl-add { display: flex; gap: .5rem; margin-bottom: .75rem; }
+.bl-new { flex: 1; min-width: 0; height: 32px; padding: 0 .6rem; border: 1px solid var(--line); border-radius: 8px;
+          background: var(--raised); color: var(--text); font: inherit; }
+.bl-add select { height: 32px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); color: var(--text); font: inherit; }
+.bl-list { list-style: none; margin: 0 0 .75rem; padding: 0; border: 1px solid var(--line-soft); border-radius: 8px; }
+.bl-item { display: flex; align-items: center; gap: .6rem; padding: .45rem .65rem; border-bottom: 1px solid var(--line-soft); }
+.bl-item:last-child { border-bottom: 0; }
+.bl-item.done .bl-text, .bl-item.moved .bl-text { color: var(--muted); text-decoration: line-through; }
+.bl-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.bl-foot { display: flex; align-items: center; gap: .75rem; }
+
+/* the activity view of a run (activity.jsonl) */
+.act-bar { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; padding: .4rem 1rem; border-bottom: 1px solid oklch(26% 0.02 270); }
+.act-bar .chip {
+  border: 1px solid oklch(34% 0.03 270); background: oklch(20% 0.016 270); color: oklch(84% 0.02 270); border-radius: 999px;
+  padding: .1rem .6rem; font-size: 12px; cursor: pointer;
+}
+.act-bar .chip.off { opacity: .45; text-decoration: line-through; }
+.act-kind { display: inline-block; min-width: 4.2rem; margin-right: .5rem; font: 11px var(--mono); color: oklch(66% 0.04 278); text-transform: uppercase; }
+.act-parts { display: flex; flex-wrap: wrap; gap: .2rem 1.2rem; }
+.act-parts details { grid-column: auto; flex: 1 1 100%; }
+.ev.k-act-model .tx { color: oklch(86% 0.08 200); }
+.ev.k-act-stage .tx { color: oklch(85% 0.12 150); }
+
+/* ---- the run as steps: summary card on top, one collapsed block per agent session below */
+.activity > .timeline { max-height: 52vh; }
+.sum { max-height: 30vh; overflow: auto; color: oklch(88% 0.01 270); border-bottom: 1px solid oklch(31% 0.016 270); }
+.sum-card { padding: .6rem 1rem .7rem; }
+.sum-head { display: flex; flex-wrap: wrap; gap: .4rem .9rem; align-items: center; margin-bottom: .4rem; }
+.sum-n { font-size: 12.5px; color: oklch(66% 0.02 270); }
+.sum-wait { font-weight: 600; color: oklch(82% 0.13 80); margin: .2rem 0 .4rem; }
+.sum-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.sum-table th { text-align: left; font-weight: 600; color: oklch(66% 0.02 270); padding: .15rem .5rem; }
+.sum-table td { padding: .2rem .5rem; vertical-align: top; border-top: 1px solid color-mix(in oklch, oklch(31% 0.016 270) 60%, transparent); }
+.sum-table tr { cursor: pointer; }
+.sum-table tr:hover { background: oklch(21% 0.016 270 / .6); }
+.sum-table tr.t-failed td { color: oklch(74% 0.15 22); }
+.sum-table .sum-res { overflow-wrap: anywhere; color: oklch(80% 0.02 270); }
+.sum-table tr.t-failed .sum-res { color: oklch(74% 0.15 22); }
+details.step { margin: .15rem .6rem; border: 1px solid oklch(31% 0.016 270); border-radius: 8px; }
+details.step.t-failed { border-color: oklch(74% 0.15 22); background: oklch(27% 0.07 22); }
+details.step.t-running { border-color: color-mix(in oklch, oklch(70% 0.15 250) 60%, oklch(31% 0.016 270)); }
+details.step > summary { display: flex; flex-wrap: wrap; gap: .1rem .7rem; align-items: baseline; cursor: pointer; padding: .4rem .6rem; list-style: none; }
+details.step > summary::before { content: "▸"; color: oklch(66% 0.03 270); }
+details.step[open] > summary::before { content: "▾"; }
+details.step .st-title { font-weight: 650; }
+details.step .st-model, details.step .st-time, details.step .st-cost, details.step .st-status { font-size: 12px; color: oklch(66% 0.02 270); }
+details.step.t-failed .st-status, details.step.t-failed .st-ico { color: oklch(74% 0.15 22); font-weight: 650; }
+details.step .st-last { flex-basis: 100%; font-size: 12px; color: oklch(78% 0.02 270); padding-left: 1.2rem; overflow-wrap: anywhere; }
+.fold-body { padding: .2rem .6rem .5rem 1.2rem; }
+details.part, details.cmds { margin: .15rem 0; }
+details.part > summary, details.cmds > summary { cursor: pointer; font-size: 12.5px; color: oklch(72% 0.03 270); }
+details.cmds.has-bad > summary .bad, .sum-table .bad { color: oklch(74% 0.15 22); margin-left: .5rem; font-weight: 650; }
+details.part pre, .fold-body pre { max-height: 28rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 var(--mono); }
+.st-result { margin: .2rem 0; font-size: 13px; }
+.branch-checks ul { margin: .3rem 0 0 1.1rem; padding: 0; }

@@ -4,6 +4,10 @@ say what you saw, not what you guess.
 
 {{writing}}
 
+Docs, specs and tests the PR changes are part of the change under review, not proof of what is right. Map them like
+code, say what a changed doc or spec claims, and put in `watch_out` any place where code, docs or specs and tests seem
+to disagree.
+
 ## The pull request
 
 {{pr}}

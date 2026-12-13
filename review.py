@@ -1,13 +1,14 @@
 """`workboy review`, part 1: everything the script does before any agent reads code.
 
     workboy review start <feature branch> <PR id or link> [--spec <file or text>] [--checks]
-                         [--on-conflict ask|park|haiku] [--repo <path>] [--dry-run]
+                         [--target B] [--pivot B] [--main B] [--on-conflict ask|park|haiku] [--repo <path>] [--dry-run]
     workboy review resume <key>
 
 Steps (the plan's "What the script does"): read the PR and its work items and comment threads (Azure DevOps through
 the `az` CLI, GitHub through `gh`); pick the review key (work item id, else the branch slug); create a worktree of the
-feature branch on a local branch `review/<slug>` with no upstream; merge the latest `origin/<target>` into it (a
-conflict parks, asks or goes to Haiku); confirm the per-worktree environment and its own test database; refresh the
+feature branch on a local branch `review/<slug>` with no upstream; merge the latest `origin/<main>` into it (a
+conflict parks, asks or goes to Haiku; the diff is against main too, while the target and an optional pivot branch are
+only checked by branchcheck.py); confirm the per-worktree environment and its own test database; refresh the
 code graph; sort the changed files into kinds and pick rule files; list the entry points the change reaches; run the
 checks only with --checks. Everything lands in `<data dir>/reviews/<key>/setup.json` (for the agent stages built later)
 and a plain `SETUP.md` for the owner. Status goes to `<data dir>/runs/` with kind "review".
@@ -15,6 +16,7 @@ and a plain `SETUP.md` for the owner. Status goes to `<data dir>/runs/` with kin
 The review worktree never pushes: its branch has no upstream and nothing here runs `git push`.
 """
 
+import argparse
 import datetime
 import difflib
 import hashlib
@@ -28,8 +30,10 @@ import sys
 import time
 from urllib.parse import urlparse
 
+import branchcheck
 import repoconfig
 import rulemap
+import activity
 import runstatus
 import workboy as fm
 
@@ -94,6 +98,7 @@ class ReviewError(fm.WorkboyError):
 
 def say(msg):
     print(msg, flush=True)
+    activity.log(None, "note", msg)
 
 
 def now_iso():
@@ -102,12 +107,15 @@ def now_iso():
 
 def run(argv, cwd=None, timeout=None, input=None):
     """A command's CompletedProcess (never raises on a non-zero exit). A missing program is exit 127."""
+    t0 = time.time()
     try:
-        return subprocess.run(argv, cwd=cwd, text=True, capture_output=True, timeout=timeout, input=input)
+        p = subprocess.run(argv, cwd=cwd, text=True, capture_output=True, timeout=timeout, input=input)
     except FileNotFoundError:
-        return subprocess.CompletedProcess(argv, 127, "", f"{argv[0]}: not installed")
+        p = subprocess.CompletedProcess(argv, 127, "", f"{argv[0]}: not installed")
     except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(argv, 124, "", f"{argv[0]}: timed out after {timeout}s")
+        p = subprocess.CompletedProcess(argv, 124, "", f"{argv[0]}: timed out after {timeout}s")
+    activity.log_cmd(None, argv, cwd, p.returncode, time.time() - t0, out=p.stdout or "", err=p.stderr or "")
+    return p
 
 
 def git(repo, *args):
@@ -390,6 +398,39 @@ def run_slug(key):
     return fm.validate_slug(s)
 
 
+def review_branch_for(feature, current=None):
+    """The review branch workboy derives: review/<slug of the feature branch>, or the -2, -3, ... variant already
+    chosen (free_review_branch). Any other name (from a hand-edited or AI-repaired file) gives the base name."""
+    base = BRANCH_PREFIX + slugify(feature)
+    if isinstance(current, str) and re.fullmatch(re.escape(base) + r"(-\d{1,2})?", current):
+        return current
+    return base
+
+
+def review_worktree_path(profile, main_dir, slug):
+    """The worktree folder workboy derives for a run: the profile's own place (PMS: /home/mustafa/Projects/pms-run-<slug>),
+    else the sibling folder <main checkout>-run-<slug> (the scratch and scripts profiles)."""
+    if hasattr(profile, "worktree_path"):
+        return profile.worktree_path(slug)
+    main_dir = os.path.normpath(main_dir)
+    return os.path.join(os.path.dirname(main_dir), f"{os.path.basename(main_dir)}-run-{slug}")
+
+
+def unsafe_review_path(profile, main_dir, path):
+    """Why a repair must never clean or remove `path`, or None when it is a workboy run worktree folder: not the main
+    checkout, and inside the profile's folder for run worktrees with the run-folder name start."""
+    if not path:
+        return "it has no path"
+    real = os.path.realpath(path)
+    if main_dir and real == os.path.realpath(main_dir):
+        return f"{path} is the main checkout"
+    sample = review_worktree_path(profile, main_dir, "x")
+    parent, start = os.path.realpath(os.path.dirname(sample)), os.path.basename(sample)[:-1]
+    if os.path.dirname(real) != parent or not os.path.basename(real).startswith(start) or os.path.basename(real) == start:
+        return f"{path} is not a workboy run worktree (those are folders named {start}<run name> in {parent})"
+    return None
+
+
 def save_setup(setup):
     setup["updated"] = now_iso()
     path = setup_path(setup["key"])
@@ -397,12 +438,98 @@ def save_setup(setup):
     return path
 
 
-def load_setup(key):
+# keys an older workboy may not have written; a setup.json without them gets these values when it is read
+SETUP_DEFAULTS = {"version": SETUP_VERSION, "status": "parked", "phase": None, "created": None, "created_epoch": None,
+                  "updated": None, "on_conflict": "ask", "checks_requested": False, "target_override": None,
+                  "pivot_override": None, "main_override": None, "branches": None, "branch_checks": None, "spec": None,
+                  "work_items": [], "threads": [], "shas": {}, "merge": None, "auto_resolved": [], "environment": None,
+                  "graph": None, "changed_files": None, "rules": None, "entry_points": None, "checks": None,
+                  "warnings": [], "park_reason": None, "park_note": None, "cost_usd": 0.0, "pr": {}}
+# what a setup.json must hold to be carried on; without one of them it is rebuilt from RECORD.md and the PR
+SETUP_REQUIRED = ("feature_branch", "pr_ref", "repo")
+SETUP_STATUSES = ("running", "parked", "ready", "failed", "interrupted", "reviewing", "reviewed", "reviewed-incomplete",
+                  "finished")
+
+
+def backup_file(path, move=False):
+    """Keep a copy of a file before a repair overwrites it: <name>.bak-<YYYYmmdd-HHMMSS>. `move` renames it instead
+    (a corrupt file that must stop being read). Returns the copy's path, or None when there was no file."""
+    if not os.path.isfile(path):
+        return None
+    bak = path + time.strftime(".bak-%Y%m%d-%H%M%S")
+    n = 2
+    while os.path.exists(bak):
+        bak = path + time.strftime(".bak-%Y%m%d-%H%M%S") + f"-{n}"
+        n += 1
+    if move:
+        os.replace(path, bak)
+    else:
+        shutil.copy2(path, bak)
+    return bak
+
+
+def complete_setup(setup, key):
+    """Fill what an older or hand-made setup.json lacks. Returns the setup, or None when it can not be carried on."""
+    if not isinstance(setup, dict) or any(not setup.get(k) for k in SETUP_REQUIRED):
+        return None
+    rp = setup["repo"]
+    if not isinstance(rp, dict) or not rp.get("path") or not rp.get("common"):
+        return None
+    rp.setdefault("profile", "pms")
+    for k, v in SETUP_DEFAULTS.items():
+        if k not in setup or (setup[k] is None and v is not None and k in ("work_items", "threads", "shas", "warnings",
+                                                                              "auto_resolved", "pr")):
+            setup[k] = json.loads(json.dumps(v))
+    setup["key"] = key   # the folder decides the key, whatever the file says
+    if setup.get("status") not in SETUP_STATUSES:
+        setup["status"] = "parked"
+    slug = run_slug(key)
+    wt = setup.get("worktree") if isinstance(setup.get("worktree"), dict) else {}
+    wt.setdefault("run_slug", setup.get("run_slug") or slug)
+    wt.setdefault("branch", BRANCH_PREFIX + slugify(setup["feature_branch"]))
+    wt.setdefault("path", None)
+    wt.setdefault("upstream", None)
+    setup["worktree"] = wt
+    setup.setdefault("run_slug", wt["run_slug"])
+    return setup
+
+
+def read_setup(key, repair=True):
+    """setup.json, completed with defaults; None when it is missing. With `repair` (the commands that carry a review
+    on, and the heal): a file that is not JSON, or lacks what a review needs, is set aside as setup.json.bak-<time>
+    (said on screen) and reads as missing, so it is rebuilt from RECORD.md. Without it nothing is moved."""
     path = setup_path(key)
     if not os.path.isfile(path):
-        raise ReviewError(f"no review '{key}' ({path} is missing)")
-    with open(path) as f:
-        return json.load(f)
+        return None
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        raw = None
+    setup = complete_setup(raw, key) if raw is not None else None
+    if setup is None and repair:
+        bak = backup_file(path, move=True)
+        say(f"{path} could not be used ({'not valid JSON' if raw is None else 'it lacks the PR, branch or repo'}); "
+            f"set it aside as {bak} and rebuilding the review from RECORD.md and the PR")
+    return setup
+
+
+def load_setup(key):
+    """setup.json for the commands that only read or update a review (post, dashboard, reparse). Never moves the file:
+    a missing one or one that is not JSON is an error that says how to repair it."""
+    path = setup_path(key)
+    try:
+        with open(path) as f:
+            setup = json.load(f)
+    except FileNotFoundError:
+        raise ReviewError(f"no review '{key}' ({path} is missing); rebuild it with `workboy review resume {key}`")
+    except (OSError, ValueError) as e:
+        raise ReviewError(f"the setup file of review {key} ({path}) can not be read ({e}); repair it with "
+                          f"`workboy heal {key}` (the broken file is kept as a .bak copy)")
+    if not isinstance(setup, dict):
+        raise ReviewError(f"the setup file of review {key} ({path}) does not hold a review; repair it with "
+                          f"`workboy heal {key}`")
+    return setup
 
 
 def resume_cmd(setup):
@@ -413,19 +540,39 @@ def resume_cmd(setup):
     return f"workboy review resume {setup['key']}"
 
 
+def bind_activity(setup):
+    """Point the activity log at this review's run folder (<repo>/.git/workboy/runs/<run slug>), the same folder its
+    worktree's commands land in."""
+    rp = setup.get("repo") or {}
+    slug = setup.get("run_slug") or (setup.get("worktree") or {}).get("run_slug")
+    if rp.get("common") and slug:
+        activity.bind(activity.run_dir_of(rp["common"], slug), create=True)
+        import containers
+        containers.track(rp["common"], slug)   # inside a review command: its containers stop when the command ends
+
+
 def write_status(setup):
     """status.json in <data dir>/runs/ through runstatus, from a minimal state it accepts."""
     rp = setup.get("repo") or {}
+    bind_activity(setup)
     if not rp.get("common") or not setup.get("run_slug"):
         return None
     status = {"running": "running", "parked": "parked", "ready": "done", "failed": "parked", "reviewing": "running",
-              "reviewed": "done", "reviewed-incomplete": "parked"}.get(setup["status"], "running")   # never done
+              "reviewed": "done", "reviewed-incomplete": "parked", "interrupted": "parked",
+              "finished": "finished"}.get(setup["status"], "running")   # never done
     st = {"slug": setup["run_slug"], "common": rp["common"], "kind": "review", "status": status,
           "stage": setup.get("phase"), "created": setup.get("created_epoch"),
           "history": [{"cost": setup.get("cost_usd") or 0.0}],
           "vars": {"ticket_slug": f"review {setup['key']}: {(setup.get('pr') or {}).get('title', '')}"[:120]},
           "park_reason": setup.get("park_reason"), "park_kind": "engine_error" if setup["status"] == "failed" else "review",
-          "resume_command": resume_cmd(setup) if setup["status"] in ("parked", "failed", "reviewed-incomplete") else None}
+          "resume_command": resume_cmd(setup) if setup["status"] in ("parked", "failed", "reviewed-incomplete",
+                                                                     "interrupted") else None}
+    if status != "finished":
+        st["retry_command"] = f"workboy retry {setup['key']}"
+    if status == "running":
+        if setup.get("limit_until"):   # waiting for Claude's usage limit to reset (review_stages.Run.wait_for_limit)
+            st["status"], st["pause_until"] = "paused", setup["limit_until"]
+        st["process"] = runstatus.this_process()   # so a dead review shows as stopped unexpectedly
     return runstatus.write(st)
 
 
@@ -433,6 +580,58 @@ def set_phase(setup, phase, status="running"):
     setup["phase"], setup["status"] = phase, status
     save_setup(setup)
     write_status(setup)
+
+
+# ---------------------------------------------------------------- the three branches
+
+def plan_branches(main_dir, pr, feature, pivot_override, main_override, heads):
+    """{"feature", "target", "pivot", "main"}: main is --main, else the repo setting `main_branch`, else origin's main,
+    else master, else what origin/HEAD points to; the pivot is --pivot, else the PR's source branch when it is not the feature branch."""
+    main = main_override or (fm.repo_config(main_dir) or {}).get("main_branch") or branchcheck.default_branch(main_dir, heads)
+    target = pr.get("target_branch") or None
+    pivot = pivot_override or pr.get("source_branch") or None
+    if pivot == feature or (not pivot_override and pivot in (main, target)):
+        pivot = None
+    return {"feature": feature, "target": target, "pivot": pivot, "main": main}
+
+
+def fetch_branches(setup):
+    """Decide the branches and fetch each from origin. No feature or main branch stops the review; a missing target or
+    pivot only becomes a flag of the branch checks."""
+    main_dir = setup["repo"]["path"]
+    try:
+        heads = branchcheck.remote_heads(main_dir)
+    except branchcheck.CheckError as e:
+        raise ReviewError(f"git fetch failed: could not list origin's branches ({e})")
+    b = plan_branches(main_dir, setup["pr"], setup["feature_branch"], setup.get("pivot_override"),
+                      setup.get("main_override"), heads)
+    if b["feature"] not in heads:
+        raise ReviewError(f"origin has no branch {b['feature']}; push it, or give the branch's right name")
+    if b["main"] not in heads:
+        raise ReviewError(f"origin has no main branch{' ' + b['main'] if b['main'] else ''}; name it with --main <branch> "
+                          "or the `main_branch` repo setting")
+    b["dev"] = [d for d in branchcheck.DEV_BRANCHES if d in heads and d != b["main"]]
+    b["missing"] = [[role, b[role]] for role in ("target", "pivot") if b[role] and b[role] not in heads]
+    wanted = [b["feature"], b["main"], b["target"], b["pivot"], *b["dev"]]
+    if b["feature"].startswith("pivot/"):
+        wanted += sorted(heads)   # to find the branch this pivot was made from
+    wanted = [x for x in dict.fromkeys(wanted) if x in heads]
+    say("fetching " + (", ".join(wanted) if len(wanted) <= 8 else f"{len(wanted)} branches"))
+    fetch(main_dir, wanted)
+    setup["branches"] = b
+    return b
+
+
+def check_branches(setup, show=True):
+    """Run the static branch checks (branchcheck.py), keep them in setup.json and print them. Never stops a review."""
+    b = setup["branches"]
+    flags = branchcheck.check(setup["repo"]["path"], b["feature"], b["main"], b["target"], b["pivot"], b.get("dev") or (),
+                              b.get("missing") or ())
+    setup["branch_checks"] = {"flags": flags}
+    save_setup(setup)
+    if show:
+        for line in branchcheck.markdown(flags):
+            say(f"branch check: {line.removeprefix('- ')}" if line.startswith("- ") else line)
 
 
 # ---------------------------------------------------------------- worktree and merge
@@ -453,6 +652,7 @@ def create_worktree(profile, setup, reuse=False):
     """The profile's worktree (and for PMS its container and databases) on review/<slug> from origin/<feature>."""
     rp, wt = setup["repo"], setup["worktree"]
     common, slug = rp["common"], wt["run_slug"]
+    bind_activity(setup)
     if os.path.isfile(fm.run_json_path(common, slug)) and fm.load_run(common, slug).get("status") != "closed":
         raise ReviewError(f"a review worktree for '{setup['key']}' already exists (run {slug}). Resume it with "
                           f"`{resume_cmd(setup)}`, or remove it first: workboy worktree rm {slug} --delete-branch --repo {rp['path']}")
@@ -460,8 +660,8 @@ def create_worktree(profile, setup, reuse=False):
     rec = profile.provision(fm, slug, f"origin/{setup['feature_branch']}", wt["branch"], rp["path"], **extra)
     # a branch made from a remote-tracking branch tracks it by default: a review branch must have no upstream
     git(rp["path"], "branch", "--unset-upstream", wt["branch"])
-    # the run's base is the target, so the profile's "changed files" (PHPStan, pint) mean what this PR changes
-    rec["base"] = f"origin/{setup['pr']['target_branch']}"
+    # the run's base is main, so the profile's "changed files" (PHPStan, pint) mean what this branch changes
+    rec["base"] = f"origin/{setup['branches']['main']}"
     rec["review"] = setup["key"]
     fm.save_run(common, rec)
     wt["path"] = rec["path"]
@@ -487,21 +687,41 @@ def prepare_worktree(profile, setup):
     prune dead worktree entries, remove a CLEAN leftover worktree of the review branch, set a stale run record
     aside, delete the local-only review branch. A worktree with uncommitted changes is never touched."""
     rp, wt = setup["repo"], setup["worktree"]
-    main_dir, common, slug, branch = rp["path"], rp["common"], wt["run_slug"], wt["branch"]
+    main_dir, common, slug = rp["path"], rp["common"], wt["run_slug"]
+    if not slug.startswith(RUN_PREFIX):
+        raise ReviewError(f"the review's run name {slug} does not start with {RUN_PREFIX}, so it is not a review "
+                          f"worktree; not touching it. Start the review again with --fresh")
+    # only the names workboy derives, never what a hand-edited or repaired file says: this removes and deletes them
+    branch = wt["branch"] = review_branch_for(setup["feature_branch"], wt.get("branch"))
+    path = review_worktree_path(profile, main_dir, slug)
+    why = unsafe_review_path(profile, main_dir, path)
+    if why:
+        raise ReviewError(f"the review's worktree folder would be {path}, but {why}; not touching it")
     git(main_dir, "worktree", "prune")
     ref = "refs/heads/" + branch
-    path = wt.get("path") or (profile.worktree_path(slug) if hasattr(profile, "worktree_path") else None)
+    held = None   # a worktree that keeps the review branch and must not be touched
     for e in worktree_entries(main_dir):
         if e.get("branch") != ref:
             continue
         if os.path.realpath(e["worktree"]) == os.path.realpath(main_dir):
-            raise ReviewError(f"the main checkout {main_dir} is on the review branch {branch}; not touching it")
+            held = f"the main checkout {main_dir} is on it"
+            continue
+        if unsafe_review_path(profile, main_dir, e["worktree"]):
+            held = f"the folder {e['worktree']} is on it and is not a workboy run worktree"
+            continue
         if git(e["worktree"], "status", "--porcelain").stdout.strip():
-            raise ReviewError(f"the review worktree {e['worktree']} has uncommitted changes; clean it before resuming")
+            held = f"the worktree {e['worktree']} is on it and has uncommitted changes"
+            continue
         p = git(main_dir, "worktree", "remove", e["worktree"])
         if p.returncode != 0:
-            raise ReviewError(f"could not remove the old review worktree {e['worktree']}: {(p.stderr or '').strip()[-300:]}")
+            held = f"the worktree {e['worktree']} is on it and could not be removed ({(p.stderr or '').strip()[-200:]})"
+            continue
         say(f"removed the old, clean worktree {e['worktree']} (its run record was missing)")
+    if held:
+        branch = free_review_branch(main_dir, branch)
+        say(f"the review branch {wt['branch']} is in use ({held}); left it alone and using {branch} instead")
+        wt["branch"] = branch
+        ref = "refs/heads/" + branch
     if path and os.path.exists(path):
         raise ReviewError(f"{path} exists but is not a worktree of {branch}; not touching it. Move it away and resume again")
     old = fm.run_json_path(common, slug)
@@ -509,12 +729,22 @@ def prepare_worktree(profile, setup):
         if fm.load_run(common, slug).get("status") != "closed":
             os.replace(old, os.path.join(os.path.dirname(old), time.strftime("run.closed-%Y%m%d-%H%M%S.json")))
             say(f"set the stale run record of {slug} aside (its worktree is gone)")
-    if rev(main_dir, ref):
+    if rev(main_dir, ref) and branch.startswith(BRANCH_PREFIX):   # never delete a branch not named review/...
         up = upstream_of(main_dir, branch)
         if up:
             raise ReviewError(f"local branch {branch} tracks {up}; a review branch must be local only. Not deleting it")
         git_ok(main_dir, "branch", "-D", branch)
         say(f"deleted the old local review branch {branch} (it is made again from origin/{setup['feature_branch']})")
+
+
+def free_review_branch(main_dir, branch):
+    """The first of <branch>-2, <branch>-3, ... that no worktree has checked out and no local branch has."""
+    used = {e.get("branch") for e in worktree_entries(main_dir)}
+    for n in range(2, 100):
+        cand = f"{branch}-{n}"
+        if "refs/heads/" + cand not in used and not rev(main_dir, "refs/heads/" + cand):
+            return cand
+    raise ReviewError(f"no free name for the review branch next to {branch} (tried {branch}-2 to {branch}-99)")
 
 
 def upstream_of(repo, branch):
@@ -563,7 +793,7 @@ def conflicted_files(wt):
 
 
 def merge_target(wt, target, label):
-    """Merge origin/<target> into the worktree. Returns ("up-to-date"|"clean", []) or ("conflict", files)."""
+    """Merge origin/<target> (the main branch) into the worktree. Returns ("up-to-date"|"clean", []) or ("conflict", files)."""
     if git(wt, "merge-base", "--is-ancestor", f"origin/{target}", "HEAD").returncode == 0:
         return "up-to-date", []
     p = git(wt, "merge", "--no-ff", "--no-edit", "-m", f"Merge origin/{target} into {label} (workboy review, local only)",
@@ -582,7 +812,7 @@ def ask_on_conflict(files):
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         say("merge conflicts and no terminal to ask: parking")
         return "park"
-    say("The merge of the target branch hit conflicts in:")
+    say("The merge of the main branch hit conflicts in:")
     for f in files:
         say(f"  - {f}")
     say("  park:  stop here and wait for the author to fix them (resume later)")
@@ -632,7 +862,7 @@ def resolved_ranges(conflicted, resolved):
 
 def conflict_prompt(rel, text):
     return (f"You resolve one git merge conflict in the file `{rel}`. The branch under review is the `HEAD` side "
-            "(ours); the target branch being merged in is the other side (theirs).\n\n"
+            "(ours); the main branch being merged in is the other side (theirs).\n\n"
             "Rules:\n- Keep the changes of BOTH sides. When both change the same lines, combine them so each side's intent "
             "survives; never drop one side to make it simple.\n- Change nothing outside the conflict blocks.\n"
             "- Leave no conflict markers (<<<<<<<, =======, >>>>>>>, |||||||).\n- Do not use any tools.\n\n"
@@ -710,7 +940,7 @@ def cache_put(steps_dir, key, text):
 
 def block_prompt(rel, before, block, after):
     return (f"You resolve one git merge conflict block in the file `{rel}`. The branch under review is the `HEAD` side "
-            "(ours); the target branch being merged in is the other side (theirs).\n\n"
+            "(ours); the main branch being merged in is the other side (theirs).\n\n"
             "Rules:\n- Keep the changes of BOTH sides. When both change the same lines, combine them so each side's intent "
             "survives; never drop one side to make it simple.\n- Answer with the resolved block only, never the surrounding lines.\n"
             "- Leave no conflict markers (<<<<<<<, =======, >>>>>>>, |||||||).\n- Do not use any tools.\n\n"
@@ -822,7 +1052,8 @@ def write_park_note(setup, files, reason=None, resume=None):
     with open(path, "w") as f:
         f.write(f"# Parked: review {setup['key']} ({os.path.basename(setup['repo']['path'])})\n\n"
                 f"- PR: {pr.get('id')} {pr.get('title')} ({pr.get('url')})\n"
-                f"- Feature branch: {setup['feature_branch']}, target: {pr.get('target_branch')}\n"
+                f"- Feature branch: {setup['feature_branch']}, target: {pr.get('target_branch')}, "
+                f"main (merged into the review): {(setup.get('branches') or {}).get('main')}\n"
                 f"- Why: {park_why(setup, files, reason)}\n"
                 f"- Worktree (kept): {setup['worktree']['path']}\n"
                 f"- {'Resume' if reason else 'Resume once the author has pushed'}: {resume or resume_cmd(setup)}\n")
@@ -867,7 +1098,7 @@ def review_config(main_dir, profile):
 
 
 def changed_files(wt, target_ref):
-    """[{path, status, old_path, added, deleted}] of `git diff origin/<target>...HEAD`."""
+    """[{path, status, old_path, added, deleted}] of `git diff origin/<main>...HEAD`."""
     rng = f"{target_ref}...HEAD"
     files, order = {}, []
     for line in git_ok(wt, "diff", "--name-status", "-M", rng).splitlines():
@@ -1253,6 +1484,12 @@ def write_setup_md(setup):
          f"PR {pr.get('id')}: {pr.get('title')} ({pr.get('url')})",
          f"Feature branch `{setup['feature_branch']}` into `{pr.get('target_branch')}`. Status: **{setup['status']}**"
          + (f" ({setup.get('park_reason')})" if setup.get("park_reason") else "") + ".", ""]
+    b = setup.get("branches") or {}
+    if b:
+        L += [f"Reviewed: `{b['feature']}` with the latest `{b['main']}` merged in; changes are counted against "
+              f"`{b['main']}`." + (f" Pivot (the throwaway merge branch): `{b['pivot']}`." if b.get("pivot") else ""), ""]
+    if setup.get("branch_checks") is not None:
+        L += ["## Branch checks"] + branchcheck.markdown(setup["branch_checks"]["flags"]) + [""]
     wis = setup.get("work_items") or []
     L.append("## Work items")
     L += [f"- {w['id']} ({w.get('type') or 'item'}): {w.get('title')}" for w in wis] or ["- none linked"]
@@ -1262,9 +1499,9 @@ def write_setup_md(setup):
     L += ["", "## Worktree", f"- Path: {(setup.get('worktree') or {}).get('path')}",
           f"- Local branch `{(setup.get('worktree') or {}).get('branch')}`, no upstream (it never pushes)."]
     if m:
-        what = {"up-to-date": "already had the latest target; nothing merged",
-                "clean": "the latest target merged in without conflicts",
-                "auto-resolved": "the latest target merged in; Haiku resolved conflicts (listed below)",
+        what = {"up-to-date": "already had the latest main branch; nothing merged",
+                "clean": "the latest main branch merged in without conflicts",
+                "auto-resolved": "the latest main branch merged in; Haiku resolved conflicts (listed below)",
                 "conflict-parked": "merge conflicts; parked until the author fixes them"}.get(m.get("result"), m.get("result"))
         L.append(f"- Merge: {what}.")
     for a in setup.get("auto_resolved") or []:
@@ -1341,6 +1578,23 @@ def write_spec(key, spec):
         f.write(spec["text"])
 
 
+def saved_spec(key):
+    """The spec an earlier start or resume saved (setup.json, else spec.md), so it survives a command without --spec."""
+    try:
+        spec = load_setup(key).get("spec")
+    except (ReviewError, OSError, ValueError, AttributeError):
+        spec = None
+    if spec and spec.get("text"):
+        return spec
+    path = os.path.join(review_dir(key), "spec.md")
+    if os.path.isfile(path):
+        with open(path, errors="replace") as f:
+            text = f.read()
+        if text:
+            return {"source": path, "text": text}
+    return None
+
+
 def heal_container(setup):
     """Start the review's stopped container (and MySQL) before `run` or a finished resume. No-op without a live run."""
     rp = setup.get("repo") or {}
@@ -1355,7 +1609,8 @@ def heal_container(setup):
 
 
 def parse_record_prs(path):
-    """(PR number, source branch, note) from the '## PRs' table of a RECORD.md: the last active row, else the last row."""
+    """(PR number, source branch, note) from the '## PRs' table of a RECORD.md: the last active row, else the last row.
+    The note says when a row was picked by a guess. Older records (made by the review skill) work the same."""
     with open(path, errors="replace") as f:
         lines = f.read().splitlines()
     rows, inside = [], False
@@ -1376,13 +1631,24 @@ def parse_record_prs(path):
     return row[0], row[1], note
 
 
+def record_feature(path, source):
+    """The feature branch behind a PR whose source is a pivot branch: the last row of the PRs table from a branch that
+    is not a pivot, else None."""
+    if not source.startswith("pivot/"):
+        return None
+    with open(path, errors="replace") as f:
+        found = re.findall(r"^\|\s*#?\d+\s*\|\s*`?([^|\s`]+)`?\s*(?:→|->)", f.read(), re.M)
+    plain = [b for b in found if not b.startswith("pivot/")]
+    return plain[-1] if plain else None
+
+
 def retarget(pr, target):
-    """--target: merge and diff against this branch instead of the PR's own target (for example `main` while the PR's
-    target has moved to a newer framework version than the feature branch). The PR's own target is kept as `pr_target_branch`."""
+    """--target: run the branch checks against this branch instead of the PR's own target. The PR's own target is kept as
+    `pr_target_branch`."""
     if target and target != pr.get("target_branch"):
         pr["pr_target_branch"] = pr.get("target_branch")
         pr["target_branch"] = target
-        say(f"note: the PR targets {pr['pr_target_branch']}; merging and diffing against {target} as asked (--target)")
+        say(f"note: the PR targets {pr['pr_target_branch']}; checking against {target} as asked (--target)")
 
 
 def gather(args):
@@ -1392,8 +1658,9 @@ def gather(args):
     pr, work, threads = read_pr(loc)
     retarget(pr, getattr(args, "target", None))
     feature = args.branch
-    if pr.get("source_branch") and pr["source_branch"] != feature:
-        say(f"note: the PR's source branch is {pr['source_branch']}; reviewing {feature} as given")
+    if pr.get("source_branch") and pr["source_branch"] != feature and not getattr(args, "pivot", None):
+        say(f"note: the PR's source branch is {pr['source_branch']}; reviewing {feature} as given and checking "
+            f"{pr['source_branch']} as its pivot")
     key = review_key(work, feature)
     return main_dir, common, loc, pr, work, threads, key
 
@@ -1409,12 +1676,18 @@ def print_dry_run(main_dir, profile, loc, pr, work, threads, key, args):
     say(f"  comment threads: {len(people)} from people, {len(threads) - len(people)} system")
     say(f"review key: {key}  (folder {review_dir(key)})")
     say(f"repo: {main_dir}  (profile {profile.NAME})")
+    try:
+        heads = branchcheck.remote_heads(main_dir)
+    except branchcheck.CheckError:
+        heads = set()
+    b = plan_branches(main_dir, pr, args.branch, args.pivot, args.main, heads)
     say("would:")
-    say(f"  1. git fetch origin {args.branch} {pr.get('target_branch')}")
+    say("  1. git fetch origin " + " ".join(dict.fromkeys(x for x in (args.branch, b["main"], b["target"], b["pivot"]) if x))
+        + (f" (pivot: {b['pivot']})" if b["pivot"] else ""))
     say(f"  2. create the worktree of run {slug} on local branch {branch} from origin/{args.branch}, no upstream"
         + ("; for PMS also its own php container and databases (test database rx_run_" + slug.replace('-', '_') + "_test)"
            if profile.NAME == "pms" else ""))
-    say(f"  3. merge origin/{pr.get('target_branch')} into it; on conflict: {args.on_conflict}")
+    say(f"  3. merge origin/{b['main']} into it; on conflict: {args.on_conflict}; then check the branches")
     say("  4. confirm the environment, refresh the code graph, sort the changed files, pick rule files, list entry points")
     say(f"  5. checks: {'run' if args.checks else CHECKS_SKIPPED}")
     say(f"  6. write {setup_path(key)} and SETUP.md")
@@ -1425,7 +1698,9 @@ def new_setup(main_dir, common, profile, loc, pr, work, threads, key, args):
     return {"version": SETUP_VERSION, "key": key, "status": "running", "phase": "read-pr", "created": now_iso(),
             "created_epoch": time.time(), "updated": None, "on_conflict": args.on_conflict, "checks_requested": bool(args.checks),
             "pr_ref": args.pr, "pr": pr, "feature_branch": args.branch,
-            "target_override": getattr(args, "target", None), "spec": read_spec(args.spec),
+            "target_override": getattr(args, "target", None), "pivot_override": getattr(args, "pivot", None),
+            "main_override": getattr(args, "main", None), "branches": None, "branch_checks": None,
+            "spec": read_spec(args.spec) or saved_spec(key),
             "work_items": work, "threads": threads,
             "repo": {"path": main_dir, "common": common, "profile": profile.NAME},
             "run_slug": run_slug(key),
@@ -1440,9 +1715,10 @@ def continue_from_merge(setup, profile, on_conflict, reset_to=None):
     """Steps 4 to 10 on an existing worktree. Returns 0 when ready, 3 when parked. `reset_to` (resume): the review
     branch first moves to that ref, the feature branch as the author has pushed it now (local only)."""
     rp, wt = setup["repo"], setup["worktree"]
-    main_dir, path, target = rp["path"], wt["path"], setup["pr"]["target_branch"]
+    main_dir, path, base = rp["path"], wt["path"], setup["branches"]["main"]
     rec = fm.load_run(rp["common"], wt["run_slug"])
     set_phase(setup, "merge")
+    check_branches(setup)
     # `before` is taken before the reset: a file the author changed since the last run is then seen as changed, and
     # its held patch is not put back over the author's new version
     before = rev(path, "HEAD")
@@ -1450,7 +1726,7 @@ def continue_from_merge(setup, profile, on_conflict, reset_to=None):
     try:
         if reset_to:
             git_ok(path, "reset", "--hard", "--quiet", reset_to)
-        result, files = merge_target(path, target, wt["branch"])
+        result, files = merge_target(path, base, wt["branch"])
         if result == "conflict":
             choice = ask_on_conflict(files) if on_conflict == "ask" else on_conflict
             if choice == "haiku":
@@ -1479,10 +1755,12 @@ def continue_from_merge(setup, profile, on_conflict, reset_to=None):
                 return 3
     finally:
         restore_skip_worktree(path, held, profile, setup["warnings"], before or rev(path, "HEAD"))
-    target_ref = f"origin/{target}"
-    setup["merge"] = {"result": result, "conflicted_files": files, "target_ref": target_ref}
-    setup["shas"] = {"target": rev(path, target_ref), "feature": rev(path, f"origin/{setup['feature_branch']}"),
-                     "head": rev(path, "HEAD"), "merge_base": git(path, "merge-base", target_ref, "HEAD").stdout.strip()}
+    base_ref = f"origin/{base}"
+    target = setup["branches"]["target"]
+    setup["merge"] = {"result": result, "conflicted_files": files, "base_ref": base_ref}
+    setup["shas"] = {"base": rev(path, base_ref), "target": rev(path, f"origin/{target}") if target else None,
+                     "feature": rev(path, f"origin/{setup['feature_branch']}"), "head": rev(path, "HEAD"),
+                     "merge_base": git(path, "merge-base", base_ref, "HEAD").stdout.strip()}
     setup["park_reason"] = None
     if setup.get("park_note") and os.path.isfile(setup["park_note"]):
         os.remove(setup["park_note"])
@@ -1499,7 +1777,7 @@ def continue_from_merge(setup, profile, on_conflict, reset_to=None):
     say(f"code graph: {setup['graph']['status']}" + (f" ({setup['graph'].get('note')})" if setup["graph"].get("note") else ""))
 
     set_phase(setup, "changed-files")
-    files = changed_files(path, target_ref)
+    files = changed_files(path, base_ref)
     conf = review_config(main_dir, profile)
     setup["rules"] = pick_rule_files(path, files, conf)
     setup["rules"]["kinds_from"] = conf["source"]
@@ -1510,7 +1788,7 @@ def continue_from_merge(setup, profile, on_conflict, reset_to=None):
     say(f"changed files: {len(files)}")
 
     set_phase(setup, "entry-points")
-    setup["entry_points"] = entry_points(path, target_ref, files)
+    setup["entry_points"] = entry_points(path, base_ref, files)
 
     set_phase(setup, "checks")
     if setup.get("checks_requested"):
@@ -1529,8 +1807,21 @@ def continue_from_merge(setup, profile, on_conflict, reset_to=None):
 def fail(setup, e):
     setup["park_reason"] = str(e)[:500]
     try:
-        set_phase(setup, setup.get("phase") or "setup", "failed")
+        # Docker not running is not the review's fault: it parks, and the same command carries on once Docker runs
+        set_phase(setup, setup.get("phase") or "setup", "parked" if isinstance(e, fm.DockerDown) else "failed")
         write_setup_md(setup)
+    except Exception:
+        pass
+
+
+def interrupted(setup, e):
+    """Ctrl-C, SIGTERM or a crash: the review must not stay `running`. Recorded as interrupted, to be resumed."""
+    why = ("it was stopped (Ctrl-C)" if isinstance(e, KeyboardInterrupt) else
+           "it was stopped (the process was told to end)" if isinstance(e, SystemExit) else
+           f"workboy crashed ({type(e).__name__}: {str(e)[:200]})")
+    setup["park_reason"] = f"the review command was interrupted: {why}; carry on with `{resume_cmd(setup)}`"
+    try:
+        set_phase(setup, setup.get("phase") or "setup", "interrupted")
     except Exception:
         pass
 
@@ -1544,25 +1835,68 @@ def cmd_start(args, profile):
     if args.dry_run:
         print_dry_run(main_dir, profile, loc, pr, work, threads, key, args)
         return 0
-    if os.path.isfile(setup_path(key)):
-        old = load_setup(key)
-        if old.get("status") in ("parked", "running") and old.get("run_slug"):
-            raise ReviewError(f"review {key} is already set up ({old['status']}); resume it with `{resume_cmd(old)}`")
-    return start_flow(args, profile, main_dir, common, loc, pr, work, threads, key)
+    import heal
+    if getattr(args, "fresh", False):
+        # the heal below is skipped here, and with it its check that no other command is working on this review
+        heal.refuse_if_busy(key, common, run_slug(key))
+        keep = None
+        if os.path.isfile(setup_path(key)):
+            keep = read_setup(key)
+            if keep is not None:
+                say(f"--fresh: the old setup is kept as {backup_file(setup_path(key))}; starting over")
+        return start_flow(args, profile, main_dir, common, loc, pr, work, threads, key, heal=True, keep=keep)
+    refuse_other_review(key, args.branch, pr)
+    heal.review_before(key, getattr(args, "heal_ai", False), common=common, slug=run_slug(key))
+    if read_setup(key) is not None:
+        say(f"review {key} already exists; carrying it on (spec, rounds, cost and comments kept). "
+            "Use --fresh to start it over")
+        return cmd_resume(argparse.Namespace(
+            key=key, spec=args.spec, on_conflict=None if args.on_conflict == "ask" else args.on_conflict,
+            target=args.target, pivot=args.pivot, main=args.main, repo=args.repo, setup_only=args.setup_only,
+            heal_ai=False, feature=None, pr=None, healed=True), profile)
+    leftovers = os.path.isfile(fm.run_json_path(common, run_slug(key))) or os.path.isfile(
+        os.path.join(review_dir(key), "RECORD.md"))
+    return start_flow(args, profile, main_dir, common, loc, pr, work, threads, key, heal=leftovers)
 
 
-def start_flow(args, profile, main_dir, common, loc, pr, work, threads, key, heal=False):
-    """Steps 3 to 10 of `start`: new setup, fetch, worktree, merge. `heal`: leftovers of an earlier worktree are cleared first."""
+def refuse_other_review(key, feature, pr):
+    """`start` carries on a saved review of the same key only when it is for the branch and PR the owner typed now;
+    otherwise it stops instead of quietly reviewing the old branch or PR."""
+    saved = read_setup(key, repair=False)
+    if not saved:
+        return
+    old_pr = (saved.get("pr") or {}).get("id") if isinstance(saved.get("pr"), dict) else None
+    if old_pr is None and saved.get("pr_ref"):
+        try:
+            old_pr = parse_pr_ref(str(saved["pr_ref"])).get("id")
+        except ReviewError:
+            old_pr = None
+    diff = []
+    if saved.get("feature_branch") and saved["feature_branch"] != feature:
+        diff.append(("branch", saved["feature_branch"], feature))
+    if old_pr is not None and pr.get("id") is not None and str(old_pr) != str(pr["id"]):
+        diff.append(("PR", old_pr, pr["id"]))
+    if diff:
+        was = " and ".join(f"{what} {old}" for what, old, _ in diff)
+        now = " and ".join(f"{what} {new}" for what, _, new in diff)
+        raise ReviewError(f"the saved review {key} is for {was}, but you typed {now}. To start a new review of what "
+                          f"you typed (the old one's setup is kept as a backup copy), run the same command with --fresh. "
+                          f"To carry on the old review instead, run: workboy review resume {key}")
+
+
+def start_flow(args, profile, main_dir, common, loc, pr, work, threads, key, heal=False, keep=None):
+    """Steps 3 to 10 of `start`: new setup, fetch, worktree, merge. `heal`: leftovers of an earlier worktree are cleared
+    first. `keep`: an earlier setup whose cost, dates and last review are carried over."""
     os.makedirs(review_dir(key), exist_ok=True)
     setup = new_setup(main_dir, common, profile, loc, pr, work, threads, key, args)
-    if setup["spec"]:
+    for k in ("cost_usd", "created", "created_epoch", "review"):
+        if keep and keep.get(k) is not None:
+            setup[k] = keep[k]
+    if setup["spec"] and (args.spec or not os.path.isfile(os.path.join(review_dir(key), "spec.md"))):
         write_spec(key, setup["spec"])
     set_phase(setup, "worktree")
     try:
-        say(f"fetching {args.branch} and {pr['target_branch']}")
-        fetch(main_dir, [args.branch, pr["target_branch"]])
-        if not rev(main_dir, f"origin/{args.branch}"):
-            raise ReviewError(f"origin has no branch {args.branch}")
+        fetch_branches(setup)
         if heal:
             prepare_worktree(profile, setup)
         create_worktree(profile, setup, reuse=heal)
@@ -1574,6 +1908,9 @@ def start_flow(args, profile, main_dir, common, loc, pr, work, threads, key, hea
         rc = continue_from_merge(setup, profile, args.on_conflict)
     except fm.WorkboyError as e:
         fail(setup, e)
+        raise
+    except BaseException as e:
+        interrupted(setup, e)
         raise
     return then_agents(setup, rc, args)
 
@@ -1590,40 +1927,58 @@ def apply_resume_spec(setup, value):
 def resume_from_record(args, profile):
     """No setup.json, but a RECORD.md: start the review again from the PR in its table, keeping the folder and RECORD.md."""
     record = os.path.join(review_dir(args.key), "RECORD.md")
-    if not os.path.isfile(record):
+    feature, pr_number = getattr(args, "feature", None), getattr(args, "pr", None)
+    pivot = getattr(args, "pivot", None)
+    if not os.path.isfile(record) and not (feature and pr_number):
         raise ReviewError(f"no review '{args.key}' ({setup_path(args.key)} is missing) and there is no RECORD.md to rebuild "
-                          f"it from; start it with `workboy review start <branch> <PR>`")
-    pr_number, branch, note = parse_record_prs(record)
-    say(f"{setup_path(args.key)} is missing; rebuilding the setup from {record}: PR {pr_number}, branch {branch}"
-        + (f" ({note})" if note else ""))
-    import argparse
-    sargs = argparse.Namespace(branch=branch, pr=pr_number, repo=getattr(args, "repo", None), spec=getattr(args, "spec", None),
+                          f"it from; start it with `workboy review start <branch> <PR>`, or give both "
+                          f"--feature <branch> and --pr <number> to resume")
+    note = ""
+    if not (feature and pr_number):
+        got_pr, source, note = parse_record_prs(record)
+        pr_number = pr_number or got_pr
+        if not feature:
+            feature = record_feature(record, source) or source
+            if feature != source:
+                pivot = pivot or source
+                note = (note + "; " if note else "") + f"the PR comes from the pivot branch {source}, so the feature branch is {feature}"
+    say(f"{setup_path(args.key)} is missing; rebuilding the setup from "
+        + (os.path.basename(record) if os.path.isfile(record) else "--feature and --pr")
+        + f": PR {pr_number}, branch {feature}" + (f" ({note})" if note else ""))
+    sargs = argparse.Namespace(branch=feature, pr=pr_number, repo=getattr(args, "repo", None), spec=getattr(args, "spec", None),
                                checks=False, on_conflict=getattr(args, "on_conflict", None) or "ask", dry_run=False,
-                               target=getattr(args, "target", None),
+                               target=getattr(args, "target", None), pivot=pivot,
+                               main=getattr(args, "main", None),
                                setup_only=getattr(args, "setup_only", False))
     if sargs.on_conflict not in ON_CONFLICT:
         raise ReviewError(f"--on-conflict must be one of {', '.join(ON_CONFLICT)}")
     main_dir, common, loc, pr, work, threads, key = gather(sargs)
-    if key != args.key:
-        raise ReviewError(f"PR {pr_number} gives review key {key}, not {args.key}; "
-                          f"start it with `workboy review start {branch} {pr_number}`")
+    if key != args.key:   # a record made by the review skill is named by branch, not by work item: the folder wins
+        say(f"note: PR {pr_number} would give the review key {key}; keeping the existing folder {args.key}")
     if not pr.get("target_branch"):
         raise ReviewError("the PR has no target branch")
-    return start_flow(sargs, profile, main_dir, common, loc, pr, work, threads, key, heal=True)
+    return start_flow(sargs, profile, main_dir, common, loc, pr, work, threads, args.key, heal=True)
 
 
 def cmd_resume(args, profile):
-    if not os.path.isfile(setup_path(args.key)):
+    if not getattr(args, "healed", False):
+        import heal   # the script repair first: Docker, run record, compose file, worktree, interrupted status
+        heal.review_before(args.key, getattr(args, "heal_ai", False), repo=getattr(args, "repo", None))
+    setup = read_setup(args.key)
+    if setup is None:
         return resume_from_record(args, profile)
-    setup = load_setup(args.key)
     apply_resume_spec(setup, getattr(args, "spec", None))
     if setup.get("spec") is not None and getattr(args, "spec", None):
+        save_setup(setup)
+    if not setup.get("spec") and saved_spec(args.key):
+        setup["spec"] = saved_spec(args.key)
         save_setup(setup)
     rp = setup["repo"]
     wt = setup["worktree"]
     rec = fm.load_run(rp["common"], wt["run_slug"]) if os.path.isfile(fm.run_json_path(rp["common"], wt["run_slug"])) else None
     gone = rec is None or rec.get("status") == "closed" or not wt.get("path") or not os.path.isdir(wt["path"])
-    if setup.get("status") == "ready" and not gone:
+    renamed = any(getattr(args, x, None) for x in ("target", "pivot", "main"))
+    if setup.get("status") == "ready" and not gone and not renamed:
         say(f"review {args.key} is already set up: {setup_path(args.key)}")
         heal_container(setup)   # so the next `workboy review run` finds its container running
         return 0
@@ -1633,10 +1988,12 @@ def cmd_resume(args, profile):
         pr, work, threads = read_pr(loc)
         if getattr(args, "target", None):
             setup["target_override"] = args.target
+        for x in ("pivot", "main"):
+            if getattr(args, x, None):
+                setup[f"{x}_override"] = getattr(args, x)
         retarget(pr, setup.get("target_override"))
         setup.update(pr=pr, work_items=work, threads=threads)
-        say(f"fetching {setup['feature_branch']} and {pr['target_branch']}")
-        fetch(rp["path"], [setup["feature_branch"], pr["target_branch"]])
+        fetch_branches(setup)
         if gone:
             say("the review worktree is gone; making it again")
             prepare_worktree(profile, setup)
@@ -1646,19 +2003,52 @@ def cmd_resume(args, profile):
                 raise ReviewError(f"{wt['branch']} still tracks {wt['upstream']}; stopping")
             save_setup(setup)
             say(f"worktree: {wt['path']} on {wt['branch']} (no upstream)")
-        path = wt["path"]
-        if git(path, "status", "--porcelain", "--untracked-files=no").stdout.strip():
-            raise ReviewError(f"the review worktree {path} has uncommitted changes; clean it before resuming")
-        setup["agent_stages"] = False   # back in the setup until it finishes again
-        rec["base"] = f"origin/{pr['target_branch']}"
-        fm.save_run(rp["common"], rec)
         on_conflict = getattr(args, "on_conflict", None) or setup.get("on_conflict") or "ask"
-        # the author's new commits: the review branch moves to the feature branch again (local only, nothing pushed)
-        rc = continue_from_merge(setup, profile, on_conflict, reset_to=f"origin/{setup['feature_branch']}")
+        rc = update_review(setup, profile, rec, on_conflict)
     except fm.WorkboyError as e:
         fail(setup, e)
         raise
+    except BaseException as e:
+        interrupted(setup, e)
+        raise
     return then_agents(setup, rc, args)
+
+
+def update_review(setup, profile, rec, on_conflict):
+    """Move an existing review worktree to the feature branch as pushed now, merge main again and redo the setup."""
+    path = setup["worktree"]["path"]
+    if git(path, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+        raise ReviewError(f"the review worktree {path} has uncommitted changes; clean it before resuming")
+    setup["agent_stages"] = False   # back in the setup until it finishes again
+    rec["base"] = f"origin/{setup['branches']['main']}"
+    fm.save_run(setup["repo"]["common"], rec)
+    # the author's new commits: the review branch moves to the feature branch again (local only, nothing pushed)
+    return continue_from_merge(setup, profile, on_conflict, reset_to=f"origin/{setup['feature_branch']}")
+
+
+def refresh_for_run(setup):
+    """Before `review run`: fetch again. When the feature or main branch moved, the worktree is updated first, so the
+    agents never review old code; else only the branch checks are redone. Returns 0 to go on, 3 when parked. A fetch
+    that fails or a dirty worktree stops the run and leaves the setup as it was."""
+    rp, wt, shas = setup["repo"], setup["worktree"], setup.get("shas") or {}
+    branches = fetch_branches(setup)
+    moved = [branches[k] for k, s in (("feature", "feature"), ("main", "base"))
+             if rev(rp["path"], f"origin/{branches[k]}") != shas.get(s)]
+    if not moved:
+        check_branches(setup)
+        write_setup_md(setup)
+        return 0
+    say(f"{' and '.join(moved)} moved since the setup; updating the review worktree first")
+    if not os.path.isfile(fm.run_json_path(rp["common"], wt["run_slug"])) or not os.path.isdir(wt.get("path") or ""):
+        raise ReviewError(f"the review worktree is gone; run `workboy review resume {setup['key']}`")
+    if git(wt["path"], "status", "--porcelain", "--untracked-files=no").stdout.strip():
+        raise ReviewError(f"the review worktree {wt['path']} has uncommitted changes; clean it, then run again")
+    rec = fm.load_run(rp["common"], wt["run_slug"])
+    try:
+        return update_review(setup, fm.load_profile(rp["profile"]), rec, setup.get("on_conflict") or "ask")
+    except fm.WorkboyError as e:
+        fail(setup, e)
+        raise
 
 
 def then_agents(setup, rc, args):
@@ -1671,39 +2061,74 @@ def then_agents(setup, rc, args):
     return review_stages.run_stages(setup)
 
 
+def in_session(fn, args, profile):
+    """Run one review command so that however it ends (done, parked, error, Ctrl-C, SIGTERM) the containers of the
+    review's run are stopped; `review resume` and `review run` start them again."""
+    import containers
+    with containers.session("the review command ended"):
+        return fn(args, profile)
+
+
+HEAL_AI_HELP = ("when the automatic repair can not fix the review's files, let Haiku try on a copy of them "
+                "(see `workboy heal --ai`)")
+
+
 def add_parser(sub):
-    """`workboy review start|resume|run|verdicts|post`, registered by workboy.build_parser."""
+    """`workboy review start|resume|run|finish|verdicts|post`, registered by workboy.build_parser."""
     rv = sub.add_parser("review", help="set up a PR review in a fresh worktree").add_subparsers(dest="cmd", required=True)
-    s = rv.add_parser("start", help="read the PR, make the worktree, merge the target, sort the changed files")
+    s = rv.add_parser("start", help="read the PR, make the worktree, merge main, check the branches, sort the changed files")
     s.add_argument("branch", help="the feature branch to review (may differ from the PR's source branch)")
     s.add_argument("pr", help="PR number or link (Azure DevOps or GitHub)")
     s.add_argument("--spec", help="the story or feature description: a file, or the text itself")
     s.add_argument("--checks", action="store_true", help="run style, static analysis and tests (off: CI runs them)")
     s.add_argument("--on-conflict", choices=ON_CONFLICT, default="ask")
-    s.add_argument("--target", help="merge and diff against this branch instead of the PR's target "
-                   "(for example main, when the PR's target is on a newer framework version than the feature branch)")
+    s.add_argument("--target", help="the branch the PR goes into, for the branch checks (default: the PR's target)")
+    s.add_argument("--pivot", help="the throwaway merge branch to check (default: the PR's source branch, when it is not "
+                   "the feature branch)")
+    s.add_argument("--main", help="the main branch: merged into the review and diffed against (default: the `main_branch` "
+                   "repo setting, else main, else master, else origin's default branch)")
     s.add_argument("--repo")
     s.add_argument("--dry-run", action="store_true", help="read the PR and print what would happen; create nothing")
     s.add_argument("--setup-only", action="store_true", help="stop after the setup; run the agents later with `review run`")
-    s.set_defaults(fn=lambda a, p: cmd_start(a, p))
+    s.add_argument("--fresh", action="store_true", help="start an existing review over (its setup.json is kept as a "
+                   ".bak file); without it, an existing review is carried on")
+    s.add_argument("--heal-ai", action="store_true", help=HEAL_AI_HELP)
+    s.set_defaults(fn=lambda a, p: in_session(cmd_start, a, p))
     r = rv.add_parser("resume", help="fetch again and carry on from the merge; makes anything missing again "
                       "(setup from RECORD.md, worktree, stopped container, database)")
     r.add_argument("key")
     r.add_argument("--spec", help="a new story or feature description (a file, or the text itself); replaces the stored one")
     r.add_argument("--on-conflict", choices=ON_CONFLICT, default=None)
-    r.add_argument("--target", help="as in `review start`; remembered for later resumes")
+    for flag in ("--target", "--pivot", "--main"):
+        r.add_argument(flag, help="as in `review start`; remembered for later resumes")
     r.add_argument("--repo")
     r.add_argument("--setup-only", action="store_true", help="stop after the setup")
-    r.set_defaults(fn=lambda a, p: cmd_resume(a, p))
+    r.add_argument("--feature", help="the feature branch, when the review's files do not say it (a record made by hand)")
+    r.add_argument("--pr", help="the PR number or link, when the review's files do not say it")
+    r.add_argument("--heal-ai", action="store_true", help=HEAL_AI_HELP)
+    r.set_defaults(fn=lambda a, p: in_session(cmd_resume, a, p))
     import review_stages
     n = rv.add_parser("run", help="(re)run the agent stages on a finished setup: change map, reviewers, deep check, "
                       "then CHANGES.md, REVIEW-<date>.md and RECORD.md")
     n.add_argument("key")
     n.add_argument("--repo")
+    n.add_argument("--heal-ai", action="store_true", help=HEAL_AI_HELP)
     n.add_argument("--reparse", action="store_true",
                    help="call no model: read every stage's answer back from its saved log in steps/, then rebuild "
                         "CHANGES.md, REVIEW-<date>.md and RECORD.md")
-    n.set_defaults(fn=lambda a, p: review_stages.cmd_run(a, p))
+    n.set_defaults(fn=lambda a, p: in_session(review_stages.cmd_run, a, p))
+    import retry
+    t = rv.add_parser("retry", help="get a stuck review going again: stop a hung or usage-limit-waiting review command "
+                      "in another terminal, then carry on here from the first unfinished stage")
+    t.add_argument("key")
+    retry.add_arguments(t, "review command")
+    t.set_defaults(fn=lambda a, p: retry.cmd_review_retry(a, p))
+    import finishrun
+    f = rv.add_parser("finish", help="clean the review up for good: containers, volumes, databases, worktree and run "
+                      "folder go (logs are archived); the review's files in data/reviews/ stay")
+    f.add_argument("key")
+    finishrun.add_arguments(f)
+    f.set_defaults(fn=lambda a, p: finishrun.cmd_finish(a, p))
     import review_post
     review_post.add_parsers(rv)   # `review verdicts` and `review post`
     return rv

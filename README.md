@@ -69,8 +69,11 @@ Both places take the same keys. Every key is optional; an unknown key or a wrong
 | `test_lock_tools` | Tools that wait for the machine-wide test lock (default `test`, `check`) |
 | `worker_hooks` | `true` lets agents run with the repo's own Claude Code hooks (default `false`) |
 | `land_push` | `false` makes a `land` stage land on local `main` only, with no fetch or push (default `true`) |
+| `main_branch` | The branch `workboy review` merges into the reviewed code and compares against (default: origin's default branch, else `main` or `master`). Set it when origin's default branch is `development` |
 | `[review]` | Settings for `workboy review`, see below |
 | `[rules]` | Which rule files go with which paths, see "Rule-file lists" |
+
+**The three branches of a review.** The *feature* branch (taken from main) is what gets reviewed. The *target* is the branch the PR goes into. A *pivot* is an optional throwaway branch (the feature merged with the target to settle a conflict) that the PR is often opened from. A review reads all of them from `origin`, merges the latest **main** (not the target) into the feature branch and compares against main. The target and pivot are only checked, without a model: how far behind main the feature is, conflicts with the target, development or staging work carried into the feature branch, a PR that goes straight to production, and what a pivot is missing, adds or changed. The results are printed, and written to `SETUP.md` and the "Branch checks" part of the review file. A check never stops the review.
 
 `[review]` accepts five keys:
 
@@ -188,7 +191,7 @@ Example: `workboy run start eta-stmt --spec ~/specs/eta-statement.md --answers j
 
 **`run stop <slug>`** asks the run to stop: no new step starts and the running step may finish.
 
-**`run resume <slug>`** carries on a parked or stopped run. The visit that parked runs again (continuing the agent's Claude session when it was cut off), so a stage allowed only one visit can still be retried.
+**`run resume <slug> [--heal-ai]`** carries on a parked or stopped run. The visit that parked runs again (continuing the agent's Claude session when it was cut off), so a stage allowed only one visit can still be retried. It runs the automatic repair first (see "Repairing a broken review or run" below); `--heal-ai` hands what the script can not fix to Haiku.
 
 **`run approve <slug>`** lets a run waiting at a gate stage go on.
 
@@ -198,11 +201,46 @@ Example: `workboy run start eta-stmt --spec ~/specs/eta-statement.md --answers j
 
 **`run list`** lists the repo's runs.
 
+**`run reap [--dry-run]`** stops containers that a run left running after nothing drives it any more (see "A run's containers" below). `--dry-run` only lists them.
+
 All of them accept `--repo <path>`.
+
+#### The log made of steps
+
+Every row of a run's `activity.jsonl` can carry a `step` id: a step process gets it from the `WORKBOY_STEP` environment variable, and a review's parallel agent calls set it per thread (`activity.in_step`), so their rows can interleave in the file and still be told apart. Each step writes a `step_start` row and a `step_end` row (title, model, status, seconds, cost, and a one-line result: the first meaningful line of the agent's final output, no model involved). `steplog.py` folds the rows into steps for the dashboard; `GET /api/run/steps` serves the fold and `GET /api/activity/row` one whole row (command output) by its byte offset. `POST /api/run/retry` and `POST /api/review/retry` run `workboy retry <id>` and nothing else; what it prints goes to `retry.log` in the run's or review's own folder, which is kept.
+
+#### A run's containers
+
+A PMS run has its own Docker containers (its compose project, named `rx-run-<slug>`). workboy now stops them whenever the process driving the run ends: the run parks, you stop it, it fails, the engine hits an error, you press Ctrl-C, or the process gets a SIGTERM. Stopping is `docker compose stop`: the containers, their volumes, the run's databases and the worktree all stay. `run resume` starts them again before the run goes on; if they won't start, the run parks and says why. Reviews do the same: a `review start`, `resume` or `run` stops its containers when it ends, and `review resume` or `review run` starts them again. Every stop is one `container` line in the run's activity log.
+
+Only a hard kill (SIGKILL, a power cut) can leave containers running. `workboy run reap` finds them: it looks only at compose projects workboy recorded for a run, and stops one only when nothing runs that run (no loop, no step, no review command). Containers it doesn't know, and worktrees you made by hand with `workboy worktree new`, are never touched. It runs only when you type it.
+
+### Finishing a run: `workboy finish`
+
+When you are done with a run (merged, dropped, or just not needed), `finish` cleans it up for good:
+
+    workboy finish <slug> [--repo <path>] [--yes] [--force] [--delete-branch] [--feature <name>]
+    workboy review finish <key> [same options]
+
+It refuses while the run is running (stop it first). It lists what it will remove and asks you to type `yes`, unless you pass `--yes`. Then it:
+
+1. removes the containers and their volumes (`docker compose down -v`);
+2. drops the run's databases and removes the worktree (the same code as `workboy worktree rm`); the branch stays unless you pass `--delete-branch`;
+3. copies the activity log, the model calls and `REPORT.md` to `data/runs/<repo>-<slug>/archive/`, then deletes the run folder in `.git/workboy/runs/<slug>`;
+4. marks the run `finished` in its `status.json` and drops its row from `data/worktrees.md`;
+5. moves the open items of the feature's own backlog to the main backlog and prints them. The feature comes from the queue's map folder the run was started from, or from `--feature <name>` (or `<repo>/<name>`).
+
+Safety: with uncommitted changes in the worktree, or commits on the branch that no remote has, it refuses and says which. `--force` goes ahead anyway; with `--force --delete-branch`, the unpushed commits are first kept on a new branch `workboy/rescued-<commit>`. Running `finish` twice does no harm: the second time it says the run is already finished. Example: `workboy finish eta-stmt --delete-branch --repo ~/Projects/pharmacy-management-system`
 
 ### A repo's settings: `workboy config`
 
 **`config where [--repo <path>]`** prints the settings file workboy uses for the repo (see "Where a repo's settings live"), or `none` and the two places it looked. Example: `workboy config where --repo ~/Projects/pharmacy-management-system`
+
+### A feature's own backlog: `workboy backlog`
+
+While you work on a feature you notice things to do later. Drop them in the feature's own small backlog instead of the main one: `workboy backlog add <repo> <feature> "<text>" [--size S|M|L|XL]`. It is the file `data/plans/<repo>/<feature>/BACKLOG.md`, one line per item (`- [ ] text (size: S) [source: review F3]`, same style as the main backlog; size and source are optional). `workboy backlog list [<repo> <feature>]` shows them.
+
+When the feature is finished, `workboy backlog transfer <repo> <feature>` copies every open item to the end of the main backlog (`- [ ] pms: text. From feature invoices. (size: M) [status: todo]`; no size means M) and marks the lines `[moved]` in the feature file. Run it twice and nothing is added twice. Items you ticked `[x]` as done stay behind. The dashboard has a Backlogs tab with the same things: add an item, mark one done, and a "Transfer to main backlog" button.
 
 ### The queue: `workboy queue`
 
@@ -259,24 +297,37 @@ Haiku only writes two guessed lines per worktree (why it was probably made, what
 
 A **review key** names one review: the PR's linked work item id, else the feature branch's name. Everything for it goes into `data/reviews/<key>/`.
 
-**`review start`** reads the PR, makes a review worktree, merges the target branch in, sorts the changed files, then runs the agent stages that write the review.
+**`review start`** reads the PR, makes a review worktree, merges the latest main branch in, checks the branches, sorts the changed files, then runs the agent stages that write the review.
 
     workboy review start <feature branch> <PR number or link> [options]
 
-- `<feature branch>`: the branch to review. It may differ from the PR's own source branch (a PR may come from an in-between branch).
+- `<feature branch>`: the branch to review. It may differ from the PR's own source branch: when the PR comes from a pivot (a throwaway merge branch), review the feature branch and the pivot is checked against it.
 - `<PR number or link>`: a number, or an Azure DevOps or GitHub PR link.
-- `--spec <file or text>`: the story or feature description, plus anything you want looked at.
+- `--spec <file or text>`: the story or feature description, plus anything you want looked at. It is saved with the review, so later `resume`, `run` or `start` use it again. Reviewers check that code, changed docs and tests match it and each other.
+- `--target`, `--pivot`, `--main <branch>`: name the three branches yourself. Defaults: the PR's target; the PR's source branch when it is not the feature branch; the `main_branch` repo setting, else `main`, else `master`, else origin's default branch.
 - `--checks`: also run style, static analysis and tests. Off by default, because CI runs them.
-- `--on-conflict ask|park|haiku`: what to do when merging the target branch conflicts. `ask` (default) asks you; `park` stops and writes a note saying it waits for the author; `haiku` lets Haiku resolve the conflict locally (never pushed), and findings in those lines are marked as maybe coming from that fix.
+- `--on-conflict ask|park|haiku`: what to do when merging the main branch conflicts. `ask` (default) asks you; `park` stops and writes a note saying it waits for the author; `haiku` lets Haiku resolve the conflict locally (never pushed), and findings in those lines are marked as maybe coming from that fix.
 - `--dry-run`: read the PR and print what would happen; create nothing.
 - `--setup-only`: stop after the setup; run the agents later with `review run`.
+- `--fresh`: start over a review that already exists. Without it, `start` on an existing review carries it on like `review resume`, but only when the branch and PR you typed are the ones it was for; otherwise it stops and says to use `--fresh` or `review resume <key>`. The old `setup.json` is kept as `setup.json.bak-<date-time>`. `--fresh` refuses while another workboy command is working on the review.
+- `--heal-ai`: as for `review resume`.
 - `--repo <path>`: the repo (default: the folder you are in).
 
 Example: `workboy review start feature/eta-statement 17705 --spec ~/specs/eta.md --repo ~/Projects/pharmacy-management-system`
 
-**`review run <key> [--reparse] [--repo <path>]`** runs, or runs again, the agent stages on a finished setup. `--reparse` calls no model: it reads every stage's answer back from its saved log in `steps/` and rebuilds the review files (useful when a parsing bug lost an answer).
+**`review run <key> [--reparse] [--heal-ai] [--repo <path>]`** runs, or runs again, the agent stages on a finished setup. When the setup stopped half way, it finishes the setup first. It fetches first, and updates the worktree when the feature or main branch moved. `--reparse` calls no model: it reads every stage's answer back from its saved log in `steps/` and rebuilds the review files (useful when a parsing bug lost an answer).
 
-**`review resume <key> [--on-conflict ask|park|haiku] [--setup-only] [--repo <path>]`** fetches again, moves the review branch to the author's latest commits, merges the target again and reviews again. Use it after a parked conflict, and after the author pushes fixes. `--on-conflict` defaults to what the review started with.
+**`review resume <key> [--on-conflict ask|park|haiku] [--setup-only] [--feature <branch>] [--pr <number>] [--heal-ai] [--repo <path>]`** fetches again, moves the review branch to the author's latest commits, merges main again and reviews again. Use it after a parked conflict, after the author pushes fixes, and after a review stopped half way (Ctrl-C, a crash, a restart). `--on-conflict` defaults to what the review started with. A missing or broken `setup.json` is rebuilt from `RECORD.md` and the PR; `--feature` and `--pr` give the branch and PR when `RECORD.md` does not say them (older reviews made by the review skill). `--heal-ai` hands what the automatic repair can not fix to Haiku.
+
+#### Getting a stuck review or run going again: `workboy retry`
+
+`workboy retry <review key or run name> [--force] [--heal-ai] [--repo <path>]` (also `run retry` and `review retry`) repairs first (as `workboy heal`), then gets it going from your shell: it ends a usage-limit wait, starts a run whose background process died or was stopped, carries on a parked run (with one more visit for the stage that hit its limit), and stops a hung step, manager call or review command before starting again. Before stopping anything it checks the process belongs to that run or review; when its log was written in the last two minutes it asks for `--force`. A run waiting for your approval or answer only gets the question and the command to type. A review carries on from the first unfinished stage and uses again the answers the stopped pass already got at the same head commit.
+
+When Claude's usage limit is reached, runs and reviews stop starting agents, keep what is finished, and show "waiting for usage limit until <time>". They carry on by themselves at that time, within a few seconds of a change of Claude account (`claude`, then `/login`; workboy reads only the account and organization ids from `.claude.json`, never tokens or emails), or on `workboy retry`. Each wait lasts at least a minute (even when the reset time has already passed) and grows when the same step hits the limit again: 1, 2, 5, then 10 minutes. After 5 hits in a row for one step the run or review parks and says to carry on with `workboy retry <name>` once the limit has reset. An ordinary error that only mentions a "rate limit" is not treated as the usage limit. A run whose background process died shows as "stopped unexpectedly", with `workboy retry <name>` as the next step. Full list: `commands.md`.
+
+#### Repairing a broken review or run: `workboy heal`
+
+`review start`, `review resume`, `review run` and `run resume` repair what they can by themselves before carrying on. `workboy heal <review key or run name> [--ai] [--dry-run] [--repo <path>]` does the same repair on its own. It starts Docker and the shared MySQL when they are down, marks a review still shown as running (with no workboy command working on it) as interrupted, rebuilds a broken `run.json` or `setup.json`, restores a broken `state.json` from its `state.json.prev` copy, makes a broken compose file again, finishes a half-built run, adds back a deleted worktree folder, aborts a merge left half done in a review worktree, and starts a stopped container from that run's own compose file. Uncommitted changes in a review worktree are saved as a commit under workboy's own git name `refs/workboy/stash/<run>-<date-time>` before the worktree is cleared (it prints the `git -C <worktree> stash apply <commit>` command that brings them back); git's stash list, shared with your main checkout, is never used. Only `rv-` review worktrees in workboy's own worktree folder are cleaned, and only `review/...` branches deleted; a build run's worktree and the main checkout are never changed. It refuses to repair a build run while its loop is running and suggests `workboy retry` instead. Every file it replaces is first copied to `<name>.bak-<date-time>`. `--dry-run` only says what it would do. `--ai` hands what is left to Haiku, which edits copies of the record files in a temporary folder; workboy checks the result and puts back the names Haiku must never change (worktree path, review branch, container, databases) before using it. Full list: `commands.md`.
 
 **`review verdicts <key> [--date <date>] [--repo <path>]`** reads your verdicts from the review file and prints them. Each rejected finding adds one line of model evidence against the model that wrote it. `--date` picks a review by date (`2026-12-11`) or file name; default the newest.
 
@@ -339,12 +390,12 @@ The page shows the data folder as a file browser (Markdown rendered), every run 
 
 1. `workboy worktrees report` writes `data/worktrees.md`.
 2. Read it. Change a verdict by editing the word in the Verdict column; the next report keeps your choice until the worktree changes.
-3. `workboy worktrees clean` checks every `delete` row again and asks before deleting. For a single run's worktree, `workboy worktree rm <slug>` is the direct way.
+3. `workboy worktrees clean` checks every `delete` row again and asks before deleting. For a single run you are done with, `workboy finish <slug>` is the direct way: it also keeps the run's logs in an archive and moves the feature's leftover backlog items (see "Finishing a run"). `workboy worktree rm <slug>` removes only the worktree.
 
 ### Using the dashboard
 
 1. `workboy dashboard` opens the page (the link carries a token; keep it to yourself).
-2. Runs: pick a run to see its stage strip and its log as a timeline, and use resume, stop, approve or answer when a run needs you.
+2. Runs: pick a run to see its stage strip and its log as a timeline, and use resume, stop, approve or answer when a run needs you. A parked, stopped, done or failed run also has a Finish button: it first lists what `workboy finish` would remove (and anything that blocks it, such as uncommitted changes), lets you tick "also delete the branch", and finishes only after you confirm. The page never forces; for that, use `workboy finish --force` in a terminal.
 3. Files: open any `.md` file and press Edit to fix it in place; Ctrl+S saves.
 4. Reviews: open a `REVIEW-<date>.md` and press approve or reject on each finding, with a reason.
 5. Posting: the page shows the exact `review post --dry-run` text first, and posts only after you type `yes`.
@@ -356,6 +407,7 @@ The page shows the data folder as a file browser (Markdown rendered), every run 
 - **Nothing is posted twice.** `posted.json` remembers every post and reply. Each comment also carries a hidden marker, so a post that `posted.json` missed is found on the PR and recorded instead of posted again. A finding that looks like an earlier comment at the same lines needs `--repost`.
 - **Other people's threads are never touched.** Before replying or resolving, workboy reads the thread live and refuses one this tool didn't post.
 - **The commit re-check.** Just before posting, workboy reads the PR again. If the author pushed while you were reading, nothing is posted. A settlement made at an older commit is skipped until the review runs again.
+- **Repairs never lose work.** The automatic repair (`workboy heal`, and the start of `review start`, `resume`, `run` and `run resume`) never deletes uncommitted work (a review worktree's changes are kept as a commit under `refs/workboy/stash/`), never changes a build run's worktree or your main checkout, never drops a database, and copies every file to `<name>.bak-<date-time>` before replacing it. Haiku (with `--ai`) edits copies only, has no shell, and its result is checked before workboy uses it.
 - **A review never pushes.** Its branch, `review/<name>`, has no upstream, and nothing in the review runs `git push`.
 - **Test databases only.** PMS runs and reviews get their own databases (`rx_run_<slug>`, `rx_run_<slug>_test`). Before anything runs, workboy checks that the worktree's `.env` files name only those, never the database in your main `.env` or any known shared one; if it can't confirm that, it stops.
 - **The dashboard's token.** It listens on `127.0.0.1` only. Every request needs the random token in its link, and buttons also check where the request came from. Saving an edit works only on `.md` files inside the data folder (a link pointing outside is refused), only if the file hasn't changed since you opened it, and replaces the file in one step so a crash never leaves half a file.
@@ -435,7 +487,14 @@ Short notes on what a run does on its own; the details are in `engine.py` and th
 - **`<path> has no workboy settings; add <data>/repos/<name>.toml or <path>/.workboy.toml`** from `queue run`: the queue only runs repos with a settings file; add one (the data-folder one for team repos) with at least `pipeline`.
 - **`warning: two settings files for this repo; using A and ignoring B`**: the repo has both; delete the one you don't want.
 - **`<path> is not inside a git repository`**: you ran the command outside the repo. `cd` into it or pass `--repo`.
-- **`review <key> is already set up (parked); resume it with ...`**: the review exists; run the `workboy review resume` command it prints.
+- **`review <key> already exists; carrying it on`**: `review start` found the review and continues it. Add `--fresh` to start it over (the old `setup.json` is kept as a `.bak` copy).
+- **`Docker is not running on this machine`**: workboy tried to start it. Run `sudo systemctl start docker`, wait a few seconds, then run the command again. The review is parked until then. (Tests set `WORKBOY_START_DOCKER=0` so workboy never tries to start Docker itself.)
+- **`review <key> is being worked on by another workboy command right now`**: another `review` command holds it. Wait for it to end, or stop it, then run yours again.
+- **`... cannot be read ...`** with `workboy heal <name>` next to it: a record file is broken. Run the `workboy heal` command it prints; add `--ai` when it says the script could not fix everything.
+- **`kept as commit <sha> under workboy's own git name refs/workboy/stash/...`**: the repair found uncommitted changes in a review worktree. Nothing is lost: run the `git -C <worktree> stash apply <sha>` command it printed to get them back. Your own `git stash list` is not touched.
+- **`the saved review <key> is for branch X, but you typed branch Y`**: `review start` found a review of the same key for another branch or PR. Add `--fresh` for a new review, or run `workboy review resume <key>` to carry on the old one.
+- **`run '<slug>' is running right now ... not repaired while it runs`**: `workboy heal` will not change a run whose loop is working on it. Use `workboy retry <slug>`, which stops the loop and repairs first.
+- **`Claude's usage limit stopped ... 5 times in a row`**: one step kept hitting the usage limit even after longer and longer waits, so the run or review parked. Once your limit has reset (or after `/login` to another account), run the `workboy retry` command it printed.
 - **`the review's test database could not be confirmed safe`**: a `.env` file names a database that isn't the run's own, or your main `.env` is unreadable (for example owned by root after a Sail run). Fix the file; nothing ran.
 - **`another queue is already running for <repo>`**: one queue per repo. Wait for it, or find it in the dashboard.
 - **`the main checkout <repo> has uncommitted changes`** or **`is on <branch>, not main`**: the queue lands work on `main`, so the main checkout must be clean and on `main`.

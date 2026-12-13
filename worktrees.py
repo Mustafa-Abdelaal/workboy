@@ -995,6 +995,41 @@ def remove(e, out):
     return None if rc == 0 else (err.strip() or "git worktree remove failed")
 
 
+def keep_hand_edits(entries, cells, deleted):
+    """The list's entries without the deleted paths, each keeping the verdict the owner typed into its row."""
+    remaining = [dict(e) for p, e in entries.items() if p not in deleted]
+    for e in remaining:
+        cell = cells.get(e["path"])
+        if cell is not None and e.get("written") is not None and cell.strip() != e["written"]:
+            word = normalize(cell)
+            if word and word != e.get("script_verdict"):
+                e["owner_verdict"], e["owner_fingerprint"] = word, e.get("fingerprint")
+            elif word:
+                e["owner_verdict"] = e["owner_fingerprint"] = None
+            if word:
+                e["verdict"] = word
+                e["written"] = cell_for(e)
+    return remaining
+
+
+def forget(path, note=None, cfg=None):
+    """Drop one worktree's row from worktrees.md (after `workboy finish` removed it), keeping the owner's hand edits
+    of the other rows. Returns True when a row was dropped; no list or no such row: False. Never prompts."""
+    cfg = cfg or default_config()
+    st = load_state(cfg)
+    entries = st.get("entries") or {}
+    want = os.path.realpath(path)
+    gone = [p for p in entries if p == path or os.path.realpath(p) == want]
+    if not gone:
+        return False
+    remaining = keep_hand_edits(entries, parse_md(read_md(cfg)), gone)
+    meta = dict(st.get("meta") or {})
+    if note:
+        meta["cleaned"] = note
+    save(cfg, remaining, meta, st.get("model_cache") or {})
+    return True
+
+
 def clean(cfg=None, yes=False, do_fetch=True, out=None, interactive=None, ask=None):
     cfg = cfg or default_config()
     out = out or sys.stdout
@@ -1072,19 +1107,7 @@ def clean(cfg=None, yes=False, do_fetch=True, out=None, interactive=None, ask=No
         else:
             print(f"deleted {tilde(e['path'])}", file=out)
             deleted.append(e["path"])
-    # rewrite the list without them, keeping the owner's hand edits of the other rows
-    remaining = [dict(e) for p, e in entries.items() if p not in deleted]
-    for e in remaining:
-        cell = cells.get(e["path"])
-        if cell is not None and e.get("written") is not None and cell.strip() != e["written"]:
-            word = normalize(cell)
-            if word and word != e.get("script_verdict"):
-                e["owner_verdict"], e["owner_fingerprint"] = word, e.get("fingerprint")
-            elif word:
-                e["owner_verdict"] = e["owner_fingerprint"] = None
-            if word:
-                e["verdict"] = word
-                e["written"] = cell_for(e)
+    remaining = keep_hand_edits(entries, cells, deleted)
     meta = dict(st.get("meta") or {})
     if deleted:
         today = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")

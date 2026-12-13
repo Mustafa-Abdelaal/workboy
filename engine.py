@@ -26,14 +26,17 @@ import tempfile
 import tomllib
 import traceback
 
+import activity
 import adapters
 import claude_adapter
+import containers
 import runsdoc
 import rulemap
 import runstatus
 import workboy as fm
 import tooling
 import landing
+import usagelimit
 
 HERE = fm.HERE
 KINDS = ("agent", "shell", "gate", "publish")
@@ -184,11 +187,45 @@ def load_state(common, slug):
     p = state_path(common, slug)
     if not os.path.isfile(p):
         raise fm.WorkboyError(f"run '{slug}' has no pipeline state ({p}); start one with: workboy run start")
-    return read_json(p)
+    activity.bind(rdir(common, slug))   # fm.run, say, tools: every later step lands in this run's activity.jsonl
+    try:
+        st = read_json(p)
+        if isinstance(st, dict):
+            return st
+    except ValueError:
+        pass
+    return restore_state(p, slug)
+
+
+def restore_state(p, slug):
+    """state.json is corrupt: keep it as a .bak file and put back the copy saved before the last write (state.json.prev).
+    Raises a plain error when there is no usable copy."""
+    prev = p + ".prev"
+    try:
+        st = read_json(prev)
+    except (OSError, ValueError):
+        st = None
+    if not isinstance(st, dict):
+        raise fm.WorkboyError(f"run '{slug}': its pipeline state {p} cannot be read and there is no earlier copy "
+                              f"({prev}) to restore; it was left as it is")
+    bak = p + time.strftime(".bak-%Y%m%d-%H%M%S")
+    shutil.copyfile(p, bak)
+    write_json(p, st)
+    print(f"note: run '{slug}': its pipeline state was corrupt; restored the copy from before the last save "
+          f"(the corrupt file is kept as {bak})", file=sys.stderr)
+    return st
 
 
 def save_state(st):
-    write_json(state_path(st["common"], st["slug"]), st)
+    activity.bind(rdir(st["common"], st["slug"]))
+    p = state_path(st["common"], st["slug"])
+    if os.path.isfile(p):   # the last good copy, restored by load_state when a write is ever left half done
+        try:
+            if isinstance(read_json(p), dict):
+                shutil.copyfile(p, p + ".prev")
+        except (OSError, ValueError):
+            pass
+    write_json(p, st)
     runsdoc.refresh(st["common"])   # WORKBOY-RUNS.md in the main checkout; never raises
     runstatus.write(st)             # <data dir>/runs/<repo>-<slug>/status.json; never raises
 
@@ -197,6 +234,7 @@ def event(st, msg):
     p = os.path.join(rdir(st["common"], st["slug"]), "events.log")
     with open(p, "a") as f:
         f.write(f"{stamp()} {msg}\n")
+    activity.log(st, "event", msg)   # the same line in the run's activity log, which the dashboard shows
 
 
 def locate(args):
@@ -417,6 +455,7 @@ def commit_changes(st, wt, stage, visit, part=None):
                    GIT_COMMITTER_NAME="workboy", GIT_COMMITTER_EMAIL="workboy@localhost")
     msg = f"wip({st['slug']}): {stage} round {visit}" + (f" {part}" if part else "")
     fm.run(["git", "-C", wt, "commit", "-q", "--no-verify", "-m", msg], env=env)
+    activity.log(st, "git", f"commit: {msg}", message=msg, head=head_of(wt), stage=stage, visit=visit, package=part)
 
 
 # ---------------------------------------------------------------- prompt rendering
@@ -492,18 +531,40 @@ def step_main(spec_path):
     spec = read_json(spec_path)
     stage = spec["stage"]
     sdir = spec["step_dir"]
+    activity.bind(spec.get("run_dir"))
+    step_id = os.path.basename(sdir.rstrip("/"))
+    title = f"{activity.step_title(stage.get('id'))}, visit {spec.get('visit')}" + (
+        f", part {spec['package']}" if spec.get("package") else "")
+    t_start = time.time()
+    with activity.in_step(step_id):
+        activity.step_start(None, step_id, title, stage=stage.get("id"), visit=spec.get("visit"),
+                            attempt=spec.get("attempt"), package=spec.get("package"), kind_of_stage=stage.get("kind"))
     try:
-        if stage["kind"] == "agent":
-            res = adapters.get(stage["adapter"]).run(spec)
-        elif stage["kind"] == "shell":
-            res = run_shell(spec)
-        else:
-            res = run_publish(spec)
-    except Exception as e:  # the stage failed in a way it did not report; the log has the traceback
-        traceback.print_exc()
-        res = {"exit_code": 1, "text": f"step error: {e}", "cost": 0.0, "session_id": None, "model": None, "limit_reset": None}
-    res["ended"] = now()
-    write_json(os.path.join(sdir, "result.json"), res)
+        with containers.exit_on_signals():
+            try:
+                if stage["kind"] == "agent":
+                    res = adapters.get(stage["adapter"]).run(spec)
+                elif stage["kind"] == "shell":
+                    res = run_shell(spec)
+                else:
+                    res = run_publish(spec)
+            except Exception as e:  # the stage failed in a way it did not report; the log has the traceback
+                traceback.print_exc()
+                res = {"exit_code": 1, "text": f"step error: {e}", "cost": 0.0, "session_id": None, "model": None,
+                       "limit_reset": None}
+            res["ended"] = now()
+            write_json(os.path.join(sdir, "result.json"), res)
+            activity.log(None, "step", f"step process ended: {stage['id']} visit {spec.get('visit')} exit {res.get('exit_code')}",
+                         stage=stage["id"], visit=spec.get("visit"), exit_code=res.get("exit_code"), cost=res.get("cost"),
+                         session_id=res.get("session_id"), model=res.get("model"), result_text=res.get("text"))
+            with activity.in_step(step_id):
+                activity.step_end(None, step_id, title, "waiting for usage limit" if res.get("limit_reset") else (
+                    "done" if res.get("exit_code") == 0 else "failed"), seconds=time.time() - t_start, cost=res.get("cost"),
+                    model=res.get("model"), result_text=res.get("text"), exit_code=res.get("exit_code"))
+    finally:
+        # normally the loop is alive and stops the containers when it ends; a step that outlives its loop does it
+        if spec.get("common") and spec.get("slug") and not loop_alive(spec["common"], spec["slug"]):
+            containers.stop_run(spec["common"], spec["slug"], "the step process ended and the run's loop is not running")
     return 0
 
 
@@ -516,6 +577,7 @@ def run_shell(spec):
     import collections
     argv = ["sh", "-c", cmd] if st.get("host") else profile.shell_argv(fm, rec, cmd)
     # the output goes to the step's log line by line as it comes (a growing log is how the loop sees the step is alive)
+    t0 = time.time()
     p = subprocess.Popen(argv, cwd=spec["worktree"], text=True, errors="replace", stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT)
     last = collections.deque(maxlen=REPORT_TAIL_LINES * 4)
@@ -525,6 +587,8 @@ def run_shell(spec):
         last.append(line)
     rc = p.wait()
     tail = "\n".join("".join(last).rstrip().split("\n")[-REPORT_TAIL_LINES:])
+    activity.log_cmd(None, argv, spec["worktree"], rc, time.time() - t0, out="".join(last), kind="cmd",
+                     stage=st.get("id"), text=f"shell stage: {cmd[:120]} -> exit {rc}")
     if spec.get("shell_report"):
         os.makedirs(os.path.dirname(spec["shell_report"]), exist_ok=True)
         with open(spec["shell_report"], "w") as f:
@@ -539,10 +603,15 @@ def run_publish(spec):
         ok, text = landing.land(spec["worktree"], land["main_dir"], spec["slug"], land["base"], spec["run_dir"],
                                 land["trailers"], land["push"])
         print(text)
+        activity.log(None, "git", f"land {'done' if ok else 'failed'}: {spec['slug']} onto {land['main_dir']}"
+                     + ("" if land["push"] else " (no push)"), ok=ok, output=text, push=land["push"])
         return {"exit_code": 0 if ok else 1, "text": text, "cost": 0.0, "session_id": None, "model": None, "limit_reset": None}
+    t0 = time.time()
     p = subprocess.run(["git", "-C", spec["worktree"], "push", "-u", "origin", spec["branch"]], text=True,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     print(p.stdout)
+    activity.log_cmd(None, ["git", "-C", spec["worktree"], "push", "-u", "origin", spec["branch"]], spec["worktree"],
+                     p.returncode, time.time() - t0, out=p.stdout, kind="git", text=f"push {spec['branch']} -> exit {p.returncode}")
     return {"exit_code": p.returncode, "text": p.stdout.strip()[-2000:], "cost": 0.0, "session_id": None, "model": None, "limit_reset": None}
 
 
@@ -955,11 +1024,19 @@ def split_progress(st):
 # ---------------------------------------------------------------- the loop
 
 PARK_KINDS = ("budget", "max_visits", "worktree", "check", "context", "no_route", "incomplete", "question", "died",
-              "stalled", "stage_budget", "no_progress", "cleanup", "engine_error", "plan", "blocked")
+              "stalled", "stage_budget", "no_progress", "cleanup", "engine_error", "plan", "blocked", "usage_limit")
 
 
 def park(st, reason, kind):
     """Park the run. `kind` (one of PARK_KINDS) tells `resume` what caused it, without reading the reason text."""
+    step = st.get("step")
+    if step:
+        try:
+            if step_alive(step):   # never leave a worker running that nothing watches any more
+                kill_step(step)
+                event(st, f"stopped the running step {step['stage']} (process {step['pid']}) because the run parked")
+        except (KeyError, TypeError):
+            pass
     st["status"] = "parked"
     st["park_reason"] = reason
     st["park_kind"] = kind
@@ -1048,6 +1125,9 @@ def run_manager(st, stage, visit, qfile, n, part=None):
     except Exception as e:
         traceback.print_exc()
         res = {"exit_code": 1, "cost": 0.0, "text": f"manager error: {e}"}
+    if res.get("limit_reset"):   # the manager hit a usage limit: the question is asked again after the wait
+        history_entry(st, step, "LIMIT", res, head_of(rec["path"]))
+        return {"limit": res["limit_reset"]}
     parsed = parse_report(report)
     got = parse_manager_answer(parsed[2]) if parsed and parsed[0] == "DONE" else None
     history_entry(st, step, "ANSWERED" if got else "NO_BASIS", res, head_of(rec["path"]))
@@ -1067,6 +1147,9 @@ def answer_question(st, stage, visit, qfile, part=None):
         n = st.setdefault("manager_calls", {}).get(key, 0) + 1
         st["manager_calls"][key] = n
         got = run_manager(st, stage, visit, qfile, n, part) if n <= MANAGER_ROUNDS else None
+        if isinstance(got, dict) and "limit" in got:
+            st["manager_calls"][key] = n - 1   # a call cut off by a usage limit does not count as one of its rounds
+            return got
         if got:
             answer, source = got
             event(st, f"manager answered {key} from {source[:80]}")
@@ -1128,6 +1211,14 @@ def launch(st):
                              "since": now()}
         st["rerun"] = True   # re-entering the gate (after stop/resume) must not count another visit
         event(st, f"waiting at gate '{sid}'")
+        return
+    # Docker or the container may have died since the loop started: start them again before every step
+    try:
+        for line in containers.ensure_up(st["common"], st["slug"]):
+            event(st, line)
+    except Exception as e:
+        st["rerun"] = True
+        park(st, f"could not start the run's containers before stage '{sid}': {e}", "check")
         return
     if stage["kind"] == "shell" and stage["tests"]:
         ok, text = profile.check(fm, rec)
@@ -1226,8 +1317,9 @@ def launch(st):
     except OSError:
         log_start = 0
     extra_env = st.get("env") or {}
+    # the step process writes its activity rows with this step id (activity.py), so the dashboard can fold them together
     pid = spawn([sys.executable, os.path.join(HERE, "workboy.py"), "_step", spec_path], wt, log,
-                env=dict(os.environ, **extra_env) if extra_env else None)
+                env=dict(os.environ, **extra_env, **{activity.STEP_ENV: step_key(sid, visit, part)}))
     t = now()
     st["step"] = {"stage": sid, "visit": visit, "attempt": attempt, "pid": pid, "boot": boot_id(), "spec": spec_path,
                   "dir": sdir, "start": t, "head_before": spec["head_before"], "log": log,
@@ -1263,6 +1355,13 @@ def history_entry(st, step, verdict, res=None, head_after=""):
     if step.get("package"):
         h["package"] = step["package"]   # a package (or the lead check, "integrate") of a split stage
     st["history"].append(h)
+    activity.log(st, "stage", f"{step['stage']} visit {step['visit']}{' ' + step['package'] if step.get('package') else ''} "
+                 f"attempt {step['attempt'] + 1} ended {verdict}"
+                 + (f" (cost ${h['cost']:.4f})" if h["cost"] else ""),
+                 stage=step["stage"], visit=step["visit"], attempt=step["attempt"], package=step.get("package"),
+                 step=step_key(step["stage"], step["visit"], step.get("package")), verdict=verdict, cost=h["cost"], model=h["model"], session_id=h["session_id"],
+                 exit_code=h["exit_code"], head_before=h["head_before"], head_after=head_after,
+                 seconds=round(h["end"] - h["start"], 1) if isinstance(h["end"], (int, float)) and isinstance(h["start"], (int, float)) else None)
     return h
 
 
@@ -1387,6 +1486,48 @@ def worker_children(pid, kids=None):
     """Processes the worker started (a test run, a tool command). The step process always has one child, the worker
     itself (the Claude CLI, or the shell of a shell stage), so the count starts one level below it."""
     return descendants(pid, proc_children() if kids is None else kids, min_depth=2)
+
+
+def proc_cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return " ".join(a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a)
+    except OSError:
+        return ""
+
+
+def last_command(step, cap=200):
+    """(the step's newest command, True when it is still running), or (None, False). A command the worker started
+    that is still running wins (a long test run); else the newest Bash command in the step's log; else the log's
+    last line. Shown by `workboy retry` so the owner sees what a quiet step is doing, not only how long it was quiet."""
+    def short(text):
+        text = " ".join(str(text).split())
+        return text if len(text) <= cap else text[:cap - 3] + "..."
+    try:
+        running = [c for c in (proc_cmdline(p) for p in worker_children(int(step["pid"]))) if c]
+    except (KeyError, TypeError, ValueError):
+        running = []
+    if running:
+        return short(running[-1]), True
+    try:
+        with open(step.get("log") or "", "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 200_000))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except (OSError, TypeError):
+        return None, False
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        content = ((e.get("message") or {}).get("content") or []) if isinstance(e, dict) else []
+        for c in reversed(content if isinstance(content, list) else []):
+            if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") == "Bash" \
+                    and isinstance(c.get("input"), dict) and c["input"].get("command"):
+                return short(c["input"]["command"]), False
+    last = next((ln for ln in reversed(lines) if ln.strip()), None)
+    return (short(last), False) if last else (None, False)
 
 
 def kill_step(step):
@@ -1532,13 +1673,12 @@ def on_result(st, step, res):
         commit_changes(st, wt, sid, visit, part)
     after = head_of(wt)
     if stage["kind"] == "agent" and res.get("limit_reset"):
-        until = to_epoch(res["limit_reset"])
         history_entry(st, step, "LIMIT", res, after)
-        st["status"] = "paused"
-        st["pause_until"] = until
         st["rerun"] = True
-        event(st, f"usage limit; paused until {stamp(until)}")
+        pause_for_limit(st, res["limit_reset"], f"stage {sid}")
         return
+    if stage["kind"] == "agent":
+        (st.get("limit_hits") or {}).pop(f"stage {sid}", None)   # a call that got through ends the run of limit hits
     if stage["kind"] in ("shell", "publish"):
         verdict = "PASS" if res.get("exit_code") == 0 else "FAIL"
         history_entry(st, step, verdict, res, after)
@@ -1597,6 +1737,28 @@ def on_result(st, step, res):
     route(st, stage, verdict)
 
 
+def retry_command(st):
+    return f"workboy retry {st['slug']} --repo {runstatus.repo_path_of(st['common'])}"
+
+
+def pause_for_limit(st, reset, who):
+    """A usage limit: the run waits (status "paused") until the reset time, a change of Claude account, or
+    `workboy retry`. The step that hit it runs again afterwards."""
+    hits = st.setdefault("limit_hits", {})
+    n = hits[who] = int(hits.get(who) or 0) + 1
+    if usagelimit.too_many(n):
+        # a reset time already past, or a limit that comes back at once, must not repeat the step forever
+        hits.pop(who, None)   # `workboy retry` starts counting again
+        park(st, usagelimit.stuck_words(who, n, retry_command(st)), "usage_limit")
+        return
+    until = usagelimit.wait_until(reset, n)   # never sooner than 60 s, 2, 5, then 10 minutes for repeats
+    st["status"] = "paused"
+    st["pause_until"] = until
+    st["pause_account"] = usagelimit.account_id()
+    event(st, f"usage limit hit by {who} ({n} in a row); paused until {stamp(until)}. "
+              + usagelimit.waiting_words(until, retry_command(st)))
+
+
 def ask(st, stage, visit, part, body):
     """A step reported QUESTION: wait for the owner, or get an answer from the answers mode, or park."""
     sid = stage["id"]
@@ -1610,7 +1772,19 @@ def ask(st, stage, visit, part, body):
     if st["answers_mode"] == "owner":
         wait_for_owner(st, sid, visit, qfile, part)
         return
+    resolve_question(st, stage, visit, part, qfile)
+
+
+def resolve_question(st, stage, visit, part, qfile):
+    """Answer a stored question through the answers mode (or wait for the owner, or park). A manager call cut off by a
+    usage limit pauses the run and keeps the question in `pending_question`, asked again when the wait is over."""
+    sid = stage["id"]
     ans = answer_question(st, stage, visit, qfile, part)
+    if isinstance(ans, dict) and "limit" in ans:
+        st["pending_question"] = {"stage": sid, "visit": visit, "part": part, "file": qfile}
+        pause_for_limit(st, ans["limit"], "the manager")
+        return
+    (st.get("limit_hits") or {}).pop("the manager", None)   # the manager call got through
     if ans is None:
         park(st, f"stage '{sid}' asked a question again ({qfile}) and answers mode '{st['answers_mode']}' has nothing more to give",
              "question")
@@ -1650,16 +1824,31 @@ def store_answer(st, sid, visit, qfile, text, who="owner", log=True, source=None
     event(st, f"answer stored for {sid} visit {visit}{where}; rerunning")
 
 
+INBOX_NAMES = ("stop", "approve", "answer")
+
+
 def take_inbox(st):
+    """The commands waiting in the run's inbox, read but not deleted: `done_inbox` deletes the ones the loop handled,
+    so a command that arrives when the run cannot use it yet is kept, never lost."""
     d = os.path.join(rdir(st["common"], st["slug"]), "inbox")
     got = {}
     if os.path.isdir(d):
         for name in os.listdir(d):
-            p = os.path.join(d, name)
-            with open(p) as f:
-                got[name] = f.read()
-            os.remove(p)
+            if name not in INBOX_NAMES:
+                continue
+            try:
+                with open(os.path.join(d, name)) as f:
+                    got[name] = f.read()
+            except OSError:
+                continue
     return got
+
+
+def done_inbox(st, name):
+    try:
+        os.remove(os.path.join(rdir(st["common"], st["slug"]), "inbox", name))
+    except OSError:
+        pass
 
 
 def tick(st):
@@ -1668,6 +1857,7 @@ def tick(st):
     cmds = take_inbox(st)
     if "stop" in cmds:
         st["stop"] = True
+        done_inbox(st, "stop")
     step = st["step"]
     if step:
         res_path = os.path.join(step["dir"], "result.json")
@@ -1699,10 +1889,12 @@ def tick(st):
         event(st, "stopped")
         return False
     if status == "paused":
-        if now() >= (st["pause_until"] or 0):
+        why = usagelimit.wake_reason(st.get("pause_until") or 0, st.get("pause_account"))
+        if why:
             st["status"] = "running"
             st["pause_until"] = None
-            event(st, "pause over; rerunning the step")
+            st.pop("pause_account", None)
+            event(st, f"usage limit wait over ({why}); carrying on")
         return True
     if status == "waiting":
         wf = st["waiting_for"] or {}
@@ -1714,14 +1906,20 @@ def tick(st):
             st["status"] = "running"
             st["waiting_for"] = None
             st["rerun"] = False
+            done_inbox(st, "approve")
             route(st, stage, "PASS")
         elif wf.get("kind") == "answer" and "answer" in cmds:
+            done_inbox(st, "answer")
             store_answer(st, wf["stage"], wf["visit"], wf["file"], cmds["answer"].strip(), package=wf.get("package"))
         return True
     if status == "running" and not st["step"]:
         if st["stage"] is None:
             finish(st)
             return False
+        if st.get("pending_question"):   # a manager call cut off by a usage limit: ask it again, no step rerun first
+            q = st.pop("pending_question")
+            resolve_question(st, stage_of(st, q["stage"]), q["visit"], q.get("part"), q["file"])
+            return st["status"] not in TERMINAL
         launch(st)
     return st["status"] not in TERMINAL
 
@@ -1751,30 +1949,58 @@ def loop_main(common, slug):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return 0   # another loop owns this run
-    st = load_state(common, slug)
-    st["loop"] = {"pid": os.getpid(), "boot": boot_id(), "started": now()}
-    save_state(st)
-    last, last_core = "", ""
-    while True:
-        try:
-            go = tick(st)
-        except Exception as e:
-            traceback.print_exc()
-            park(st, f"engine error: {e}", "engine_error")
-            go = False
-        dumped = json.dumps(st, sort_keys=True)
-        if dumped != last:
-            core = json.dumps(dict(st, step=dict(st["step"], health=None, meter=None) if st.get("step") else None,
-                                   progress=None), sort_keys=True)
-            if core != last_core:
-                save_state(st)      # also rewrites WORKBOY-RUNS.md
-            else:
-                write_json(state_path(st["common"], st["slug"]), st)   # only the health numbers of the running step
-                runstatus.write(st)   # keeps the cost so far current; never raises
-            last, last_core = dumped, core
-        if not go:
-            return 0
-        time.sleep(tick_seconds())
+    seen = []   # every step this loop saw: one may still run after a park dropped it from the state
+    try:
+        with containers.exit_on_signals():
+            st = load_state(common, slug)
+            st["loop"] = {"pid": os.getpid(), "boot": boot_id(), "started": now()}
+            if st["status"] not in TERMINAL:
+                start_environment(st)
+            save_state(st)
+            last, last_core = "", ""
+            while True:
+                if st.get("step") and st["step"] not in seen:
+                    seen.append(st["step"])
+                try:
+                    go = tick(st)
+                except Exception as e:
+                    traceback.print_exc()
+                    park(st, f"engine error: {e}", "engine_error")
+                    go = False
+                dumped = json.dumps(st, sort_keys=True)
+                if dumped != last:
+                    core = json.dumps(dict(st, step=dict(st["step"], health=None, meter=None) if st.get("step") else None,
+                                           progress=None), sort_keys=True)
+                    if core != last_core:
+                        save_state(st)      # also rewrites WORKBOY-RUNS.md
+                    else:
+                        write_json(state_path(st["common"], st["slug"]), st)   # only the health numbers of the running step
+                        runstatus.write(st)   # keeps the cost so far current; never raises
+                    last, last_core = dumped, core
+                if not go:
+                    return 0
+                time.sleep(tick_seconds())
+    finally:
+        os.close(fd)   # the loop is no longer alive: a step ending from now on stops the containers itself
+        if any(s and step_alive(s) for s in seen):
+            activity.log(activity.run_dir_of(common, slug), "container",
+                         "the loop ended while a step process still runs; that step stops the containers when it ends",
+                         action="keep")
+        else:
+            containers.stop_run(common, slug, "the run's loop ended (the run is parked, stopped, done or failed)")
+
+
+def start_environment(st):
+    """Before the loop drives the run again: start its containers (stopped when the last loop ended) and recreate
+    missing databases. When that fails and nothing runs yet, the run parks with the reason."""
+    try:
+        for line in containers.ensure_up(st["common"], st["slug"]):
+            event(st, line)
+    except Exception as e:
+        if st["status"] == "running" and not st.get("step"):
+            park(st, f"could not start the run's containers: {e}", "check")
+        else:
+            event(st, f"could not start the run's containers: {e}")
 
 
 def spawn_loop(common, slug):
@@ -1847,6 +2073,9 @@ def render(st, alive=None):
                    + (f"; about {money(r['estimated_cost_usd'])} so far (estimate)" if r["estimated_cost_usd"] else ""))
     if s["status"] == "paused" and s["pause_until"]:
         out.append(f"paused by a usage limit until {stamp(s['pause_until'])} (in {fmt_dur(s['pause_until'] - now())})")
+        out.append(usagelimit.waiting_words(s["pause_until"], retry_command(st)))
+    if alive is False and s["status"] in ("running", "paused"):
+        out.append(f"the run's background process stopped unexpectedly; start it again with: {retry_command(st)}")
     if s["status"] == "waiting" and s["waiting_for"]:
         out.append(f"waiting for: {s['waiting_for']['text']}")
     if s["status"] == "parked":
@@ -2082,29 +2311,39 @@ def cmd_start(args, profile):
     rd = rdir(common, slug)
     if os.path.exists(os.path.join(rd, "state.json")):
         raise fm.WorkboyError(f"run '{slug}' already has a pipeline state; pick another slug")
+    activity.bind(rd, create=True)
+    activity.log(None, "event", f"creating the worktree for run '{slug}' (profile {profile.NAME}, base {args.base or 'default'}, "
+                 f"branch {args.branch or 'default'})", profile=profile.NAME, base=args.base, branch=args.branch)
     rec = profile.provision(fm, slug, args.base, args.branch, args.repo)
-    for sub in ("artifacts/spec", "artifacts/reports", "artifacts/questions", "steps", "inbox"):
-        os.makedirs(os.path.join(rd, sub), exist_ok=True)
-    for p in specs:
-        shutil.copy(p, os.path.join(rd, "artifacts", "spec", os.path.basename(p)))
-    shutil.copy(args.pipeline, os.path.join(rd, "pipeline.toml"))
-    run_vars = derive_vars(profile, os.path.join(rd, "artifacts", "spec"), given)
-    open(os.path.join(rd, "artifacts", "decisions.md"), "a").close()
-    st = {"slug": slug, "common": common, "profile": profile.NAME, "answers_mode": mode,
-          "pipeline_path": os.path.abspath(args.pipeline), "pipeline": pipe, "status": "running",
-          "stage": pipe["stages"][0]["id"], "visit": 0, "rerun": False, "visits": {}, "history": [], "step": None,
-          "pause_until": None, "waiting_for": None, "park_reason": None, "stopped_from": None, "stop": False,
-          "died": {}, "answers": {}, "escalated": {}, "nudges": {}, "manager_calls": {}, "budget_waive": False,
-          "park_kind": None, "entered": None, "stalls": {}, "progress": {}, "continue": None, "plans": {},
-          "loop": None, "base_head": head_of(rec["path"]), "created": now(), "vars": run_vars,
-          "no_evidence": bool(getattr(args, "no_evidence", False)), "env": extra_env,
-          "scope": list(getattr(args, "scope", None) or [])}
-    save_state(st)
-    event(st, f"run started (pipeline {pipe['name']}, answers {mode}{', no evidence' if st['no_evidence'] else ''})")
-    seed = getattr(profile, "seed_worktree", None)
-    if seed:
-        for line in seed(fm, rec, os.path.join(rd, "artifacts", "spec"), run_vars) or []:
-            event(st, line)
+    try:   # anything failing from here on leaves no containers running for a run that never started
+        if profile.NAME != "pms":   # the pms profile logs its own steps in workboy.cmd_new
+            activity.log(None, "worktree", f"worktree created: {rec.get('path')} (branch {rec.get('branch')} from {rec.get('base')})",
+                         action="create", path=rec.get("path"), branch=rec.get("branch"), base=rec.get("base"), slug=slug)
+        for sub in ("artifacts/spec", "artifacts/reports", "artifacts/questions", "steps", "inbox"):
+            os.makedirs(os.path.join(rd, sub), exist_ok=True)
+        for p in specs:
+            shutil.copy(p, os.path.join(rd, "artifacts", "spec", os.path.basename(p)))
+        shutil.copy(args.pipeline, os.path.join(rd, "pipeline.toml"))
+        run_vars = derive_vars(profile, os.path.join(rd, "artifacts", "spec"), given)
+        open(os.path.join(rd, "artifacts", "decisions.md"), "a").close()
+        st = {"slug": slug, "common": common, "profile": profile.NAME, "answers_mode": mode,
+              "pipeline_path": os.path.abspath(args.pipeline), "pipeline": pipe, "status": "running",
+              "stage": pipe["stages"][0]["id"], "visit": 0, "rerun": False, "visits": {}, "history": [], "step": None,
+              "pause_until": None, "waiting_for": None, "park_reason": None, "stopped_from": None, "stop": False,
+              "died": {}, "answers": {}, "escalated": {}, "nudges": {}, "manager_calls": {}, "budget_waive": False,
+              "park_kind": None, "entered": None, "stalls": {}, "progress": {}, "continue": None, "plans": {},
+              "loop": None, "base_head": head_of(rec["path"]), "created": now(), "vars": run_vars,
+              "no_evidence": bool(getattr(args, "no_evidence", False)), "env": extra_env,
+              "scope": list(getattr(args, "scope", None) or [])}
+        save_state(st)
+        event(st, f"run started (pipeline {pipe['name']}, answers {mode}{', no evidence' if st['no_evidence'] else ''})")
+        seed = getattr(profile, "seed_worktree", None)
+        if seed:
+            for line in seed(fm, rec, os.path.join(rd, "artifacts", "spec"), run_vars) or []:
+                event(st, line)
+    except BaseException:
+        containers.stop_run(common, slug, "workboy run start failed after the worktree was made")
+        raise
     spawn_loop(common, slug)
     fm.say(f"run '{slug}' started in {rec['path']}; watch it with: workboy run watch {slug}")
     return 0
@@ -2150,9 +2389,12 @@ def cmd_list(args, profile):
     found = False
     for slug in sorted(os.listdir(d)) if os.path.isdir(d) else []:
         if os.path.isfile(state_path(common, slug)):
-            st = load_state(common, slug)
             found = True
-            fm.say(f"{slug}\t{st['status']}\tstage: {st['stage'] or '-'}\t${spend(st):.2f}\t{st['pipeline']['name']}")
+            try:
+                st = load_state(common, slug)
+                fm.say(f"{slug}\t{st['status']}\tstage: {st['stage'] or '-'}\t${spend(st):.2f}\t{st['pipeline']['name']}")
+            except Exception as e:   # one broken run never hides the others
+                fm.say(f"{slug}\tunreadable\t({str(e)[:160]}; repair it with: workboy heal {slug})")
     if not found:
         fm.say("no pipeline runs")
     return 0
@@ -2178,6 +2420,8 @@ def cmd_stop(args, profile):
         st["stopped_from"] = st["status"] if st["status"] in ("waiting", "paused") else None
         st["status"] = "stopped"
         save_state(st)
+        if not (st.get("step") and step_alive(st["step"])):
+            containers.stop_run(common, slug, "workboy run stop: the run's loop was not running")
         fm.say("loop was not running; run marked stopped")
     return 0
 
@@ -2232,33 +2476,54 @@ def cmd_resume(args, profile):
     common = locate(args)
     slug = fm.validate_slug(args.slug)
     if loop_alive(common, slug):
-        fm.say(f"run '{slug}': the loop is already running; nothing to do")
+        fm.say(f"run '{slug}': the loop is already running, so there is nothing to resume. If it looks stuck (or is "
+               f"waiting for a usage limit you want to skip), run: workboy retry {slug}")
         return 0
+    import heal   # repair what a script can first (run record, state file, worktree, containers); never uncommitted work
+    heal.heal_run_before(common, slug, ai=getattr(args, "heal_ai", False))
     st = load_state(common, slug)
     if st["status"] == "done":
         fm.say(f"run '{slug}' is already done")
         return 0
     if st["status"] == "parked":
-        # the step that runs next: the visit's, or for a split stage its current package or lead check
-        key = step_key(st["stage"], st["visit"], current_part(st, st["stage"], st["visit"]) if st["stage"] else None)
-        st["budget_waive"] = over_budget(st)
-        if reenters_visit(st):
-            st["rerun"] = True   # the visit that parked runs again; launch does not count a new one
-            prepare_continue(st, st["stage"], st["visit"])
-        st["status"] = "running"
-        st["park_reason"] = None
-        st["park_kind"] = None
-        st["died"] = {k: v for k, v in st["died"].items() if k != key}
-        st.setdefault("stalls", {}).pop(key, None)
-        if key in st.setdefault("progress", {}):
-            st["progress"][key]["idle"] = 0.0   # the owner looked at it: the no-progress clock starts again
+        unpark(st)
     elif st["status"] == "stopped":
         st["status"] = st.get("stopped_from") or "running"
     st["stop"] = False
+    st["loop"] = None   # the old loop's process; the new loop writes its own (status.json never shows a stale one)
     save_state(st)
     spawn_loop(common, slug)
     fm.say(f"run '{slug}' resumed from {st['status']} at stage {st['stage']}")
     return 0
+
+
+def unpark(st, fresh=False):
+    """A parked run goes on: the parked visit runs again when it was entered, and the counters that parked it start
+    over (deaths, stalls, the no-progress clock). `fresh` (workboy retry) also gives back what would park it again at
+    once: one more visit when the visit limit parked it, and another manager round and judgement nudge for a question."""
+    # the step that runs next: the visit's, or for a split stage its current package or lead check
+    key = step_key(st["stage"], st["visit"], current_part(st, st["stage"], st["visit"]) if st["stage"] else None)
+    st["budget_waive"] = over_budget(st)
+    if fresh and st.get("park_kind") == "max_visits" and st.get("stage"):
+        try:
+            stage = stage_of(st, st["stage"])
+            stage["max_visits"] = max(stage["max_visits"], st["visits"].get(stage["id"], 0) + 1)
+            fm.say(f"stage {stage['id']} may now run {stage['max_visits']} times (one more visit than it had)")
+        except fm.WorkboyError:
+            pass
+    if fresh:
+        for name in ("manager_calls", "nudges"):
+            (st.get(name) or {}).pop(key, None)
+    if reenters_visit(st):
+        st["rerun"] = True   # the visit that parked runs again; launch does not count a new one
+        prepare_continue(st, st["stage"], st["visit"])
+    st["status"] = "running"
+    st["park_reason"] = None
+    st["park_kind"] = None
+    st["died"] = {k: v for k, v in st["died"].items() if k != key}
+    st.setdefault("stalls", {}).pop(key, None)
+    if key in st.setdefault("progress", {}):
+        st["progress"][key]["idle"] = 0.0   # the owner looked at it: the no-progress clock starts again
 
 
 def cmd_approve(args, profile):
@@ -2295,4 +2560,212 @@ def cmd_answer(args, profile):
         f.write(text)
     start_loop_if_needed(common, slug)
     fm.say("answer stored; the step will rerun")
+    return 0
+
+
+# ---------------------------------------------------------------- workboy retry (build runs)
+
+RECENT_S = 120   # a step whose log was written this recently is working, not stuck: retry needs --force to stop it
+
+
+def proc_argv(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def proc_running(pid, boot=None):
+    """True while `pid` is a live (not zombie) process of this boot."""
+    if not isinstance(pid, int) or pid <= 1 or (boot and boot != boot_id()):
+        return False
+    try:
+        os.kill(pid, 0)
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def loop_pid(st):
+    """The pid of the run's loop when the process recorded in the state really is this run's loop, else None."""
+    lp = st.get("loop") or {}
+    pid = lp.get("pid")
+    if not proc_running(pid, lp.get("boot")):
+        return None
+    argv = proc_argv(pid)
+    return pid if "_loop" in argv and st["common"] in argv and st["slug"] in argv else None
+
+
+def wait_until(test, seconds):
+    end = now() + seconds
+    while now() < end:
+        if test():
+            return True
+        time.sleep(0.05)
+    return test()
+
+
+def stop_loop(common, slug, pid):
+    """Stop the run's loop and what it started in its own process group (a manager call); never a step, which runs in
+    a session of its own. SIGTERM first (the loop cleans up), SIGKILL when it is still there after 10 seconds."""
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        return True
+    target = (lambda sig: os.killpg(pgid, sig)) if pgid not in (os.getpgid(0), 0, 1) else (lambda sig: os.kill(pid, sig))
+    for sig, secs in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+        try:
+            target(sig)
+        except OSError:
+            pass
+        if wait_until(lambda: not loop_alive(common, slug), secs):
+            return True
+    return False
+
+
+def newest_mtime(paths):
+    best = 0.0
+    for p in paths:
+        try:
+            best = max(best, os.path.getmtime(p))
+        except (OSError, TypeError):
+            pass
+    return best
+
+
+def abandon_step(st, step):
+    """`workboy retry` stopped a stuck step: recorded like a stall (the next attempt continues its Claude session or
+    starts from a handoff), but not counted towards the stall limit."""
+    stage = stage_of(st, step["stage"])
+    h = history_entry(st, step, "STALLED", estimate(step), head_of(fm.load_run(st["common"], st["slug"])["path"]))
+    st["step"] = None
+    st["rerun"] = True
+    if stage["kind"] == "agent":
+        write_handoff(st, step, "A previous attempt of this stage looked stuck and was stopped by `workboy retry`. You "
+                                "are a new attempt: finish the job.")
+        st["continue"] = {"stage": step["stage"], "visit": step["visit"], "session": h.get("session_id"),
+                          "why": "it looked stuck and the owner ran workboy retry"}
+        if step.get("package"):
+            st["continue"]["package"] = step["package"]
+    event(st, f"workboy retry stopped the stuck step {part_label(step['stage'], step['visit'], step.get('package'))}")
+
+
+def waiting_help(st):
+    """What a run waiting for the owner needs, and the exact command."""
+    wf = st.get("waiting_for") or {}
+    repo = runstatus.repo_path_of(st["common"])
+    if wf.get("kind") == "approve":
+        return (f"run '{st['slug']}' is waiting for your approval at the gate '{st.get('stage')}'. When you are happy "
+                f"with the work so far, run:\n  workboy run approve {st['slug']} --repo {repo}")
+    q = runsdoc.question_text(wf, 2000) or f"(see {wf.get('file')})"
+    return (f"run '{st['slug']}' is waiting for your answer to a question from stage '{wf.get('stage')}':\n  {q}\n"
+            f"Answer it with:\n  workboy run answer {st['slug']} \"your answer\" --repo {repo}\n"
+            f"(or put a long answer in a file and run: workboy run answer {st['slug']} @answer.md --repo {repo})")
+
+
+def cmd_retry(args, profile=None):
+    """Get a build run going again, whatever it is stuck on. See commands.md, `workboy retry`."""
+    common = locate(args)
+    slug = fm.validate_slug(args.slug)
+    force = bool(getattr(args, "force", False))
+    if not os.path.isfile(state_path(common, slug)):
+        raise fm.WorkboyError(f"run '{slug}' has no pipeline state, so there is nothing to retry; "
+                              f"repair its files with: workboy heal {slug}")
+    st = load_state(common, slug)
+    try:
+        rec = fm.load_run(common, slug)
+    except fm.WorkboyError:
+        rec = {}
+    if rec.get("status") == "closed":
+        fm.say(f"run '{slug}' is closed (finished and cleaned up); there is nothing to retry")
+        return 0
+    if st["status"] == "done":
+        fm.say(f"run '{slug}' is done; all its stages finished, so there is nothing to retry")
+        return 0
+    if st["status"] == "waiting" and (st.get("waiting_for") or {}).get("kind") in ("approve", "answer"):
+        fm.say(waiting_help(st))
+        return 0
+
+    killed_step = None
+    if loop_alive(common, slug):
+        if st["status"] in TERMINAL and wait_until(lambda: not loop_alive(common, slug), 5):
+            pass   # it was just ending by itself
+        else:
+            pid = loop_pid(st)
+            if pid is None:
+                raise fm.WorkboyError(f"run '{slug}': its loop (the background process that drives it) is running, but "
+                                      f"the state does not say which process it is, so it was not stopped. Stop it with "
+                                      f"`workboy run stop {slug}`, wait until `workboy run status {slug}` says the loop is "
+                                      f"not running, then run `workboy retry {slug}` again")
+            step = st.get("step")
+            live_step = bool(step) and step_alive(step)
+            if st["status"] == "paused":
+                why = "it was waiting for the usage limit"
+            elif live_step:
+                quiet = now() - newest_mtime([step.get("log")])
+                label = part_label(step['stage'], step['visit'], step.get('package'))
+                cmd, running = last_command(step)
+                seen = f" Its {'running' if running else 'last'} command: {cmd}." if cmd else ""
+                if quiet < RECENT_S and not force:
+                    fm.say(f"run '{slug}' is working: step {label} wrote to its log {int(quiet)} seconds ago, so it does "
+                           f"not look stuck.{seen} Retrying now would stop that work. If you are sure it is stuck, run: "
+                           f"workboy retry {slug} --force")
+                    return 1
+                if running and not force:
+                    # a quiet log with a command still running is often a long test run, not a stuck step
+                    fm.say(f"run '{slug}': step {label} has written nothing to its log for {fmt_dur(quiet)}, but a "
+                           f"command it started is still running: {cmd}. That can be a long test run rather than a stuck "
+                           f"step, and retrying now would stop it. If you are sure it is stuck, run: "
+                           f"workboy retry {slug} --force")
+                    return 1
+                why = f"its step had written nothing for {fmt_dur(quiet)}" + (f" (last command: {cmd})" if cmd else "")
+            else:
+                rd = rdir(common, slug)
+                mlogs = [os.path.join(rd, "steps", n, "log") for n in os.listdir(os.path.join(rd, "steps"))
+                         if n.startswith("manager-")] if os.path.isdir(os.path.join(rd, "steps")) else []
+                quiet = now() - newest_mtime(mlogs + [state_path(common, slug)])
+                if quiet < RECENT_S and not force:
+                    fm.say(f"run '{slug}': its loop changed something {int(quiet)} seconds ago (it may be between two "
+                           f"steps or asking the manager a question), so it does not look stuck. If you are sure it is, "
+                           f"run: workboy retry {slug} --force")
+                    return 1
+                why = f"the loop had done nothing for {fmt_dur(quiet)}"
+            if not stop_loop(common, slug, pid):
+                raise fm.WorkboyError(f"run '{slug}': its loop (process {pid}) did not stop; stop it by hand with "
+                                      f"`kill -9 {pid}`, then run `workboy retry {slug}` again")
+            fm.say(f"stopped the run's loop ({why})")
+            st = load_state(common, slug)
+            step = st.get("step")
+            if live_step and step and step_alive(step) and not os.path.isfile(os.path.join(step["dir"], "result.json")):
+                kill_step(step)
+                killed_step = step
+                fm.say(f"stopped the stuck step {part_label(step['stage'], step['visit'], step.get('package'))} "
+                       f"(process {step['pid']})")
+
+    import heal   # repair what a script can first (run record, state file, worktree, containers); never uncommitted work
+    heal.heal_run_before(common, slug, ai=getattr(args, "heal_ai", False))
+    st = load_state(common, slug)
+    if killed_step and st.get("step") and st["step"].get("pid") == killed_step["pid"]:
+        abandon_step(st, st["step"])
+    was = st["status"]
+    if was == "paused" or (was == "stopped" and st.get("stopped_from") == "paused"):
+        st["status"] = "running"
+        st["pause_until"] = None
+        st.pop("pause_account", None)
+        event(st, "workboy retry: not waiting for the usage limit any longer; carrying on")
+    elif was == "parked":
+        unpark(st, fresh=True)
+    elif was == "stopped":
+        st["status"] = st.get("stopped_from") or "running"
+    elif was == "waiting":   # waiting for something this command does not know: leave it to the loop
+        pass
+    st["stopped_from"] = None
+    st["stop"] = False
+    done_inbox(st, "stop")   # a stop asked for before: the owner wants it going now
+    st["loop"] = None
+    save_state(st)
+    spawn_loop(common, slug)
+    fm.say(f"run '{slug}' started again from {was} at stage {st['stage'] or '-'}; follow it with: workboy run watch {slug}")
     return 0

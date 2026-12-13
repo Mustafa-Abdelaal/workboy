@@ -109,7 +109,7 @@ class StatusFile(EngineCase):
         self.assertEqual((s["title"], s["cost_usd"], s["log"]), ("02-x", 0.75, None))
 
     def test_state_mapping(self):
-        cases = [({"status": "running"}, "running"), ({"status": "paused", "pause_until": time.time() + 60}, "running"),
+        cases = [({"status": "running"}, "running"), ({"status": "paused", "pause_until": time.time() + 60}, "usage_limit"),
                  ({"status": "waiting", "waiting_for": {"kind": "approve", "text": "t"}}, "waiting"),
                  ({"status": "parked", "park_kind": "no_route"}, "parked"),
                  ({"status": "parked", "park_kind": "engine_error"}, "failed"),

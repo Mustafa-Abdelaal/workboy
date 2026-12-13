@@ -31,6 +31,7 @@ Its pid, port and token live in data/.dashboard.json (mode 600), its log in data
 import argparse
 import collections
 import contextlib
+import datetime
 import hashlib
 import hmac
 import http.server
@@ -56,8 +57,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import activity  # noqa: E402
 import logview  # noqa: E402
 import runstatus  # noqa: E402
+import steplog  # noqa: E402
 
 STATIC_DIR = os.path.join(HERE, "dashboard")
 STATIC = {"app.js": "text/javascript; charset=utf-8", "app.css": "text/css; charset=utf-8",
@@ -74,7 +77,9 @@ WRITE_LOCK = threading.Lock()   # one Markdown save at a time, so the stale-file
 FOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 REVIEW_NAME_RE = re.compile(r"^REVIEW-\d{4}-\d{2}-\d{2}(?:-\d+)?\.md$")
 STATE_WORDS = {"running": "running", "waiting": "waiting for you", "parked": "parked", "failed": "failed",
-               "done": "done", "stopped": "stopped"}
+               "done": "done", "stopped": "stopped", "finished": "finished",
+               "usage_limit": "waiting for usage limit", "stopped_unexpectedly": "stopped unexpectedly"}
+FINISH_STATES = ("parked", "stopped", "done", "failed")   # a run in one of these gets the Finish button
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 ACTION_LOCK = threading.Lock()  # one button at a time: actions print through a swapped sys.stdout
@@ -220,9 +225,9 @@ def actions_for(st):
         return []
     state, cmd = st.get("state"), st.get("resume_command") or ""
     acts = []
-    if state in ("parked", "failed", "stopped"):
+    if state in ("parked", "failed", "stopped", "stopped_unexpectedly"):
         acts.append("resume")
-    if state in ("running", "waiting"):
+    if state in ("running", "waiting", "usage_limit"):
         acts.append("stop")
     if state == "waiting" and " run approve " in f" {cmd} ":
         acts.append("approve")
@@ -244,7 +249,18 @@ def read_status(root, folder):
         raise Refused(500, f"runs/{folder}/status.json cannot be read: {e}")
     if not isinstance(st, dict):
         raise Refused(500, f"runs/{folder}/status.json is not an object")
-    return st
+    return runstatus.live(st)   # a driver that died shows as "stopped unexpectedly"
+
+
+def state_words(st, state):
+    if state == "usage_limit" and st.get("pause_until"):
+        try:
+            import usagelimit
+            t = datetime.datetime.fromisoformat(st["pause_until"]).timestamp()
+            return f"waiting for usage limit until {usagelimit.clock(t)}"
+        except (ValueError, TypeError):
+            pass
+    return STATE_WORDS.get(state, state)
 
 
 def run_row(folder, st):
@@ -255,11 +271,25 @@ def run_row(folder, st):
     return {
         "folder": folder, "id": st.get("id") or folder, "repo": st.get("repo"), "repo_path": st.get("repo_path"),
         "kind": st.get("kind") or "build", "title": st.get("title") or st.get("id") or folder, "stage": stage,
-        "state": state, "state_words": STATE_WORDS.get(state, state), "park_reason": st.get("park_reason"),
+        "state": state, "state_words": state_words(st, state), "park_reason": st.get("park_reason"),
+        "waiting_for": st.get("waiting_for"), "pause_until": st.get("pause_until"),
+        "retry_command": st.get("retry_command"),
         "waiting_question": st.get("waiting_question"), "started": st.get("started"), "updated": st.get("updated"),
         "cost_usd": st.get("cost_usd"), "worktree": st.get("worktree"), "log": st.get("log"),
+        "has_activity": bool(st.get("activity")),
         "resume_command": st.get("resume_command"), "closed": bool(st.get("closed")), "actions": actions_for(st),
+        "can_finish": can_finish(st), "can_retry": can_retry(st),
     }
+
+
+def can_retry(st):
+    """The Retry button: on every run or review that is not finished (the same rule as `retry_command` in status.json)."""
+    return bool(st.get("retry_command")) and not st.get("closed") and st.get("state") not in ("done", "finished")
+
+
+def can_finish(st):
+    """Finish (finishrun.py) is offered for a run or review that is parked, stopped, done or failed; never while it runs."""
+    return st.get("state") in FINISH_STATES and isinstance(st.get("repo_path"), str) and bool(st["repo_path"])
 
 
 def load_runs(root):
@@ -294,6 +324,50 @@ def run_log_path(root, folder):
     if not any(os.path.commonpath([b, full]) == b for b in bases) or not os.path.isfile(full):
         return None
     return full
+
+
+def run_activity_dir(root, folder):
+    """The run's activity folder (the one holding activity.jsonl and calls/) when status.json points at it and it lies
+    inside data/ or the repo's .git/workboy/runs/. None otherwise."""
+    st = read_status(root, folder)
+    p = st.get("activity")
+    if not isinstance(p, str) or not p:
+        return None
+    full = os.path.realpath(os.path.dirname(p))
+    bases = [os.path.realpath(root)]
+    if isinstance(st.get("repo_path"), str) and st["repo_path"]:
+        bases.append(os.path.realpath(os.path.join(st["repo_path"], ".git", "workboy", "runs")))
+    if not any(os.path.commonpath([b, full]) == b for b in bases) or not os.path.isfile(os.path.join(full, activity.FILE)):
+        return None
+    return full
+
+
+def read_activity(root, folder, offset=None):
+    """The run's activity log (activity.jsonl) as rows, from byte `offset` on."""
+    d = run_activity_dir(root, folder)
+    if not d:
+        return {"path": None, "size": 0, "offset": 0, "reset": True, "rows": []}
+    out = activity.read(os.path.join(d, activity.FILE), offset)
+    out["path"] = os.path.join(d, activity.FILE)
+    return out
+
+
+CALL_RE = re.compile(r"^[0-9]+-[A-Za-z0-9._-]+$")
+CALL_FILES = {"prompt": "prompt.md", "response": "response.md", "meta": "meta.json", "stream": "stream.jsonl"}
+
+
+def read_call_file(root, folder, call, which):
+    """One file of a model call (calls/<n>-<stage>/): the whole prompt, response, meta or streamed events."""
+    d = run_activity_dir(root, folder)
+    name = CALL_FILES.get(which)
+    if not d or not name or not CALL_RE.match(call or ""):
+        raise Refused(404, "no such call file")
+    p = os.path.join(d, activity.CALLS, call, name)
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return {"text": f.read(), "call": call, "file": name}
+    except OSError:
+        raise Refused(404, "no such call file")
 
 
 def read_log(root, folder, offset=None):
@@ -348,6 +422,12 @@ def run_overview(root, folder):
         with contextlib.suppress(OSError):
             out["log_quiet_seconds"] = round(now - os.path.getmtime(log))
     slug, repo = st.get("id"), st.get("repo_path")
+    if (st.get("kind") or "build") == "review":   # a review: its branch checks (setup.json) go on its page
+        m = re.match(r"^workboy retry (\S+)$", st.get("retry_command") or "")
+        if m and KEY_RE.match(m.group(1)):
+            flags, _ = review_setup_facts(m.group(1))
+            if flags is not None:
+                out["branch_checks"] = flags
     if (st.get("kind") or "build") != "build" or not isinstance(repo, str) or not SLUG_RE.match(slug or ""):
         return out
     runs = os.path.realpath(os.path.join(repo, ".git", "workboy", "runs"))
@@ -380,6 +460,151 @@ def run_overview(root, folder):
         out["question"] = (runsdoc.question_text(wf, 6000) if wf.get("kind") == "answer" else "") or wf.get("text")
         out["waiting_kind"] = wf.get("kind")
     return out
+
+
+# ---------------------------------------------------------------- the log as steps
+
+MAX_STEP_LOG = 30_000_000   # bytes of activity.jsonl read for the folded view; a bigger file shows its newest part
+
+
+def read_step_lines(path):
+    """[(byte offset of the line, row)] of an activity file; a bigger one from the first line start in its last MAX_STEP_LOG
+    bytes. Also the file size."""
+    size = os.path.getsize(path)
+    start = max(0, size - MAX_STEP_LOG)
+    with open(path, "rb") as f:
+        f.seek(start)
+        data = f.read(size - start)
+    if start:
+        nl = data.find(b"\n")
+        start += nl + 1 if nl >= 0 else len(data)
+        data = data[nl + 1:] if nl >= 0 else b""
+    out, pos = [], start
+    for raw in data.split(b"\n")[:-1]:   # a half-written last line waits
+        at, pos = pos, pos + len(raw) + 1
+        if not raw.strip():
+            continue
+        try:
+            o = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            o = {"ts": None, "kind": "raw", "text": raw.decode("utf-8", "replace")[:300]}
+        if isinstance(o, dict):
+            out.append((at, o))
+    return out, size
+
+
+def read_steps(root, folder, known_size=None):
+    """The run's activity log folded into steps (steplog.fold): the summary rows, the timeline and the totals.
+    `known_size`: the size the page already shows; unchanged means `{"unchanged": true}`."""
+    d = run_activity_dir(root, folder)
+    if not d:
+        return {"path": None, "size": 0, "steps": [], "timeline": [], "totals": {}}
+    path = os.path.join(d, activity.FILE)
+    size = os.path.getsize(path)
+    if known_size is not None and known_size == size:
+        return {"unchanged": True, "size": size}
+    lines, size = read_step_lines(path)
+    out = steplog.fold(lines)
+    out.update({"path": path, "size": size})
+    return out
+
+
+def read_activity_row(root, folder, at):
+    """One whole row of the activity log (command output, the agent's text), by the byte offset a folded row names."""
+    d = run_activity_dir(root, folder)
+    if not d or not isinstance(at, int) or at < 0:
+        raise Refused(404, "no such row")
+    with open(os.path.join(d, activity.FILE), "rb") as f:
+        if at:
+            f.seek(at - 1)
+            if f.read(1) != b"\n":
+                raise Refused(404, "no such row")
+        line = f.readline(5_000_000)
+    try:
+        row = json.loads(line.decode("utf-8", "replace"))
+    except ValueError:
+        raise Refused(404, "no such row")
+    if not isinstance(row, dict):
+        raise Refused(404, "no such row")
+    return {"row": row}
+
+
+# ---------------------------------------------------------------- retry (workboy retry, in its own process)
+
+RETRY_WAIT = 8.0   # seconds the page waits for `workboy retry` to say something before it lets it carry on alone
+KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
+
+
+def retry_argv(target, repo=None):
+    """The only command the page ever runs: `workboy retry <target>` (with --repo for a build run). The target is checked
+    against KEY_RE by the caller; nothing else from the page reaches the command line."""
+    argv = [sys.executable, os.path.join(HERE, "workboy.py"), "retry", target]
+    if repo:
+        argv += ["--repo", repo]
+    return argv
+
+
+def start_retry(target, repo=None, log_path=None):
+    """Run `workboy retry` detached, with this process's environment. A retry that carries on for long (a review
+    continuing) is left running; what it printed so far comes back. Its output goes to `log_path` (the run's or
+    review's own retry.log; default <data folder>/retries/<target>.log), which is kept: a long retry goes on writing
+    to it after the page has its answer."""
+    if not KEY_RE.match(target or ""):
+        raise Refused(400, "bad name")
+    import runstatus
+    log_path = log_path or os.path.join(runstatus.data_dir(), "retries", f"{target}.log")
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    with open(log_path, "a") as out:
+        out.write(f"\n---- workboy retry {target}, started from the dashboard at {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        out.flush()
+        start = out.tell()
+        p = subprocess.Popen(retry_argv(target, repo), stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                             start_new_session=True, cwd=repo if repo and os.path.isdir(repo) else HERE)
+    try:
+        rc = p.wait(RETRY_WAIT)
+    except subprocess.TimeoutExpired:
+        rc = None
+    with open(log_path, errors="replace") as f:
+        f.seek(start)
+        text = f.read()[-6000:]
+    if rc is None:
+        text += (f"\n(workboy retry is still going: it carries on by itself; this page updates as it moves. "
+                 f"Everything it prints goes on into {log_path})")
+    return {"rc": rc, "text": text, "started": rc is None or rc == 0, "log": log_path}
+
+
+def run_retry(root, folder):
+    """Retry the run or review whose status.json is `folder`. Refused for a finished or closed one."""
+    st = read_status(root, folder)
+    if not can_retry(st):
+        raise Refused(409, f"run {folder} is {st.get('state')}: there is nothing to retry")
+    if (st.get("kind") or "build") == "review":
+        m = re.match(r"^workboy retry (\S+)$", st.get("retry_command") or "")
+        if not m:
+            raise Refused(409, "this review has no retry command")
+        return start_retry(m.group(1), log_path=os.path.join(root, "runs", folder, "retry.log"))
+    repo = st.get("repo_path")
+    if not isinstance(repo, str) or not os.path.isdir(repo):
+        raise Refused(409, f"the run's repo {repo} is gone")
+    if not SLUG_RE.match(st.get("id") or ""):
+        raise Refused(400, "bad run id")
+    return start_retry(st["id"], repo, log_path=os.path.join(root, "runs", folder, "retry.log"))
+
+
+def review_retry(key):
+    """Retry a review by its key (the folder under reviews/). Refused when it is finished or reviewed."""
+    import review as rv
+    if not KEY_RE.match(key or ""):
+        raise Refused(400, "bad review key")
+    try:
+        setup = rv.read_setup(key, repair=False)
+    except rv.ReviewError as e:
+        raise Refused(400, str(e))
+    if not setup:
+        raise Refused(404, f"no review {key}")
+    if setup.get("status") in ("finished", "reviewed"):
+        raise Refused(409, f"review {key} is {setup.get('status')}: there is nothing to retry")
+    return start_retry(key, log_path=os.path.join(rv.review_dir(key), "retry.log"))
 
 
 # ---------------------------------------------------------------- actions (the CLI's own functions)
@@ -430,6 +655,50 @@ def run_action(root, folder, action, text=None):
     return {"rc": rc, "text": buf.getvalue()}
 
 
+def finish_target(root, folder):
+    """(main checkout, git common dir, slug) of a run the page may finish."""
+    import workboy as fm
+    st = read_status(root, folder)
+    if not can_finish(st):
+        raise Refused(409, f"run {folder} is {st.get('state')}: only a parked, stopped, done or failed run can be finished")
+    slug, repo = st.get("id"), st["repo_path"]
+    if not SLUG_RE.match(slug or ""):
+        raise Refused(400, "bad run id")
+    if not os.path.isdir(repo):
+        raise Refused(409, f"the run's repo {repo} is gone")
+    try:
+        main_dir, common = fm.resolve_repo(repo)
+    except fm.WorkboyError as e:
+        raise Refused(409, str(e))
+    return main_dir, common, slug
+
+
+def finish_plan(root, folder, delete_branch=False):
+    """The dry run of finishing a run: what would be removed and what blocks it (finishrun.plan, as the CLI)."""
+    import finishrun
+    import workboy as fm
+    main_dir, common, slug = finish_target(root, folder)
+    try:
+        with captured():
+            return finishrun.public(finishrun.plan(main_dir, common, slug, delete_branch=bool(delete_branch), root=root))
+    except fm.WorkboyError as e:
+        raise Refused(409, str(e))
+
+
+def finish_run(root, folder, delete_branch=False):
+    """Finish a run (finishrun.finish, as `workboy finish --yes`). Never forces: a blocker is refused with its reason."""
+    import finishrun
+    import workboy as fm
+    main_dir, common, slug = finish_target(root, folder)
+    with captured() as buf:
+        try:
+            res = finishrun.finish(main_dir, common, slug, yes=True, force=False, delete_branch=bool(delete_branch),
+                                   root=root, out=buf)
+        except fm.WorkboyError as e:
+            raise Refused(409, str(e))
+    return {"rc": 0, "text": buf.getvalue(), "moved": res["moved"], "rescued": res["rescued"]}
+
+
 def review_target(key, name):
     """(review folder, REVIEW file name) after checking both."""
     import review as rv
@@ -466,8 +735,21 @@ def review_info(key, name):
     for tid, s in rp.settlements_of(data).items():
         labels.append({"label": tid, "kind": "thread", "title": s.get("summary"), "severity": s.get("status"),
                        **verdict(tid)})
+    flags, can_retry = review_setup_facts(key)
     return {"key": key, "name": name, "files": rp.review_files(dir_), "labels": labels,
-            "summary": rp.verdict_lines(verdicts)}
+            "summary": rp.verdict_lines(verdicts), "branch_checks": flags, "can_retry": can_retry}
+
+
+def review_setup_facts(key):
+    """(branch-check flags or None, whether the review can be retried) from the review's setup.json; read only."""
+    import review as rv
+    try:
+        setup = rv.read_setup(key, repair=False) or {}
+    except Exception:
+        return None, False
+    bc = setup.get("branch_checks")
+    flags = bc.get("flags") if isinstance(bc, dict) and isinstance(bc.get("flags"), list) else None
+    return flags, bool(setup) and setup.get("status") not in ("finished", "reviewed")
 
 
 def write_verdict(key, name, label, decision, reason):
@@ -540,6 +822,54 @@ def post_review(key, name, typed, want_hash):
             raise Refused(409, str(e))
     text = out.getvalue() + ("".join(f"\n{w}" for w in why))
     return {"rc": rc, "posted": rc == 0 and not why, "text": text, "other": noise.getvalue()}
+
+
+
+# ---------------------------------------------------------------- feature backlogs (data/plans/<repo>/<feature>/BACKLOG.md)
+
+def backlog_names(root, repo, feature):
+    if not (isinstance(repo, str) and FOLDER_RE.match(repo) and isinstance(feature, str) and FOLDER_RE.match(feature)):
+        raise Refused(400, "bad repo or feature name")
+    if not os.path.isdir(os.path.join(root or data_dir(), "plans", repo, feature)):
+        raise Refused(404, "no such feature folder")
+
+
+def backlog_features(root):
+    import featurebacklog as fb
+    return fb.features(root)
+
+
+def backlog_info(root, repo, feature):
+    import featurebacklog as fb
+    backlog_names(root, repo, feature)
+    items = [{k: it[k] for k in ("id", "state", "text", "size", "source")} for it in fb.list_items(repo, feature, root)]
+    return {"repo": repo, "feature": feature, "items": items, "path": f"plans/{repo}/{feature}/{fb.NAME}"}
+
+
+def backlog_action(root, action, body):
+    """Add an item, mark one done, or transfer the open items to the main backlog, through featurebacklog."""
+    import featurebacklog as fb
+    repo, feature = body.get("repo"), body.get("feature")
+    backlog_names(root, repo, feature)
+    try:
+        if action == "add":
+            text = body.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise Refused(400, "the item is empty")
+            if len(text) > 5_000:
+                raise Refused(413, "the item is too long")
+            size = body.get("size") or None
+            if size is not None and size not in fb.SIZES:
+                raise Refused(400, "size must be S, M, L or XL")
+            fb.add(repo, feature, text, size=size, source=body.get("source") or None, root=root)
+        elif action == "done":
+            fb.done(repo, feature, str(body.get("id")), root=root)
+        else:
+            moved = fb.transfer(repo, feature, root=root)
+            return dict(backlog_info(root, repo, feature), moved=moved)
+    except fb.BacklogError as e:
+        raise Refused(409, str(e))
+    return backlog_info(root, repo, feature)
 
 
 # ---------------------------------------------------------------- change events
@@ -862,6 +1192,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path == "/api/log":
                 off = q.get("offset")
                 return self.send(200, read_log(root, q.get("run"), int(off) if off and re.fullmatch(r"[0-9]{1,18}", off) else None))
+            if path == "/api/activity":
+                off = q.get("offset")
+                return self.send(200, read_activity(root, q.get("run"), int(off) if off and re.fullmatch(r"[0-9]{1,18}", off) else None))
+            if path == "/api/run/steps":
+                sz = q.get("size")
+                return self.send(200, read_steps(root, q.get("run"), int(sz) if sz and re.fullmatch(r"[0-9]{1,18}", sz) else None))
+            if path == "/api/activity/row":
+                at = q.get("at")
+                return self.send(200, read_activity_row(root, q.get("run"), int(at) if at and re.fullmatch(r"[0-9]{1,18}", at) else None))
+            if path == "/api/activity/call":
+                return self.send(200, read_call_file(root, q.get("run"), q.get("call"), q.get("file")))
             if path == "/api/log/events":
                 off = q.get("offset")
                 return self.send(200, read_log_events(root, q.get("run"),
@@ -870,6 +1211,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(200, run_overview(root, q.get("run")))
             if path == "/api/review":
                 return self.send(200, review_info(q.get("key"), q.get("name")))
+            if path == "/api/backlogs":
+                return self.send(200, backlog_features(root))
+            if path == "/api/backlog":
+                return self.send(200, backlog_info(root, q.get("repo"), q.get("feature")))
             if path == "/events":
                 return self.events(q.get("tail"))
             raise Refused(404, "no such page")
@@ -943,8 +1288,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             m = re.match(r"^/api/run/(stop|resume|approve|answer)$", path)
             if m:
                 return self.send(200, run_action(root, body.get("run"), m.group(1), body.get("text")))
+            if path == "/api/run/retry":
+                return self.send(200, run_retry(root, body.get("run")))
+            if path == "/api/review/retry":
+                return self.send(200, review_retry(body.get("key")))
+            if path == "/api/run/finish/plan":
+                return self.send(200, finish_plan(root, body.get("run"), body.get("delete_branch")))
+            if path == "/api/run/finish":
+                return self.send(200, finish_run(root, body.get("run"), body.get("delete_branch")))
             if path == "/api/file/save":
                 return self.send(200, write_md(root, body.get("path"), body.get("text"), body.get("hash")))
+            m = re.match(r"^/api/backlog/(add|done|transfer)$", path)
+            if m:
+                return self.send(200, backlog_action(root, m.group(1), body))
             if path == "/api/review/verdict":
                 v = write_verdict(body.get("key"), body.get("name"), body.get("label"), body.get("decision"),
                                   body.get("reason") or "")

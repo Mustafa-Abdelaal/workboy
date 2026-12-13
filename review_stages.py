@@ -31,16 +31,21 @@ CHANGES.md class hover links. To add them to a hand-written CHANGES.md (every ba
 and tests/ by file name, unique names only); `changed_files` are paths or dicts with a `path`.
 """
 
+import argparse
 import concurrent.futures
 import datetime
 import difflib
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 
+import activity
+import branchcheck
 import review as rv
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -50,6 +55,7 @@ STAGE_MODELS = {"change-map": "haiku", "planner": "sonnet", "reviewer": "sonnet"
                 "deep-check": "opus", "settle": "sonnet"}   # defaults; models.toml [review] wins
 BUDGET = {"change-map": 1.0, "planner": 1.0, "reviewer": 6.0, "sweep": 0.5, "deep-check": 12.0, "settle": 3.0}
 TIMEOUT = {"change-map": 900, "planner": 600, "reviewer": 2700, "sweep": 900, "deep-check": 3600, "settle": 1500}
+SPEC_CHARS = 100_000            # the owner's spec goes into prompts whole up to this; past it, cut and said so
 SLICE_MODELS = ("sonnet", "opus")
 MAX_SLICES = 4
 SMALL_PR_LINES = 400            # fewer changed lines than this: always one reviewer
@@ -85,6 +91,11 @@ REVIEW_SKILLS = (".claude/skills/rx-code-review/SKILL.md", ".claude/skills/code-
 
 class StageError(rv.ReviewError):
     pass
+
+
+class LimitStuck(StageError):
+    """One stage hit Claude's usage limit usagelimit.MAX_HITS times in a row: the review stops (parked as interrupted,
+    finished results kept) instead of calling Claude again forever."""
 
 
 # ---------------------------------------------------------------- small helpers
@@ -136,7 +147,9 @@ def git_out(wt, *args):
 
 
 def diff_range(setup):
-    return setup["shas"]["target"], setup["shas"]["head"]
+    """(base, head): the main branch's commit and the review worktree's. A setup made before reviews were diffed against
+    main has only the target's commit."""
+    return setup["shas"].get("base") or setup["shas"]["target"], setup["shas"]["head"]
 
 
 def model_for(stage, override=None):
@@ -156,7 +169,8 @@ def parallel():
 
 def call_agent(prompt, model, effort, step_dir, cwd, budget, timeout):
     """One agent through workboy's Claude CLI code: reads the worktree and runs read-only git, writes nothing.
-    Returns {"text", "cost", "error", "model", "seconds"}. The tests replace this function."""
+    Returns {"text", "cost", "error", "model", "seconds", "limit", "reset"}: `limit` is True when Claude's usage limit
+    stopped it, `reset` then the epoch time it resets (usagelimit.reset_epoch). The tests replace this function."""
     import claude_adapter
     os.makedirs(step_dir, exist_ok=True)
     with open(os.path.join(step_dir, "prompt.md"), "w") as f:
@@ -166,9 +180,56 @@ def call_agent(prompt, model, effort, step_dir, cwd, budget, timeout):
     disallowed = ["Edit", "Write", "NotebookEdit", "Agent", "Task", "WebFetch", "WebSearch"] + claude_adapter.ENV_DENY
     cmd = claude_adapter.build_cmd(spec, model, effort, allowed, disallowed, [], permission_mode="default")
     t0 = time.time()
-    res = claude_adapter.ClaudeAdapter().invoke(spec, cmd, prompt, timeout)
-    return {"text": res.get("text") or "", "cost": float(res.get("cost") or 0.0), "error": bool(res.get("error")),
-            "model": res.get("model") or model, "seconds": round(time.time() - t0, 1)}
+    step_id = os.path.basename(step_dir.rstrip("/"))
+    title = activity.step_title(step_id)
+    # the rows of this call carry its step id; this runs in a pool thread, so the id is set here, for this thread only
+    with activity.in_step(step_id):
+        activity.step_start(None, step_id, title, model=model, effort=effort)
+        res = claude_adapter.ClaudeAdapter().invoke(spec, cmd, prompt, timeout)
+        out = {"text": res.get("text") or "", "cost": float(res.get("cost") or 0.0), "error": bool(res.get("error")),
+               "model": res.get("model") or model, "seconds": round(time.time() - t0, 1), "limit": bool(res.get("limit")),
+               "reset": None}
+        activity.step_end(None, step_id, title, "waiting for usage limit" if out["limit"] else (
+            "failed" if out["error"] else "done"), seconds=out["seconds"], cost=out["cost"], model=out["model"],
+            result_text=out["text"])
+    if out["limit"]:
+        import usagelimit
+        out["reset"] = usagelimit.reset_epoch(res.get("reset"))
+    return out
+
+
+ANSWER_FILE = "answer.json"   # in a step folder: the last good answer, with the prompt and head commit it answered
+
+
+def prompt_hash(prompt):
+    return hashlib.sha256(prompt.encode("utf-8", "replace")).hexdigest()
+
+
+def saved_answer(step_dir, prompt, head):
+    """The answer a step gave in an unfinished earlier pass, when it answered this same prompt at this same head commit."""
+    try:
+        with open(os.path.join(step_dir, ANSWER_FILE)) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("prompt_sha256") != prompt_hash(prompt) or data.get("head") != head:
+        return None
+    res = data.get("result")
+    return res if isinstance(res, dict) and not res.get("error") else None
+
+
+def keep_answer(step_dir, prompt, head, res):
+    os.makedirs(step_dir, exist_ok=True)
+    rv.runstatus.write_atomic(os.path.join(step_dir, ANSWER_FILE),
+                              {"prompt_sha256": prompt_hash(prompt), "head": head,
+                               "result": {k: res.get(k) for k in ("text", "cost", "error", "model", "seconds")}})
+
+
+def drop_answer(step_dir):
+    try:
+        os.remove(os.path.join(step_dir, ANSWER_FILE))
+    except OSError:
+        pass
 
 
 def replay_agent(step_dir, model):
@@ -200,9 +261,33 @@ class Run:
         self.unread = []                   # (heading, files) a failed stage left unread: listed once, in the summary
         setup["stage_warnings"] = self.warnings
         self.offload = None                # {"id", "total", "found", "ids"} of an offload sweep, rated after the reviewers
+        self.reuse = False                 # an unfinished earlier pass at this head: its good answers are used again
+        self.limit_until = None            # set while Claude's usage limit stops new agents (see wait_for_limit)
+        self.limit_account = None
+        self.limit_lock = threading.Lock()
+        self.limit_hits = {}               # step folder -> usage-limit hits in a row (reset by a call that got through)
+        self.limit_stuck = None            # (step folder, hits) once a stage hit the limit usagelimit.MAX_HITS times
+        rv.bind_activity(setup)            # model calls, commands and notes of this pass go to the run's activity.jsonl
+        activity.log(None, "event", f"review pass started ({'reparse of saved answers' if replay else 'live'}) for review "
+                     f"{setup.get('key')}", replay=replay, worktree=self.wt, base=self.base, head=self.head)
 
     def phase(self, words):
+        activity.log(None, "event", f"review phase: {words}")
         rv.set_phase(self.setup, words, "reviewing")
+        self.keep_env_up()
+
+    env_checked = 0.0
+
+    def keep_env_up(self):
+        """Before each stage: Docker, MySQL and the review's container up again if they died mid-review (at most once a
+        minute). A failure is said and logged but never stops the review: its agents read the code, not the container."""
+        if self.replay or time.time() - self.env_checked < 60:
+            return
+        self.env_checked = time.time()
+        try:
+            rv.heal_container(self.setup)
+        except Exception as e:
+            rv.say(f"note: could not start the review's container ({str(e)[:200]}); carrying on without it")
 
     def ask(self, stage, label, prompt, model=None, effort=None):
         """Call one agent for `stage`; records its cost under `label`. Returns the call result."""
@@ -215,13 +300,85 @@ class Run:
         return res
 
     def call_agent(self, prompt, model, effort, step_dir, cwd, budget, timeout):
-        """The model call, or on a reparse its saved answer. Safe to run in the reviewers' thread pool."""
+        """The model call, or on a reparse its saved answer. Safe to run in the reviewers' thread pool.
+        Continuing an unfinished pass at the same head commit, a step that already answered this same prompt is not
+        called again (its answer comes back with cost 0 and `reused`). On a usage limit: in the main thread it waits
+        (wait_for_limit) and calls again; in a pool thread it comes back at once with `limit` set, and no new agent
+        starts until the main thread has waited."""
         if self.replay:
             return replay_agent(step_dir, model)
-        return call_agent(prompt, model, effort, step_dir, cwd, budget, timeout)
+        if self.reuse:
+            got = saved_answer(step_dir, prompt, self.head)
+            if got:
+                return dict(got, cost=0.0, reused=True, reused_cost=float(got.get("cost") or 0.0))
+        main = threading.current_thread() is threading.main_thread()
+        while True:
+            if self.limit_until is not None:
+                if not main:   # another agent hit the limit: do not start this one now
+                    return {"text": "", "cost": 0.0, "error": True, "model": model, "seconds": 0, "limit": True,
+                            "reset": self.limit_until, "deferred": True}
+                self.wait_for_limit()
+            drop_answer(step_dir)
+            res = call_agent(prompt, model, effort, step_dir, cwd, budget, timeout)
+            if not res.get("limit"):
+                with self.limit_lock:
+                    self.limit_hits.pop(step_dir, None)   # the call got through: the next limit hit counts from 1
+                if not res.get("error"):
+                    keep_answer(step_dir, prompt, self.head, res)
+                return res
+            self.note_limit(res, step_dir)
+            if not main:
+                return res
+
+    def note_limit(self, res, step_dir):
+        """An agent hit Claude's usage limit: from now on no new agent starts until the wait is over. The wait is never
+        shorter than the backoff for this stage's hits in a row (60 s, 2, 5, then 10 minutes); the usagelimit.MAX_HITS-th
+        hit in a row marks the review as stuck, and wait_for_limit then stops it."""
+        import usagelimit
+        with self.limit_lock:
+            n = self.limit_hits.get(step_dir, 0) + 1
+            self.limit_hits[step_dir] = n
+            if usagelimit.too_many(n):
+                self.limit_stuck = self.limit_stuck or (step_dir, n)
+            until = usagelimit.wait_until(res.get("reset"), n)
+            if self.limit_until is None:
+                self.limit_account = usagelimit.account_id()
+            self.limit_until = until if self.limit_until is None else max(self.limit_until, until)
+            activity.log(None, "event", f"usage limit hit by the agent in {os.path.basename(step_dir)} ({n} in a row); "
+                         f"no new agent starts until {usagelimit.clock(self.limit_until)}")
+
+    def wait_for_limit(self):
+        """Main thread only: say what is happening, set the review's status to waiting for the usage limit, and wait
+        until the reset time or a change of Claude account (`workboy retry` stops this process and carries on in a
+        new one). Finished stage results stay; the agent that hit the limit runs again afterwards. Raises LimitStuck
+        when one stage has hit the limit too many times in a row."""
+        import usagelimit
+        until = self.limit_until
+        if until is None:
+            return
+        retry = f"workboy retry {self.setup['key']}"
+        if self.limit_stuck:
+            step_dir, n = self.limit_stuck
+            raise LimitStuck(usagelimit.stuck_words(
+                f"the agent in {activity.step_title(os.path.basename(step_dir.rstrip('/')))}", n, retry))
+        phase = self.setup.get("phase")
+        rv.say(usagelimit.waiting_words(until, retry))
+        self.setup["limit_until"] = until
+        rv.set_phase(self.setup, usagelimit.short_status(until), "reviewing")
+        why = usagelimit.wait(until, self.limit_account)
+        rv.say(f"carrying on with the review: {why}")
+        activity.log(None, "event", f"usage limit wait over: {why}")
+        with self.limit_lock:
+            self.limit_until = None
+            self.limit_account = None
+        self.setup["limit_until"] = None
+        rv.set_phase(self.setup, phase or "reviewing", "reviewing")
 
     def missing_note(self, label, res, step_dir):
-        """On a reparse, a step with no saved log: warned about, and the note for its cost-table row."""
+        """On a reparse, a step with no saved log: warned about, and the note for its cost-table row. Continuing an
+        unfinished pass, a step whose answer was used again: says so (its cost was counted by that pass)."""
+        if res.get("reused"):
+            return f"answer from the unfinished earlier pass used again (${res.get('reused_cost') or 0:.2f}, counted then)"
         if not res.get("missing"):
             return None
         self.warn(f"no saved answer for the {label} (no log in {os.path.relpath(step_dir, self.dir)}); it stays failed")
@@ -330,6 +487,15 @@ def spec_block(setup):
     pr = setup.get("pr") or {}
     out = [f"PR {pr.get('id')}: {pr.get('title', '')} ({pr.get('source_branch')} into {pr.get('target_branch')}, "
            f"by {pr.get('author')})"]
+    b = setup.get("branches") or {}
+    if b:
+        out.append(f"Under review: the branch {b['feature']} with the latest {b['main']} merged in; the change is what it "
+                   f"adds to {b['main']}."
+                   + (f" The PR is opened from {b['pivot']}, a throwaway merge branch that is not reviewed."
+                      if b.get("pivot") else ""))
+        if b.get("target") == b.get("main"):
+            out.append(f"This PR goes straight to production (it targets {b['main']}). Judge production safety too: "
+                       "migrations on live data, old rows, jobs already queued, config that must exist before the deploy.")
     if pr.get("description"):
         out.append("PR description:\n" + pr["description"][:4000])
     for w in setup.get("work_items") or []:
@@ -337,8 +503,25 @@ def spec_block(setup):
                    f"Description:\n{(w.get('description') or '')[:4000]}\n"
                    f"Acceptance criteria:\n{(w.get('acceptance_criteria') or '-')[:4000]}")
     if setup.get("spec"):
-        out.append("The owner's spec and what to look at:\n" + setup["spec"]["text"][:8000])
+        text = setup["spec"]["text"]
+        if len(text) > SPEC_CHARS:
+            path = os.path.join(rv.review_dir(setup["key"]), "spec.md")
+            text = (text[:SPEC_CHARS] + f"\n\n(The spec is cut here: it is {len(text)} characters and only the first "
+                    f"{SPEC_CHARS} are shown. Read the rest in {path} before you judge against it.)")
+        out.append("The owner's spec and what to look at:\n" + text)
     return "\n\n".join(out)
+
+
+def agreement_block(setup):
+    """What reviewers check besides correctness: code, docs or specs, and tests saying the same thing."""
+    if setup.get("spec"):
+        what = ("Check that the code, the changed docs and specs, and the new or updated tests all match the owner's spec "
+                "(above) and each other.")
+    else:
+        what = "Check that the code, the changed docs and specs, and the tests agree with each other in logic."
+    return ("Docs and specs this PR changes are under review too: never treat one as true just because it is committed. "
+            f"{what} A mismatch is a finding: say which side looks wrong and why. This comes on top of the normal "
+            "correctness review, not instead of it.")
 
 
 def entry_block(setup):
@@ -890,7 +1073,8 @@ def render_changes(setup, cmap):
     worktree = (setup.get("worktree") or {}).get("path")
     out = [f"# What changed: {pr.get('title', setup['key'])}", "",
            "> **Read this first**",
-           f"> PR {pr.get('id')}, `{pr.get('source_branch')}` into {pr.get('target_branch')}. {len(files)} files, "
+           f"> PR {pr.get('id')}, `{setup.get('feature_branch') or pr.get('source_branch')}` into {pr.get('target_branch')}. "
+           f"{len(files)} files, "
            f"+{added} -{deleted}, up to commit `{(setup['shas'].get('feature') or '')[:10]}`.",
            "> Order: routes table, schema, the flows (most important first), file by file, then QC checks written in screen names.",
            f"> Drafted by {by} from the diff. \"(corrected)\" means a reviewer or the deep check fixed the entry after reading the code.",
@@ -912,7 +1096,7 @@ def render_changes(setup, cmap):
     out += render_tests(cmap)
     if setup.get("auto_resolved"):
         out += ["## Lines written by the automatic conflict fix", "",
-                "The branch conflicted with the target; Haiku merged these lines, not the author:", ""]
+                "The branch conflicted with the main branch; Haiku merged these lines, not the author:", ""]
         for a in setup["auto_resolved"]:
             if a.get("method") == "ours (lock file)":
                 out.append(f"- `{a['file']}` taken from the review branch ({a['method']}), not merged")
@@ -1133,11 +1317,17 @@ def offload_sweep(run, brief, rule_files, diff):
     saved = offload_answer_path(run)
     if os.path.isfile(saved):
         os.remove(saved)
+    argv = ["offload", "ask", "--task", "review", "--claude", "haiku", brief, *rule_files, "-"]
+    t0 = time.time()
     try:
-        p = subprocess.run(["offload", "ask", "--task", "review", "--claude", "haiku", brief, *rule_files, "-"],
-                           cwd=run.wt, input=diff, text=True, capture_output=True, timeout=TIMEOUT["sweep"])
-    except (OSError, subprocess.TimeoutExpired):
+        p = subprocess.run(argv, cwd=run.wt, input=diff, text=True, capture_output=True, timeout=TIMEOUT["sweep"])
+    except (OSError, subprocess.TimeoutExpired) as e:
+        activity.log(None, "error", f"offload sweep did not finish: {e}")
         return None, None
+    activity.model_call(None, "sweep-offload", brief + "\n\n--- stdin (the diff) ---\n" + (diff or ""), p.stdout or "",
+                        model="offload (task review, Claude fallback haiku)", exit_code=p.returncode,
+                        seconds=round(time.time() - t0, 1), argv=argv, cwd=run.wt, stderr=p.stderr,
+                        rule_files=list(rule_files))
     if p.returncode != 0:
         if p.returncode != OFFLOAD_DECLINED:
             run.warn(f"offload failed (exit {p.returncode}); the sweep fell back to Haiku")
@@ -1349,7 +1539,7 @@ def review_slices(run, slices, changes_md, record, candidates):
         sweep_here = [c for c in candidates if c["file"] in sl["files"]]
         diffs, _ = diffs_block(run, [by[p] for p in sl["files"]], SLICE_DIFF_CHARS)
         prompt = prompt_text(
-            "reviewer", slice_name=sl["name"], base=run.base, head=run.head, method=method_block(s), spec=spec_block(s),
+            "reviewer", agreement=agreement_block(s), slice_name=sl["name"], base=run.base, head=run.head, method=method_block(s), spec=spec_block(s),
             changes=changes_md, files=files_block(run, sl),
             rules="\n".join(f"- `{r}`" for r in sl["rule_files"]) or "None picked.",
             earlier=earlier_on(record, set(sl["files"])),
@@ -1363,23 +1553,33 @@ def review_slices(run, slices, changes_md, record, candidates):
         return os.path.join(run.steps, rv.slugify("reviewer " + sl["name"]))
     run.phase("reviewing: " + ", ".join(names))
     results = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=parallel()) as pool:
-        futs = {pool.submit(run.call_agent, prompt, model, effort, step_dir(sl), run.wt, BUDGET["reviewer"],
-                            TIMEOUT["reviewer"]): (sl, model, effort)
-                for sl, prompt, model, effort in jobs}
-        for fut in concurrent.futures.as_completed(futs):
-            sl, model, effort = futs[fut]
-            try:
-                res = fut.result()
-            except Exception as e:   # one reviewer's crash must not lose the others' work
-                res = {"text": "", "cost": 0.0, "error": True, "model": model, "note": str(e)}
-            label = f"reviewer: {sl['name']}"
-            run.add_cost(label, res.get("model") or model, res.get("cost"), "failed" if res.get("error") else "done",
-                         run.missing_note(label, res, step_dir(sl)))
-            results[sl["name"]] = (sl, res, model, effort)
-            left = [n for n in names if n not in results]
-            if left:
-                run.phase("reviewing: " + ", ".join(left))
+    pending = jobs
+    while pending:
+        limited = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=parallel()) as pool:
+            futs = {pool.submit(run.call_agent, prompt, model, effort, step_dir(sl), run.wt, BUDGET["reviewer"],
+                                TIMEOUT["reviewer"]): (sl, prompt, model, effort)
+                    for sl, prompt, model, effort in pending}
+            for fut in concurrent.futures.as_completed(futs):
+                sl, prompt, model, effort = futs[fut]
+                try:
+                    res = fut.result()
+                except Exception as e:   # one reviewer's crash must not lose the others' work
+                    res = {"text": "", "cost": 0.0, "error": True, "model": model, "note": str(e)}
+                if res.get("limit"):     # Claude's usage limit: this reviewer runs again after the wait
+                    limited.append((sl, prompt, model, effort))
+                    continue
+                label = f"reviewer: {sl['name']}"
+                run.add_cost(label, res.get("model") or model, res.get("cost"), "failed" if res.get("error") else "done",
+                             run.missing_note(label, res, step_dir(sl)))
+                results[sl["name"]] = (sl, res, model, effort)
+                left = [n for n in names if n not in results]
+                if left:
+                    run.phase("reviewing: " + ", ".join(left))
+        if limited:
+            run.wait_for_limit()
+            run.phase("reviewing: " + ", ".join(sl["name"] for sl, _, _, _ in limited))
+        pending = limited
     out = []
     for name in names:
         sl, res, model, effort = results[name]
@@ -1498,7 +1698,7 @@ def deep_check(run, changes_md, findings, flags, high_risk=()):
         what = sorted({k for p in pl for k in p["kinds"]})
         run.phase("deep check on " + (", ".join(KIND_WORDS.get(k, k) for k in what) + " changes" if what else "the serious findings"))
         prompt = prompt_text(
-            "deep-check", base=run.base, head=run.head, method=method_block(run.setup, deep=True),
+            "deep-check", agreement=agreement_block(run.setup), base=run.base, head=run.head, method=method_block(run.setup, deep=True),
             spec=spec_block(run.setup), changes=changes_md,
             rules="\n".join(f"- `{r}`" for r in rules) or "None picked.",
             hunks="\n".join(f"- `{p['file']}:{p['start']}-{p['end']}` ({', '.join(p['kinds'])})" for p in pl) or "None.",
@@ -1582,7 +1782,7 @@ def split_deep(places, to_rule, flags):
 
 SETTLE_STATUSES = ("fixed", "not fixed", "partly fixed", "disputed")
 SETTLE_BATCH = 15               # threads per settle agent
-CODE_AROUND = 15                # lines each side of a thread's line, at the PR's latest commit
+CODE_AROUND = 15                # lines each side of a thread's line, in the reviewed code
 SINCE_DIFF_LINES = 200          # cap on the diff of a thread's file since it was posted
 FINDING_STATUS = {"fixed": "fixed", "not fixed": "open", "partly fixed": "open", "disputed": "disputed"}
 
@@ -1630,7 +1830,7 @@ def code_around(run, sha, path, line):
         return "(a comment on the whole PR, not on a file)"
     used, text = sha, git_out(run.wt, "show", f"{sha}:{path}")
     if not text:
-        return f"`{path}` is not in the PR's latest commit (deleted or renamed)."
+        return f"`{path}` is not in the reviewed code (deleted or renamed)."
     lines = text.splitlines()
     if isinstance(line, int) and line >= 1:
         first, last = max(1, line - CODE_AROUND), min(len(lines), line + CODE_AROUND)
@@ -1673,7 +1873,7 @@ def thread_block(run, ref, e, now):
     return "\n".join(out)
 
 
-def make_settlement(e, a, target, model, stage, sha=None):
+def make_settlement(e, a, target, model, stage, sha=None, judged_at=None):
     t, post = e["thread"], e["post"] or {}
     first = t["comments"][0]
     a = a if isinstance(a, dict) else {}
@@ -1687,7 +1887,8 @@ def make_settlement(e, a, target, model, stage, sha=None):
          "why_it_matters": norm(a.get("why_it_matters")), "author_point": norm(a.get("author_point")),
          "holds": a.get("holds") if isinstance(a.get("holds"), bool) else None, "answer": norm(a.get("answer")),
          "replies": max(0, len(t["comments"]) - 1), "folded": [], "raised_again": [],
-         "sha": sha or target.get("sha"),       # the commit it was judged at: post refuses it once the PR moves
+         "sha": sha or target.get("sha"),       # the PR's head when it was settled: post refuses it once the PR moves
+         "judged_at": judged_at,                # the reviewed commit the code was read at (feature with main merged in)
          "written_by": {"model": model, "stage": stage}}
     gaps = []
     if status == "unsettled":
@@ -1744,10 +1945,9 @@ def settle_threads(run, record):
     by_post = {str(p.get("thread")): p for p in posted.get("posts") or [] if str(p.get("pr")) == str(target["id"])}
     entries = [{"thread": t, "ours": rp.ours(target, t, posted)[0], "post": by_post.get(t["id"])} for t in open_]
     entries.sort(key=lambda e: not e["ours"])           # this tool's threads first: those are the ones it can answer
-    now = target["sha"] if have_commit(run.wt, target["sha"]) else run.head
-    if now != target["sha"]:
-        run.warn(f"the PR's latest commit {target['sha'][:10]} is not in the review worktree; earlier threads were "
-                 f"settled against the reviewed commit {run.head[:10]} (run `workboy review resume` to fetch it)")
+    # judged at the reviewed code (the feature branch with main merged in), where the author is reviewed; not at the
+    # PR's head, which may be a pivot branch: a fix missing from the pivot is caught by the pivot checks instead
+    now = run.head
     model, effort = model_for("settle")
     batches = [entries[i:i + SETTLE_BATCH] for i in range(0, len(entries), SETTLE_BATCH)]
     for bi, batch in enumerate(batches):
@@ -1765,7 +1965,8 @@ def settle_threads(run, record):
             run.unusable(label)
             run.warn(f"the {label} step gave no usable answer; {len(batch)} earlier thread(s) are not settled")
         for i, e in enumerate(batch):
-            out["settlements"].append(make_settlement(e, answers.get(i + 1), target, res.get("model") or model, label, now))
+            out["settlements"].append(make_settlement(e, answers.get(i + 1), target, res.get("model") or model, label,
+                                                      judged_at=now))
     for i, s in enumerate(out["settlements"], 1):
         s["id"] = f"T{i}"
     left = [s for s in out["settlements"] if s["status"] == "unsettled"]
@@ -2079,7 +2280,7 @@ def write_record(run, record, findings, outcome, review_name, settlements=(), da
     pr = s.get("pr") or {}
     head7 = (s["shas"].get("feature") or run.head)[:10]
     prs = [r for r in record["prs"] if str(r.get("pr")) != str(pr.get("id"))]
-    prs.append({"pr": str(pr.get("id")), "branches": f"{pr.get('source_branch')} into {pr.get('target_branch')}",
+    prs.append({"pr": str(pr.get("id")), "branches": f"{run.setup.get('feature_branch') or pr.get('source_branch')} into {pr.get('target_branch')}",
                 "status": pr.get("status") or "", "link": pr.get("url") or ""})
     rounds = record["rounds"] + [{"date": date or datetime.date.today().isoformat(), "reviewed through": f"`{head7}`",
                                   "outcome": f"{outcome} ({review_name})"}]
@@ -2223,7 +2424,7 @@ def settle_words(settlements):
 def render_settlements(settlements):
     import review_post as rp
     out = ["", "## Earlier comment threads", "",
-           "The PR's open comment threads, checked against the PR's latest commit before the new review. T1, T2 and so on "
+           "The PR's open comment threads, checked against the reviewed code (the feature branch with main merged in) before the new review. T1, T2 and so on "
            "name them in this file only. Threads this tool posted end with a Verdict line: approve one and `workboy "
            "review post` replies on the thread with the text shown (and marks it fixed when it is fixed). Threads other "
            "people posted are settled for the record only; this tool never replies to them or resolves them.", "",
@@ -2299,7 +2500,8 @@ def render_review(run, name, findings, ctx):
     failures = ctx.get("failures") or []
     out = [f"# Review of PR {pr.get('id')}: {pr.get('title', '')}", "",
            "> **Read this first.**",
-           f"> - **What was reviewed:** {pr.get('source_branch')} into {pr.get('target_branch')}, up to commit `{head}`, "
+           f"> - **What was reviewed:** {s.get('feature_branch') or pr.get('source_branch')} (PR into "
+           f"{pr.get('target_branch')}), up to commit `{head}`, "
            f"{len(s.get('changed_files') or [])} changed files. The map of what changed is in CHANGES.md.",
            f"> - **Result:** {result_words(findings, failures)}" + (f"; {len(serious)} of them Critical or Major." if serious else "."),
            f"> - **Who looked:** " + "; ".join(ctx["who"]) + ".",
@@ -2312,6 +2514,8 @@ def render_review(run, name, findings, ctx):
                    "posted to have `workboy review post` reply on it (and resolve it when fixed).")
     for w_ in warns:
         out.append(f"> - **Warning:** {w_}")
+    if s.get("branch_checks") is not None:
+        out += ["", "## Branch checks", ""] + branchcheck.markdown(s["branch_checks"]["flags"])
     if settlements:
         out += render_settlements(settlements)
     out += ["", "## Summary", ""]
@@ -2377,11 +2581,28 @@ def run_stages(setup, replay=False):
     setup["agent_stages"] = True
     run = Run(setup, replay)
     run.record_before = record_before
+    if not replay:
+        # a pass that did not finish (interrupted, failed, killed by `workboy retry`) at this same head commit and base:
+        # this pass carries it on, using again every answer it already got for the same prompt
+        prev = setup.get("pass") or {}
+        run.reuse = prev.get("head") == run.head and prev.get("base") == run.base and prev.get("finished") is False
+        if run.reuse:
+            rv.say("carrying on the unfinished review pass at the same commit: answers it already got are used again")
+        setup["pass"] = {"head": run.head, "base": run.base, "finished": False}
+        setup["limit_until"] = None
     try:
         return _run(run)
+    except LimitStuck as e:   # parked, not failed: `workboy retry` carries the unfinished pass on
+        setup["park_reason"] = str(e)[:700]
+        setup["limit_until"] = None
+        rv.set_phase(setup, "stopped by Claude's usage limit", "interrupted")
+        raise
     except Exception as e:
         setup["park_reason"] = f"the review stages stopped: {e}"[:500]
         rv.set_phase(setup, setup.get("phase") or "review", "failed")
+        raise
+    except BaseException as e:   # Ctrl-C or SIGTERM: recorded as interrupted, never left `reviewing`
+        rv.interrupted(setup, e)
         raise
 
 
@@ -2475,6 +2696,9 @@ def _run(run):
     s["review"] = {"file": name, "findings": len(merged), "date": date, "failures": list(run.failures),
                    "unread": [{"heading": h, "files": f} for h, f in run.unread]}
     s["park_reason"] = incomplete_words(run.failures)
+    if not run.replay:
+        # an incomplete pass stays unfinished, so the next `review run` or `workboy retry` calls only the failed steps again
+        s["pass"] = {"head": run.head, "base": run.base, "finished": not run.failures}
     rv.set_phase(s, "review written", "reviewed-incomplete" if run.failures else "reviewed")
     rv.say(f"review: {os.path.join(run.dir, name)} ({result_words(merged, run.failures)}; ${s.get('cost_usd', 0):.2f})")
     return 0
@@ -2512,15 +2736,33 @@ def pass_record(setup):
 
 
 def cmd_run(args, profile):
+    if not getattr(args, "reparse", False):
+        import heal   # the script repair first: Docker, run record, compose file, worktree, interrupted status
+        heal.review_before(args.key, getattr(args, "heal_ai", False), repo=getattr(args, "repo", None))
+        setup = rv.read_setup(args.key)
+        ok = setup is not None and (setup.get("status") in ("ready", "reviewed", "reviewed-incomplete") or (
+            setup.get("status") in ("failed", "interrupted") and setup.get("agent_stages")))
+        if not ok or not (setup.get("shas") or {}).get("head"):
+            rv.say(f"review {args.key} is not set up yet" + (f" ({setup.get('status')})" if setup else "")
+                   + "; finishing its setup first")
+            rc = rv.cmd_resume(argparse.Namespace(key=args.key, spec=None, on_conflict=None, target=None, pivot=None,
+                                                  main=None, repo=getattr(args, "repo", None), setup_only=True,
+                                                  heal_ai=False, feature=None, pr=None, healed=True), profile)
+            if rc:
+                return rc
     setup = rv.load_setup(args.key)
     if getattr(args, "reparse", False):
         if not (setup.get("shas") or {}).get("head") or not setup.get("review") \
                 or not os.path.isdir(os.path.join(rv.review_dir(args.key), "steps")):
             raise StageError(f"review {args.key} has no earlier pass to reparse; run `workboy review run {args.key}` first")
         return run_stages(setup, replay=True)
-    ok = setup.get("status") in ("ready", "reviewed", "reviewed-incomplete") or (setup.get("status") == "failed" and setup.get("agent_stages"))
+    ok = setup.get("status") in ("ready", "reviewed", "reviewed-incomplete") or (
+        setup.get("status") in ("failed", "interrupted") and setup.get("agent_stages"))
     if not ok or not (setup.get("shas") or {}).get("head"):
         raise StageError(f"review {args.key} is {setup.get('status')}; its setup must finish first "
                          f"(`workboy review resume {args.key}`)")
     rv.heal_container(setup)   # a stopped container breaks the stages
-    return run_stages(setup)
+    if not setup.get("spec") and rv.saved_spec(args.key):
+        setup["spec"] = rv.saved_spec(args.key)
+    rc = rv.refresh_for_run(setup)   # never review old code
+    return rc or run_stages(setup)

@@ -5,6 +5,12 @@ A run's real state stays in <repo>/.git/workboy/runs/<slug>/state.json. On every
 rename), and a failure here never reaches the run: `write` catches everything and logs one line.
 
 The data folder is `WORKBOY_DATA_DIR`, else ~/Projects/workboy/data (`data_dir`).
+
+States: running, waiting (for the owner), usage_limit (waiting for a Claude usage limit to reset), parked, failed,
+stopped, done, finished, and stopped_unexpectedly. The last one is never written: the process that drives a run (a
+build's loop, a review command) cannot write it when it dies, so `live` works it out when status.json is READ, from the
+`process` it names (pid, boot, command line). Every status that is not finished carries `retry_command`
+(`workboy retry <id>`), and `waiting_for` says in plain words what the run waits for.
 """
 
 import datetime
@@ -13,6 +19,7 @@ import os
 import sys
 import tempfile
 
+import activity
 import runsdoc
 
 DEFAULT_DATA_DIR = "~/Projects/workboy/data"
@@ -46,13 +53,14 @@ def iso(epoch):
 
 
 def state_of(st):
-    """The engine's status mapped to running, waiting, parked, failed, done or stopped."""
+    """The engine's status mapped to running, waiting, parked, failed, done, stopped or finished (cleaned up by
+    `workboy finish`)."""
     s = st.get("status")
     if s == "parked":
         return "failed" if st.get("park_kind") in FAILED_PARK_KINDS else "parked"
     if s == "paused":   # waiting for a usage limit to reset; it goes on by itself
-        return "running"
-    if s in ("running", "waiting", "done", "stopped"):
+        return "usage_limit"
+    if s in ("running", "waiting", "done", "stopped", "finished"):
         return s
     return str(s or "unknown")
 
@@ -73,6 +81,12 @@ def log_of(st):
         if p and os.path.isfile(p):
             return p
     return None
+
+
+def activity_of(st):
+    """The run's activity.jsonl (activity.py) when it has one, else None."""
+    p = os.path.join(activity.run_dir_of(st["common"], st["slug"]), activity.FILE)
+    return p if os.path.isfile(p) else None
 
 
 def stage_of(st):
@@ -100,6 +114,38 @@ def resume_command(st, slug, repo_path):
     return None
 
 
+def retry_command(st, slug, repo_path):
+    if "retry_command" in st:   # a review names its own
+        return st["retry_command"]
+    return f"workboy retry {slug} --repo {repo_path}"
+
+
+def waiting_words(st, slug, repo_path, question=None):
+    """What the run waits for, in plain words with the command to run (None when it waits for nothing)."""
+    import usagelimit
+    s, wf = st.get("status"), st.get("waiting_for") or {}
+    if s == "paused":
+        until = st.get("pause_until")
+        if not until:
+            return f"Claude's usage limit to reset; to go on now, run: {retry_command(st, slug, repo_path)}"
+        return usagelimit.waiting_words(until, retry_command(st, slug, repo_path))
+    if s == "waiting" and wf.get("kind") == "approve":
+        return f"your approval at a gate; when you are happy with the work so far, run: workboy run approve {slug} --repo {repo_path}"
+    if s == "waiting":
+        return f'your answer to its question ({question or "see the question file"}); run: workboy run answer {slug} "your answer" --repo {repo_path}'
+    return None
+
+
+def process_of(st):
+    """The process that drives the run, for `live`: a build's loop, or the review command."""
+    if st.get("process"):
+        return st["process"]
+    lp = st.get("loop") or {}
+    if lp.get("pid"):
+        return {"pid": lp["pid"], "boot": lp.get("boot"), "argv": ["_loop", st.get("slug")]}
+    return None
+
+
 def build(st, run_rec=None, updated=None):
     """status.json's content for a run state (and its run.json record when known)."""
     slug, rec = st["slug"], run_rec or {}
@@ -109,6 +155,8 @@ def build(st, run_rec=None, updated=None):
     if st.get("status") == "waiting":
         question = (runsdoc.question_text(wf, QUESTION_MAX) if wf.get("kind") == "answer" else "") or wf.get("text") or None
     vars_ = st.get("vars") or {}
+    state = state_of(st)
+    closed = rec.get("status") == "closed"
     return {
         "id": slug,
         "repo": os.path.basename(repo_path),
@@ -116,7 +164,7 @@ def build(st, run_rec=None, updated=None):
         "kind": st.get("kind") or "build",
         "title": vars_.get("ticket_slug") or slug,
         "stage": stage_of(st),
-        "state": state_of(st),
+        "state": state,
         "park_reason": st.get("park_reason") if st.get("status") == "parked" else None,
         "waiting_question": question,
         "started": iso(st.get("created")),
@@ -124,9 +172,74 @@ def build(st, run_rec=None, updated=None):
         "cost_usd": cost_of(st),
         "worktree": rec.get("path"),
         "log": log_of(st),
+        "activity": activity_of(st),
         "resume_command": resume_command(st, slug, repo_path),
-        "closed": rec.get("status") == "closed",
+        "retry_command": None if closed or state in ("done", "finished") else retry_command(st, slug, repo_path),
+        "waiting_for": waiting_words(st, slug, repo_path, question),
+        "pause_until": iso(st.get("pause_until")) if st.get("status") == "paused" else None,
+        "process": process_of(st) if state in ("running", "usage_limit") else None,
+        "closed": closed,
     }
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def process_alive(proc):
+    """True while the process named in status.json runs: same boot, live and not a zombie, and its command line holds
+    every word of `argv`. None when it cannot be told (no process named)."""
+    if not isinstance(proc, dict) or not isinstance(proc.get("pid"), int):
+        return None
+    pid = proc["pid"]
+    if proc.get("boot") and proc["boot"] != boot_id():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                return False
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+    except (OSError, IndexError):
+        return False
+    return all(w in argv for w in proc.get("argv") or [])
+
+
+def this_process():
+    """This process, as `process` for status.json (a review command writes its own status)."""
+    try:
+        with open(f"/proc/{os.getpid()}/cmdline", "rb") as f:
+            argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+    except OSError:
+        argv = []
+    return {"pid": os.getpid(), "boot": boot_id(), "argv": argv[1:4]}
+
+
+def live(status):
+    """status.json as read, with a dead driver shown: a running or usage-limit run whose process is gone becomes
+    `stopped_unexpectedly`, with `workboy retry` as what to do. Returns a new dict; never raises."""
+    try:
+        if status.get("state") not in ("running", "usage_limit") or process_alive(status.get("process")) is not False:
+            return status
+        out = dict(status)
+        out["state"] = "stopped_unexpectedly"
+        cmd = status.get("retry_command") or f"workboy retry {status.get('id')}"
+        out["waiting_for"] = (f"nothing: the process that drives it stopped unexpectedly (a crash, a kill or a restart). "
+                              f"Start it again with: {cmd}")
+        out["pause_until"] = None
+        return out
+    except Exception:
+        return status
 
 
 def write_atomic(path, data):

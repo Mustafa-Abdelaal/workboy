@@ -313,13 +313,65 @@ class Setup(ReviewRepo):
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.setup("feature-x")["key"], "feature-x")
 
-    def test_second_start_points_at_resume(self):
+    def test_second_start_carries_the_review_on(self):
         self.advance_main(shared="main two")
         self.feature_changes_shared("feature two")
         self.assertEqual(self.start("--on-conflict", "park")[0], 3)
+        cost = dict(self.setup(), cost_usd=1.25)
+        review.save_setup(cost)
         rc, out = self.start("--on-conflict", "park")
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 3, out)   # carried on: it parks on the same conflict again
+        self.assertIn("already exists; carrying it on", out)
+        self.assertEqual(self.setup()["cost_usd"], 1.25)
+
+    def test_fresh_start_keeps_the_old_setup_as_a_copy(self):
+        self.assertEqual(self.start("--setup-only")[0], 0)
+        rc, out = self.start("--setup-only", "--fresh")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("starting over", out)
+        folder = review.review_dir("777")
+        self.assertTrue([n for n in os.listdir(folder) if n.startswith("setup.json.bak-")])
+        self.assertEqual(self.setup()["status"], "ready")
+
+    def test_start_with_another_branch_or_pr_than_the_saved_review_stops(self):
+        # the key comes from the work item, so another branch of the same work item lands on the saved review
+        self.assertEqual(self.start("--setup-only")[0], 0)
+        s = self.setup()
+        s["feature_branch"] = "feature/old"
+        review.save_setup(s)
+        rc, out = self.start("--setup-only")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("the saved review 777 is for branch feature/old, but you typed branch feature/x", out)
+        self.assertIn("--fresh", out)
         self.assertIn("workboy review resume 777", out)
+        self.assertEqual(self.setup()["feature_branch"], "feature/old")   # nothing carried on
+        s = dict(self.setup(), feature_branch="feature/x")
+        s["pr"] = dict(s["pr"], id=999)
+        review.save_setup(s)
+        rc, out = self.start("--setup-only")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("is for PR 999", out)
+
+    def test_fresh_start_refuses_while_another_command_works_on_the_review(self):
+        import containers
+        self.assertEqual(self.start("--setup-only")[0], 0)
+        with mock.patch.object(containers, "review_alive", return_value=True):
+            rc, out = self.start("--setup-only", "--fresh")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("being worked on by another workboy command right now", out)
+        folder = review.review_dir("777")
+        self.assertFalse([n for n in os.listdir(folder) if n.startswith("setup.json.bak-")])   # nothing was started over
+
+    def test_run_on_an_unfinished_setup_finishes_it_first(self):
+        self.assertEqual(self.start("--setup-only")[0], 0)
+        s = self.setup()
+        s["status"] = "running"   # a start that was killed half way: no workboy command holds the review
+        review.save_setup(s)
+        rc, out = self.wb("review", "run", "777", "--repo", self.repo)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("marked it as interrupted", out)
+        self.assertIn("finishing its setup first", out)
+        self.assertEqual(self.setup()["status"], "ready")
 
 
 class Conflicts(ReviewRepo):
@@ -645,25 +697,30 @@ class ResumeHeals(ReviewRepo):
         self.assertIn("removed the old, clean worktree", out)
         self.assertTrue(os.path.isfile(review.fm.run_json_path(s["repo"]["common"], s["worktree"]["run_slug"])))
 
-    def test_missing_run_record_with_dirty_worktree_refuses(self):
+    def test_missing_run_record_with_dirty_worktree_stashes_the_edit(self):
         s = self.started()
         os.remove(review.fm.run_json_path(s["repo"]["common"], s["worktree"]["run_slug"]))
         write(os.path.join(s["worktree"]["path"], "feat.txt"), "my edit\n")
         rc, out = self.resume()
-        self.assertEqual(rc, 1)
-        self.assertIn("uncommitted changes", out)
-        with open(os.path.join(s["worktree"]["path"], "feat.txt")) as f:
-            self.assertEqual(f.read(), "my edit\n")
+        self.assertEqual(rc, 0, out)
+        sha = re.search(r"stash apply ([0-9a-f]{40})", out).group(1)
+        self.assertEqual(self.g("stash", "list"), "")   # the stash list the main checkout shares is never used
+        self.assertIn(sha, self.g("for-each-ref", "refs/workboy/stash/"))
+        self.assertIn("my edit", self.g("stash", "show", "-p", sha))   # nothing lost: the edit sits in that commit
 
-    def test_dirty_worktree_with_a_run_record_still_refuses(self):
+    def test_dirty_worktree_with_a_run_record_stashes_the_edit(self):
         s = self.started()
         write(os.path.join(s["worktree"]["path"], "feat.txt"), "my edit\n")
         self.advance_main()
         s["status"] = "parked"
         review.save_setup(s)
         rc, out = self.resume()
-        self.assertEqual(rc, 1)
-        self.assertIn("uncommitted changes; clean it before resuming", out)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.g("stash", "list"), "")
+        sha = re.search(r"stash apply ([0-9a-f]{40})", out).group(1)
+        git("stash", "apply", "-q", sha, cwd=s["worktree"]["path"])   # the command the message names
+        with open(os.path.join(s["worktree"]["path"], "feat.txt")) as f:
+            self.assertEqual(f.read(), "my edit\n")
 
     def test_spec_on_resume_replaces_the_stored_one(self):
         self.started("--spec", "the old story")

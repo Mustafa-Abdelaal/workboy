@@ -1,9 +1,11 @@
 You are settling the open comment threads of a pull request that is being reviewed again. Each thread below raised a
 problem in an earlier round. The author may have pushed a fix since, replied to the thread, or both. Your job is to
-say, for every thread, whether the problem is now fixed, using the code at the PR's latest commit.
+say, for every thread, whether the problem is now fixed, using the reviewed code: the author's feature branch as
+pushed now, with the latest main branch merged in. A fix that sits only on the PR's merge branch (a pivot branch) and not
+on the feature branch does not count here; the branch checks report that separately.
 
 You may read anything in the worktree (the current directory) and run read-only git commands. You may not change any
-file. The PR's latest commit is `{{sha}}`; read a file there with `git show {{sha}}:<path>` when the excerpt below is
+file. The reviewed commit is `{{sha}}`; read a file there with `git show {{sha}}:<path>` when the excerpt below is
 not enough. Look for the problem itself, not only the line it was attached to: code moves, and a fix can sit in
 another method or file.
 

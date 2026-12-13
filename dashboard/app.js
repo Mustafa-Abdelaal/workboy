@@ -21,7 +21,7 @@ const REVIEW_RE = /^reviews\/([A-Za-z0-9][A-Za-z0-9._-]*)\/(REVIEW-\d{4}-\d{2}-\
 const LABEL_RE = /^\W*([FT]\d+)\b/i;
 
 const S = { mode: "files", file: null, files: [], open: new Set([""]), runs: [], run: null, tail: null, logSize: 0,
-            drafts: {}, rawView: false, filter: "", tocObs: null, loaded: null, edit: null, tl: null };
+            feature: null, drafts: {}, rawView: false, filter: "", tocObs: null, loaded: null, edit: null, tl: null };
 
 // ---------------------------------------------------------------- small helpers
 
@@ -521,7 +521,8 @@ function buildToc(box) {
 // ---------------------------------------------------------------- navigation
 
 function go(mode, arg) {
-  location.hash = mode === "file" ? "file=" + encodeURIComponent(arg) : mode === "run" ? "run=" + encodeURIComponent(arg) : mode;
+  location.hash = mode === "file" ? "file=" + encodeURIComponent(arg) : mode === "run" ? "run=" + encodeURIComponent(arg)
+    : mode === "backlog" ? "backlog=" + encodeURIComponent(arg) : mode;
 }
 
 function route() {
@@ -536,10 +537,14 @@ function route() {
   if (h.startsWith("file=")) { S.mode = "files"; S.file = decode(h.slice(5)); S.rawView = false; }
   else if (h.startsWith("run=")) { S.mode = "runs"; S.run = decode(h.slice(4)); }
   else if (h === "runs") { S.mode = "runs"; S.run = null; }
+  else if (h === "backlogs") { S.mode = "backlogs"; S.feature = null; }
+  else if (h.startsWith("backlog=")) { S.mode = "backlogs"; S.feature = decode(h.slice(8)); }
   else S.mode = "files";
   document.getElementById("tab-files").classList.toggle("on", S.mode === "files");
   document.getElementById("tab-runs").classList.toggle("on", S.mode === "runs");
+  document.getElementById("tab-backlogs").classList.toggle("on", S.mode === "backlogs");
   document.getElementById("side").classList.toggle("hidden", S.mode !== "files");
+  if (S.mode === "backlogs") { stopTail(); S.tl = null; if (S.tocObs) { S.tocObs.disconnect(); S.tocObs = null; } showBacklogs(); return; }
   if (S.mode === "files") { stopTail(); S.tl = null; if (S.file) for (const d of dirsOf(S.file)) S.open.add(d); drawTree(); showFile(); }
   else { if (S.tocObs) { S.tocObs.disconnect(); S.tocObs = null; } showRuns(); }
 }
@@ -809,11 +814,32 @@ const VERDICT_TONE = { approve: "green", reject: "red", pending: "gray", missing
 
 function verdictPill(v) { return pill(VERDICT_WORDS[v] || v, VERDICT_TONE[v] || "gray", "dot"); }
 
+function branchChecksBox(flags) {   // the review's static branch checks (setup.json), in plain words
+  const box = el("div", { class: "note branch-checks" }, el("strong", {}, "Branch checks"));
+  if (!flags || !flags.length) { box.append(el("p", { class: "meta" }, "Nothing to flag.")); return box; }
+  const ul = el("ul", {});
+  for (const f of flags) ul.append(el("li", { class: f.level === "warn" ? "t-amber" : null },
+    f.level === "warn" ? el("strong", {}, "Check this: ") : null, f.text,
+    (f.details || []).length ? el("ul", {}, f.details.map((d) => el("li", {}, d))) : null));
+  box.append(ul);
+  return box;
+}
+
 async function reviewPanel(key, name, body) {
   let info;
   try { info = await getJSON("/api/review?" + q({ key, name })); }
   catch (e) { return el("div", { class: "panel err" }, `Verdict buttons unavailable: ${e.message}`); }
   const labels = new Map(info.labels.map((l) => [l.label, l]));
+  if (info.branch_checks && !/Branch checks/.test(body.textContent)) body.prepend(branchChecksBox(info.branch_checks));
+  if (info.can_retry) {
+    const rmsg = el("span", { class: "msg", role: "status" });
+    body.prepend(el("div", { class: "actions" }, el("button", { class: "btn", type: "button", onclick: async () => {
+      if (!confirm(`Retry review ${key}? This repairs it and carries on from the first unfinished stage, the same as workboy retry in a terminal.`)) return;
+      rmsg.textContent = "retrying…"; rmsg.className = "msg busy";
+      try { rmsg.textContent = (await post("/api/review/retry", { key })).text.trim(); rmsg.className = "msg"; }
+      catch (e) { rmsg.textContent = e.message; rmsg.className = "msg err"; }
+    } }, "Retry this review"), rmsg));
+  }
   for (const h of body.querySelectorAll("h2, h3, h4")) {
     const m = h.textContent.match(LABEL_RE);
     if (m && labels.has(m[1].toUpperCase())) h.after(verdictBox(key, name, labels.get(m[1].toUpperCase())));
@@ -890,7 +916,7 @@ function verdictBox(key, name, l) {
 // ---------------------------------------------------------------- runs
 
 const STATE_TONE = { running: "blue", waiting: "amber", parked: "amber", failed: "red", done: "green", stopped: "gray",
-                     unknown: "gray" };
+                     finished: "gray", unknown: "gray", usage_limit: "amber", stopped_unexpectedly: "red" };
 
 function statePill(r) {
   if (r.error) return pill("unreadable", "red", "dot");
@@ -944,6 +970,84 @@ async function showRuns() {
   if (run) startTail(run);
 }
 
+// ---- feature backlogs: the todos and findings dropped while working on a feature (data/plans/<repo>/<feature>/BACKLOG.md)
+
+async function showBacklogs() {
+  const want = S.feature;
+  const view = document.getElementById("view");
+  let list = [], info = null, err = null;
+  try {
+    list = await getJSON("/api/backlogs");
+    if (want) { const [repo, feature] = want.split("/"); info = await getJSON("/api/backlog?" + q({ repo, feature })); }
+  } catch (e) { err = e.message; }
+  if (S.mode !== "backlogs" || S.feature !== want) return;
+  const keep = view.scrollTop;
+  const page = el("div", { class: "page" });
+  const total = list.reduce((a, f) => a + f.open, 0);
+  const parts = [bar(el("div", { class: "crumbs" }, icon("list"),
+                       want ? el("a", { href: "#backlogs" }, "Backlogs") : el("span", { class: "here" }, "Backlogs"),
+                       want ? el("span", { class: "here" }, want) : null),
+                     el("div", { class: "bar-right" }, el("span", { class: "meta" }, `${list.length} features · ${total} open items`)))];
+  if (err) page.append(el("p", { class: "err" }, err));
+  if (info) page.append(backlogDetail(info));
+  const rows = list.map((f) => el("tr", { class: f.repo + "/" + f.feature === want ? "on" : null, tabindex: "0",
+                                          onclick: () => go("backlog", f.repo + "/" + f.feature),
+                                          onkeydown: (ev) => { if (ev.key === "Enter") go("backlog", f.repo + "/" + f.feature); } },
+    el("td", {}, el("div", { class: "run-title" }, f.feature), el("div", { class: "run-sub" }, f.repo)),
+    el("td", { class: "c-num" }, f.open ? pill(String(f.open), "amber") : "0"),
+    el("td", { class: "c-num" }, String(f.done)),
+    el("td", { class: "c-num" }, String(f.moved))));
+  page.append(list.length
+    ? el("div", { class: "tbl runs-tbl" }, el("table", { class: "runs" },
+        el("thead", {}, el("tr", {}, ["Feature", "Open", "Done", "Moved"].map((h) => el("th", { class: h === "Feature" ? null : "c-num" }, h)))),
+        el("tbody", {}, rows)))
+    : el("div", { class: "empty" }, icon("list", "big"), el("h1", {}, "No features yet"),
+         el("p", {}, "A feature is a folder data/plans/<repo>/<feature>/. Its backlog is the BACKLOG.md inside.")));
+  view.replaceChildren(...parts, page);
+  view.scrollTop = keep;
+}
+
+function backlogDetail(info) {
+  const box = el("div", { class: "backlog" });
+  const msg = el("span", { class: "msg" });
+  const say = (t, cls) => { msg.textContent = t; msg.className = "msg" + (cls ? " " + cls : ""); };
+  const redraw = (next) => { S.feature = info.repo + "/" + info.feature; showBacklogs(); };
+  const call = async (what, body) => {
+    say("working…", "busy");
+    try { return await post("/api/backlog/" + what, Object.assign({ repo: info.repo, feature: info.feature }, body)); }
+    catch (e) { say(e.message, "err"); return null; }
+  };
+  const open = info.items.filter((i) => i.state === "open");
+  const rows = info.items.map((i) => el("li", { class: "bl-item " + i.state },
+    i.state === "open"
+      ? el("button", { class: "btn small", type: "button", title: "mark done",
+                       onclick: async () => { if (await call("done", { id: i.id })) redraw(); } }, icon("check"), "Done")
+      : pill(i.state === "moved" ? "moved" : "done", i.state === "moved" ? "gray" : "green"),
+    el("span", { class: "bl-text" }, i.text),
+    i.size ? pill(i.size, "blue") : null,
+    i.source ? el("span", { class: "meta" }, "from " + i.source) : null));
+  const text = el("input", { type: "text", placeholder: "A todo or finding for later", "aria-label": "new item", class: "bl-new" });
+  const size = el("select", { "aria-label": "size" }, el("option", { value: "" }, "size?"),
+                  ...["S", "M", "L", "XL"].map((s) => el("option", { value: s }, s)));
+  const add = async () => {
+    if (!text.value.trim()) return;
+    if (await call("add", { text: text.value, size: size.value || null })) redraw();
+  };
+  text.addEventListener("keydown", (ev) => { if (ev.key === "Enter") add(); });
+  const move = el("button", { class: "btn primary", type: "button", disabled: open.length ? null : "disabled",
+    onclick: async () => {
+      if (!confirm(`Move ${open.length} open item(s) to the main backlog?`)) return;
+      const r = await call("transfer", {});
+      if (r) { redraw(); }
+    } }, "Transfer to main backlog");
+  box.append(el("h2", {}, `${info.repo} / ${info.feature}`),
+    el("div", { class: "bl-add" }, text, size, el("button", { class: "btn", type: "button", onclick: add }, "Add")),
+    info.items.length ? el("ul", { class: "bl-list" }, rows) : el("p", { class: "meta" }, "Nothing here yet."),
+    el("div", { class: "bl-foot" }, move, msg,
+       el("a", { class: "meta", href: "#file=" + encodeURIComponent(info.path) }, "open the file")));
+  return box;
+}
+
 // ---- run overview: the pipeline strip, times, spend, the question
 
 function dur(s) {
@@ -977,6 +1081,7 @@ function stageStrip(ov) {
 function runDetail(r, ov) {
   const msg = el("span", { class: "msg", role: "status" });
   const act = async (action, extra) => {
+    if (action === "retry" && !confirm(`Retry ${r.id}? This repairs its files and starts it again, the same as running workboy retry in a terminal.`)) return;
     if (action === "stop" && !confirm(`Stop run ${r.id}? The running step may finish first.`)) return;
     msg.textContent = `${action}…`; msg.className = "msg busy";
     try {
@@ -1025,11 +1130,19 @@ function runDetail(r, ov) {
   if (question) box.append(el("div", { class: "note t-amber" },
     el("strong", {}, ov.waiting_kind === "approve" ? "Waiting for your approval" : "The run asks"),
     el("p", { class: "question" }, question)));
+  if (r.state === "usage_limit" || r.state === "stopped_unexpectedly") {
+    const words = r.waiting_for || (r.state === "stopped_unexpectedly" ? "Stopped unexpectedly: the process that drives this run is gone." : "");
+    if (words) box.append(el("div", { class: "note " + (r.state === "usage_limit" ? "t-amber" : "t-red") }, el("strong", {}, words)));
+  }
+  if (ov.branch_checks) box.append(branchChecksBox(ov.branch_checks));
+  if (r.retry_command && r.can_retry) box.append(el("p", { class: "cli" }, el("span", { class: "meta" }, "Stuck? From the terminal"), el("code", {}, r.retry_command)));
   if (r.resume_command) box.append(el("p", { class: "cli" }, el("span", { class: "meta" }, "From the terminal"), el("code", {}, r.resume_command)));
   const buttons = el("div", { class: "actions" });
   for (const a of r.actions.filter((a) => a !== "answer"))
     buttons.append(el("button", { class: "btn " + (a === "stop" ? "danger" : "primary"), type: "button", onclick: () => act(a) },
                       a.charAt(0).toUpperCase() + a.slice(1)));
+  if (r.can_retry) buttons.append(el("button", { class: "btn", type: "button", title: "workboy retry: repairs the run's files first, then gets it going again",
+                                                 onclick: () => act("retry") }, "Retry"));
   if (r.actions.includes("answer")) {
     const key = "answer:" + r.folder;
     const ta = el("textarea", { placeholder: "Your answer to the question above" });
@@ -1038,10 +1151,62 @@ function runDetail(r, ov) {
     box.append(ta);
     buttons.append(el("button", { class: "btn primary", type: "button", onclick: () => act("answer", { text: ta.value }) }, icon("send"), "Send answer"));
   }
-  if (!r.actions.length && r.kind === "review") buttons.append(el("p", { class: "msg" }, "A review run is driven by `workboy review`; its page is under reviews/ in Files."));
+  if (!r.actions.length && r.kind === "review") buttons.append(el("p", { class: "msg" }, "A review is driven by `workboy review`; its page is under reviews/ in Files."));
   buttons.append(msg);
-  box.append(buttons, logBox(r));
+  box.append(buttons);
+  const done = (S.finished || {})[r.folder];
+  if (done) box.append(el("div", { class: "note" }, el("strong", {}, "Finished. "), el("pre", { class: "finish-out" }, done)));
+  if (r.can_finish) box.append(finishBox(r));
+  box.append(logBox(r));
   tickClocks();
+  return box;
+}
+
+// Finish: shows what `workboy finish` would remove (the same code as the CLI, as a dry run), asks, then does it.
+// Never forced from the page: a run with uncommitted changes or unpushed commits is finished from the terminal.
+function finishBox(r) {
+  const msg = el("span", { class: "msg", role: "status" });
+  const area = el("div", { class: "finish-plan" });
+  const box = el("div", { class: "finish" }, area);
+  const cli = `workboy finish ${r.id} --repo ${r.repo_path}`;
+  const showPlan = async (deleteBranch) => {
+    msg.textContent = "checking what finishing removes…"; msg.className = "msg busy";
+    let plan;
+    try { plan = await post("/api/run/finish/plan", { run: r.folder, delete_branch: deleteBranch }); }
+    catch (e) { msg.textContent = e.message; msg.className = "msg err"; area.replaceChildren(start, msg); return; }
+    msg.textContent = ""; msg.className = "msg";
+    const parts = [el("h3", {}, "Finishing this run removes")];
+    parts.push(el("ul", {}, plan.removes.map((line) => el("li", {}, line))));
+    if (plan.feature_note && !plan.feature_open) parts.push(el("p", { class: "meta" }, "Feature backlog: " + plan.feature_note));
+    if (plan.blocked) {
+      parts.push(el("div", { class: "note t-amber" }, el("strong", {}, "Not finishing yet:"),
+        el("ul", {}, plan.blockers.map((b) => el("li", {}, b.text))),
+        plan.dirty && plan.dirty.length ? el("pre", { class: "finish-out" }, plan.dirty.join("\n")) : null,
+        plan.running ? null : el("p", {}, "To go ahead anyway, run it from the terminal: ", el("code", {}, cli + " --force"))));
+      parts.push(el("div", { class: "actions" }, el("button", { class: "btn", type: "button", onclick: () => area.replaceChildren(start, msg) }, "Close"), msg));
+      area.replaceChildren(...parts);
+      return;
+    }
+    const cb = el("input", { type: "checkbox", id: "finish-del-" + r.folder, checked: deleteBranch || null });
+    cb.addEventListener("change", () => showPlan(cb.checked));
+    if (plan.branch) parts.push(el("label", { class: "check", for: cb.id }, cb, ` Also delete the local branch ${plan.branch}`));
+    const go = el("button", { class: "btn danger", type: "button", onclick: async () => {
+      if (!confirm(`Finish run ${r.id}? Its containers, volumes, databases, worktree and run folder are removed for good.`)) return;
+      go.disabled = true; msg.textContent = "finishing…"; msg.className = "msg busy";
+      try {
+        const res = await post("/api/run/finish", { run: r.folder, delete_branch: cb.checked });
+        (S.finished = S.finished || {})[r.folder] = res.text.trim();
+        msg.textContent = res.text.trim(); msg.className = "msg";
+        if (S.mode === "runs") showRuns();
+      } catch (e) { go.disabled = false; msg.textContent = e.message; msg.className = "msg err"; }
+    } }, "Finish now");
+    parts.push(el("div", { class: "actions" }, go,
+      el("button", { class: "btn", type: "button", onclick: () => area.replaceChildren(start, msg) }, "Cancel"), msg));
+    area.replaceChildren(...parts);
+  };
+  const start = el("button", { class: "btn", type: "button", onclick: () => showPlan(false),
+                               title: "Remove the run's containers, databases, worktree and run folder; keep its logs" }, "Finish…");
+  area.append(start, msg);
   return box;
 }
 
@@ -1073,44 +1238,224 @@ function logBox(r) {
   if (S.tl && S.tl.folder === r.folder && S.tl.box) {   // the same run: keep the timeline already on screen
     S.tl.live.className = "term-live" + (r.state === "running" ? " on" : "");
     S.tl.live.textContent = r.state === "running" ? "live" : "";
+    S.tl.state = r.state;
+    if (S.tl.activity && S.tl.data) { S.tl.sum.replaceChildren(summaryCard(S.tl, S.tl.data)); refreshActivity(r.folder, false); }
     if (S.pendingQuiet && !S.tl.quiet) S.tl.quiet = S.pendingQuiet;
     return S.tl.box;
   }
   stopTail();
-  const tl = { folder: r.folder, raw: store("wb-rawlog") === "1", offset: null, tools: new Map(), follow: true,
+  const tl = { folder: r.folder, raw: store("wb-rawlog") === "1", state: r.state,
+               activity: r.has_activity && (store("wb-actlog") !== "0" || !r.log), opened: new Set(), cache: new Map(), size: null, data: null,
+               offset: null, tools: new Map(), follow: true,
                busy: false, again: false, quiet: S.pendingQuiet, rows: 0 };
   S.pendingQuiet = null;
   tl.list = el("div", { class: "timeline", tabindex: "0" });
   tl.pre = el("pre", { class: "log", hidden: true });
   tl.jump = el("button", { class: "jump", type: "button", hidden: true, onclick: () => {
-    tl.follow = true; tl.jump.hidden = true; const s = tl.raw ? tl.pre : tl.list; s.scrollTop = s.scrollHeight; } }, "↓ Jump to latest");
+    tl.follow = true; tl.jump.hidden = true; const s = scroller(tl); s.scrollTop = s.scrollHeight; } }, "↓ Jump to latest");
   const onScroll = (ev) => {
     const s = ev.currentTarget;
     tl.follow = s.scrollTop + s.clientHeight >= s.scrollHeight - 30;
     tl.jump.hidden = tl.follow;
   };
+  tl.actList = el("div", { class: "timeline", tabindex: "0" });
+  tl.sum = el("div", { class: "sum" });
+  tl.act = el("div", { class: "activity", hidden: true }, tl.sum, tl.actList);
+  tl.actList.addEventListener("scroll", onScroll, { passive: true });
   tl.list.addEventListener("scroll", onScroll, { passive: true });
   tl.pre.addEventListener("scroll", onScroll, { passive: true });
   tl.live = el("span", { class: "term-live" + (r.state === "running" ? " on" : "") }, r.state === "running" ? "live" : "");
   tl.toggle = el("button", { class: "btn small", type: "button", onclick: () => {
+    tl.activity = false; store("wb-actlog", "0");
     tl.raw = !tl.raw; store("wb-rawlog", tl.raw ? "1" : "0"); setLogMode(tl); refreshLog(tl.folder, true);
+  } });
+  tl.actBtn = el("button", { class: "btn small", type: "button", onclick: () => {
+    tl.activity = !tl.activity; store("wb-actlog", tl.activity ? "1" : "0"); setLogMode(tl);
+    if (tl.activity) refreshActivity(tl.folder, true); else refreshLog(tl.folder, true);
   } });
   tl.title = el("span", {});
   tl.box = el("div", { class: "term" },
-    el("div", { class: "term-bar" }, icon("terminal"), tl.title, tl.live, tl.toggle),
-    el("div", { class: "timeline-wrap" }, tl.list, tl.pre, tl.jump));
+    el("div", { class: "term-bar" }, icon("terminal"), tl.title, tl.live, tl.actBtn, tl.toggle),
+    el("div", { class: "timeline-wrap" }, tl.list, tl.pre, tl.act, tl.jump));
   if (!r.log) tl.list.append(el("div", { class: "tl-note" }, "no log yet"));
+  tl.hasActivity = !!r.has_activity;
+  tl.actBtn.hidden = !tl.hasActivity;
   S.tl = tl;
   setLogMode(tl);
+  if (tl.activity) refreshActivity(r.folder, true);
   return tl.box;
 }
 
+function scroller(tl) { return tl.activity ? tl.actList : tl.raw ? tl.pre : tl.list; }
+
 function setLogMode(tl) {
-  tl.list.hidden = tl.raw; tl.pre.hidden = !tl.raw;
-  tl.title.textContent = tl.raw ? "Raw log of the current stage" : "What the current stage is doing";
+  tl.list.hidden = tl.raw || tl.activity; tl.pre.hidden = !tl.raw || tl.activity; tl.act.hidden = !tl.activity;
+  tl.title.textContent = tl.activity ? "The run, step by step"
+                       : tl.raw ? "Raw log of the current stage" : "What the current stage is doing";
   tl.toggle.replaceChildren(icon(tl.raw ? "list" : "code"), tl.raw ? "Timeline" : "Raw log");
+  tl.actBtn.replaceChildren(icon("list"), tl.activity ? "Stage log" : "Activity");
   tl.offset = null;
 }
+
+const ACT_ICON = { event: "●", note: "ℹ️", cmd: "▶", tool: "🔧", git: "⎇", db: "🗄", container: "🐳", worktree: "🌳", stage: "🏁",
+                   model: "🤖", step: "·", cleanup: "🧹", error: "⚠️", raw: "{}" };
+
+// ---- the activity view: the run as steps. A summary on top (built by the script from step_start/step_end rows), then the
+// timeline where every agent session is one collapsed step; its prompt, output and commands open on their own.
+// A refresh rebuilds the list, so what the owner opened (tl.opened) is opened again and the scroll position is put back.
+
+const STEP_ICON = { done: "✓", failed: "✕", running: "●" };
+const LIVE_STATES = new Set(["running", "waiting", "usage_limit"]);
+
+function money(c) { return c == null ? "" : "$" + Number(c).toFixed(2); }
+function stepTone(s) { return s.failed ? "failed" : s.running ? "running" : /usage limit/.test(s.status || "") ? "limit" : "done"; }
+
+function lazyText(tl, key, fetcher) {   // the text of one big file, fetched when its details are opened, kept for the next refresh
+  const pre = el("pre", {}, tl.cache.has(key) ? tl.cache.get(key) : "loading…");
+  if (!tl.cache.has(key)) fetcher().then((t) => { tl.cache.set(key, t || "(empty)"); pre.textContent = tl.cache.get(key); },
+                                         (e) => { pre.textContent = e.message; });
+  return pre;
+}
+
+// One collapsible block. `key` names it for the open/closed memory; `body()` builds the content only while it is open.
+function fold(tl, key, summary, body, cls) {
+  const d = el("details", { class: cls || null }, el("summary", {}, summary));
+  const fill = () => { if (!d.querySelector(":scope > .fold-body")) d.append(el("div", { class: "fold-body" }, body())); };
+  if (tl.opened.has(key)) { d.open = true; fill(); }
+  d.addEventListener("toggle", () => {
+    if (d.open) { tl.opened.add(key); fill(); } else tl.opened.delete(key);
+  });
+  return d;
+}
+
+function rowLine(tl, o) {
+  const bad = o.kind === "error" || o.error === true || (o.exit_code != null && o.exit_code !== 0 && o.kind !== "model");
+  const line = el("div", { class: `ev k-act-${o.kind}${bad ? " err" : ""}` },
+    el("span", { class: "tm", title: o.ts ? when(o.ts) : "" }, clock(o.ts)),
+    el("span", { class: "ki", title: o.kind }, ACT_ICON[o.kind] || "·"),
+    el("span", { class: "tx" }, inlineCode(o.text || "")));
+  if (o.more) line.append(fold(tl, "r:" + o.at, "details", () => [fullRow(tl, o)]));
+  return line;
+}
+
+function fullRow(tl, o) {   // the whole row (command output, the agent's text), fetched by its place in the file
+  return lazyText(tl, "row:" + o.at, async () => {
+    const r = (await getJSON("/api/activity/row?" + q({ run: tl.folder, at: o.at }))).row;
+    const out = [r.stdout_tail, r.stderr_tail].filter(Boolean).join("\n");
+    const facts = Object.keys(r).filter((k) => !["ts", "kind", "text", "stdout_tail", "stderr_tail", "call_dir"].includes(k) && r[k] != null && r[k] !== "")
+      .map((k) => `${k}: ${typeof r[k] === "string" ? r[k] : JSON.stringify(r[k])}`).join("\n");
+    return facts + (out ? "\n\n" + out : "");
+  });
+}
+
+function cmdsFold(tl, it) {
+  const first = it.rows[0].at;
+  const sum = [el("span", { class: "n" }, `${it.count} command${it.count === 1 ? "" : "s"}`),
+               it.failed ? el("span", { class: "bad" }, `${it.failed} failed`) : null];
+  return fold(tl, "c:" + first, sum, () => it.rows.map((r) => rowLine(tl, r)), "cmds" + (it.failed ? " has-bad" : ""));
+}
+
+function itemNode(tl, it) {
+  if (it.type === "cmds") return it.count === 1 && !it.failed ? rowLine(tl, it.rows[0]) : cmdsFold(tl, it);
+  if (it.type === "row") return rowLine(tl, it.row);
+  return stepNode(tl, it);
+}
+
+function callParts(tl, s, c) {   // one model call of a step: its prompt, its output and the streamed events, each its own fold
+  const base = c.call.split("/").pop();
+  const part = (w, label) => fold(tl, `p:${s.id}:${base}:${w}`, label, () => [lazyText(tl, `call:${base}:${w}`,
+    async () => (await getJSON("/api/activity/call?" + q({ run: tl.folder, call: base, file: w }))).text)], "part");
+  const bits = [c.model, c.effort ? "effort " + c.effort : null, money(c.cost), c.seconds != null ? dur(c.seconds) : null].filter(Boolean).join(" · ");
+  return [el("div", { class: "meta" }, bits), part("prompt", "Prompt"), part("response", "Output"), part("stream", "Streamed events")];
+}
+
+function stepNode(tl, s) {
+  const tone = stepTone(s);
+  const head = [el("span", { class: "st-ico" }, STEP_ICON[tone] || "⏳"), el("span", { class: "st-title" }, s.title),
+                s.model ? el("span", { class: "st-model" }, s.model) : null,
+                el("span", { class: "st-status" }, s.status || ""),
+                s.seconds != null ? el("span", { class: "st-time" }, dur(s.seconds)) : null,
+                s.cost != null ? el("span", { class: "st-cost" }, money(s.cost)) : null,
+                s.running && s.last ? el("span", { class: "st-last" }, s.last) : s.result ? el("span", { class: "st-last" }, s.result) : null];
+  return fold(tl, "s:" + s.id, head, () => {
+    const out = [];
+    for (const c of s.calls) if (c.call) out.push(...callParts(tl, s, c));
+    if (s.result) out.push(el("p", { class: "st-result" }, s.result));
+    if (!s.calls.length) out.push(el("p", { class: "meta" }, s.running ? "Its prompt and output appear here when the call ends." : "No model call was recorded for this step."));
+    out.push(...s.items.map((it) => itemNode(tl, it)));
+    return out;
+  }, `step t-${tone}`);
+}
+
+function summaryCard(tl, data) {
+  const r = (S.runs || []).find((x) => x.folder === tl.folder) || {};
+  const t = data.totals || {};
+  const card = el("div", { class: "sum-card" });
+  const head = el("div", { class: "sum-head" }, statePill(r),
+    el("span", { class: "sum-n" }, `${t.steps || 0} step${t.steps === 1 ? "" : "s"}${t.failed ? `, ${t.failed} failed` : ""}`),
+    t.seconds != null ? el("span", { class: "sum-n" }, "total " + dur(t.seconds)) : null,
+    t.cost != null ? el("span", { class: "sum-n" }, "cost " + money(t.cost)) : null);
+  card.append(head);
+  if (r.waiting_for) card.append(el("div", { class: "sum-wait" }, r.waiting_for));
+  if (!(data.steps || []).length) { card.append(el("div", { class: "tl-note" }, "no steps recorded yet")); return card; }
+  const tb = el("table", { class: "sum-table" }, el("thead", {}, el("tr", {}, ["Step", "Model", "Status", "Time", "Cost", "Result"].map((h) => el("th", {}, h)))));
+  const body = el("tbody", {});
+  for (const s of data.steps) {
+    const tone = stepTone(s);
+    body.append(el("tr", { class: "t-" + tone, tabindex: "0", title: "Show this step below", onclick: () => jumpToStep(tl, s.id) },
+      el("td", {}, el("span", { class: "st-ico" }, STEP_ICON[tone] || "⏳"), " ", s.title), el("td", {}, s.model || ""),
+      el("td", {}, s.status || ""), el("td", { class: "c-num" }, s.seconds != null ? dur(s.seconds) : ""),
+      el("td", { class: "c-num" }, money(s.cost)), el("td", { class: "sum-res" }, s.result || "")));
+  }
+  tb.append(body);
+  card.append(tb);
+  return card;
+}
+
+function jumpToStep(tl, id) {
+  tl.opened.add("s:" + id);
+  renderSteps(tl);
+  const s = [...tl.actList.querySelectorAll("details.step")].find((d) => tl.opened.has("s:" + id) && d.dataset.id === id);
+  if (s) s.scrollIntoView({ block: "start" });
+}
+
+function renderSteps(tl) {   // from tl.data; keeps what is open and where the owner is scrolled to
+  const data = tl.data;
+  if (!data) return;
+  const sc = tl.actList;
+  const was = sc.scrollTop;
+  tl.sum.replaceChildren(summaryCard(tl, data));
+  const f = document.createDocumentFragment();
+  for (const it of data.timeline) {
+    const n = itemNode(tl, it);
+    if (it.type === "step") n.dataset.id = it.id;
+    f.append(n);
+  }
+  if (!data.timeline.length) f.append(el("div", { class: "tl-note" }, data.path ? "nothing recorded yet" : "no activity recorded for this run"));
+  sc.replaceChildren(f);
+  sc.scrollTop = tl.follow ? sc.scrollHeight : was;
+}
+
+async function refreshActivity(folder, full) {
+  const tl = S.tl;
+  if (!tl || tl.folder !== folder || !tl.activity) return;
+  if (tl.actBusy) return;
+  tl.actBusy = true;
+  try {
+    const r = await getJSON("/api/run/steps?" + q(full || tl.size == null ? { run: folder } : { run: folder, size: tl.size }));
+    if (S.tl !== tl) return;
+    if (r.unchanged) return;
+    tl.data = r;
+    tl.size = r.size;
+    renderSteps(tl);
+  } catch (e) {
+    tl.actList.append(el("div", { class: "tl-note" }, "could not read the activity log: " + e.message));
+  } finally { tl.actBusy = false; }
+}
+setInterval(() => {   // while the run is live, a changed log is read again every two seconds
+  const tl = S.tl;
+  if (S.mode === "runs" && tl && tl.activity && tl.folder === S.run && LIVE_STATES.has(tl.state)) refreshActivity(tl.folder, false);
+}, 2000);
 
 function stopTail() {
   if (S.tail) { S.tail.close(); S.tail = null; S.tailRun = null; }
@@ -1187,7 +1532,7 @@ function addEvents(tl, events) {
 
 async function refreshLog(folder, full) {
   const tl = S.tl;
-  if (!tl || tl.folder !== folder) return;
+  if (!tl || tl.folder !== folder || tl.activity) return;
   if (tl.busy) { tl.again = true; return; }
   tl.busy = true;
   try {
@@ -1244,6 +1589,7 @@ function listen() {
     if (S.mode === "files" && S.file && touched(S.file)) {
       if (S.edit && S.edit.path === S.file) editStale(); else showFile(true);
     }
+    if (S.mode === "backlogs" && (paths === null || paths.some((p) => p.startsWith("plans/") || p.startsWith("backlog/")))) showBacklogs();
     if (S.mode === "runs" && (paths === null || paths.some((p) => p.startsWith("runs/")))) showRuns();
   });
 }
