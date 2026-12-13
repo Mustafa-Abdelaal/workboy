@@ -6,7 +6,7 @@ Find every point where the feature doc, the ledger and the existing code leave a
 Do not raise anything you can settle by reading the code or the rule files. Settle those yourself.
 
 How to handle the doubts depends on the section "When something is unclear" above:
-- If someone answers questions: put ALL of them in one report with `STATUS: QUESTION`, numbered, each with the options you see and the answer you recommend. When the answers come back, finish with `STATUS: DONE`.
+- If someone answers questions: put ALL of them in one report with `STATUS: QUESTION`, numbered, each with the options you see and the answer you recommend. Write every question so the owner can follow it cold: start with the situation in everyday words, explain every row label, number, class and file name the first time, and say what each option means in practice. When the answers come back, finish with `STATUS: DONE`.
 - If nobody is available: decide each point yourself and record it in the decisions file as that section says.
 
 Your final report (`STATUS: DONE`) is handed to the workers who write the tests and the code, so write it for them. Under the status line:

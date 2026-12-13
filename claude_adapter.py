@@ -36,11 +36,25 @@ workboard, delegating to subagents or other models (including `offload`), and as
 for interactive sessions, not for you. Do only this stage, nothing more.
 """
 
+PLAIN_WORDS = """The owner reads your question or decision entry cold, between other work, with none of the spec, ledger or code
+in their head. Write it so it makes sense on its own:
+- Start with a short story of the situation in everyday words: what the feature does for a pharmacy, what you were
+  doing, and what stopped you.
+- Never use a bare label. Ledger rows (CN9), section numbers, status numbers, class and method names, file paths and
+  names you coined all come with a one-sentence plain meaning the first time ("CN9, the test row that cancels an
+  insurance return"; "`delete()` in `InvoiceReturnService`, the method that cancels a return").
+- Say what each option means for the owner in practice, then give your pick and why. Say what happens if they do not
+  answer.
+- Use the project's own domain words, short sentences, no jargon, no filler. Detail stays, but after the plain
+  explanation, in backticks.
+"""
+
 ANSWERS_ASK = """## When something is unclear
 If the spec does not settle something that matters, do not guess. Stop, write the report with `STATUS: QUESTION`
 on the first line, and under it the question, the options you see, and your recommendation. Someone will answer and
 your work will continue. Only ask about things that really change the result.
-"""
+
+""" + PLAIN_WORDS
 
 ANSWERS_JUDGEMENT = """## When something is unclear
 Nobody is available to answer questions. Decide yourself, pick the best-supported option (a clearly stated assumption
@@ -55,7 +69,9 @@ rewrite earlier entries) in this form:
 - Pick: <what you chose and why>
 - Affects: <the files it affects>
 - Should have been answered by: <which document should have settled it>
-"""
+
+Write each entry in plain words, following these rules.
+""" + PLAIN_WORDS
 
 JUDGEMENT_NUDGE = ("Nobody is available to answer. Use your best judgement and record the decision: append an entry "
                    "(Question, Options, Pick and why, Affects, Should have been answered by) to {decisions}, then keep "
