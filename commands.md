@@ -121,6 +121,12 @@ A run that parks writes a note in `data/parked/`. Fix the cause, then `workboy r
 
 - **`config where [--repo <path>]`** prints which settings file is in use, or `none` with the two places it looked. workboy checks `data/repos/<name>.toml` first, then `.workboy.toml` in the repo.
   - Example: `workboy config where --repo ~/Projects/pharmacy-management-system`
+- **Branch names in the settings file** (no command; keys in `data/repos/<name>.toml` or `.workboy.toml`). Each takes one branch name or a list of names, for example `development_branch = ["develop", "dev"]`. A name with spaces, an empty list or a number is refused with a message naming the key.
+  - `main_branch`: the main branch of the repo. A list is tried in order and the first name that exists on origin wins. Default: `main`, else `master`, else origin's default branch. Set it when origin has both `main` and `master` and the real one is `master`, for example `main_branch = "master"`.
+  - `development_branch`: the development branch or branches. Every listed name that exists on origin counts. Default: `development`, `develop`, `dev`.
+  - `staging_branch`: the same for staging. Default: `staging`, `stg`.
+  - These decide which branches count as "development or staging work" in the branch checks (and in the "nothing new to review" check of `review start` and `review resume`). Setting one replaces its default list.
+  - Example (all three keys): `main_branch = ["main", "master"]`, `development_branch = ["develop", "development"]`, `staging_branch = "staging"`
 
 ### `workboy backlog`: a feature's own small backlog
 
@@ -157,19 +163,23 @@ Results go to `data/worktrees.md`, with a verdict for each worktree: keep, or de
   - `--setup-only`: stop after setup. Run the agents later with `review run`.
   - `--fresh`: start the review over even though it exists. The old `setup.json` is kept as `setup.json.bak-<date-time>`; its cost and dates carry over.
   - `--heal-ai`: as in `review resume`.
+  - `--focus <text>`: something specific the reviewers must also check. It is added to every reviewer's prompt as "The owner also asked you to check: ...", saved in `setup.json`, and used again by later resumes. Asking for it counts as asking for a new review, so the "nothing new to review" check below is skipped.
+  - `--force`: review again even when nothing new was pushed since the last finished review (see "Nothing new to review" below). This is not the `--force` of `workboy retry`.
   - `--repo <path>`: the repo's main checkout.
   - Without `--fresh`, `start` on a review that already exists carries it on, the same as `review resume` (spec, rounds, cost and comments kept).
-  - Example (all options): `workboy review start feature/eta-statement 17705 --target staging --pivot pivot/eta --main main --spec ~/specs/eta.md --checks --on-conflict ask --dry-run --setup-only --fresh --heal-ai --repo ~/Projects/pharmacy-management-system`
+  - Example (all options): `workboy review start feature/eta-statement 17705 --target staging --pivot pivot/eta --main main --spec ~/specs/eta.md --checks --on-conflict ask --dry-run --setup-only --fresh --heal-ai --focus "the rounding in totals" --force --repo ~/Projects/pharmacy-management-system`
   - `start` on a saved review of the same key (the key comes from the work item, so another branch of the same work item lands on it) stops when the branch or the PR you typed is not the one the saved review is for. It says which ones differ: add `--fresh` for a new review of what you typed, or run `workboy review resume <key>` to carry on the old one.
   - `--fresh` also refuses while another workboy command is working on that review, the same as the commands that carry a review on.
-- **`review resume <key> [--target B] [--pivot B] [--main B] [--spec <file or text>] [--on-conflict ask|park|haiku] [--setup-only] [--feature B] [--pr N] [--heal-ai] [--repo <path>]`** fetches the PR again and carries on from the merge. Use it after the author pushed fixes, or after a review stopped half way (Ctrl-C, a crash, a restart). It also settles the open comment threads first. Before anything else it runs the automatic repair (see `workboy heal` below). When `setup.json` is missing or broken it is rebuilt from the review's `RECORD.md` and the PR.
+- **`review resume <key> [--target B] [--pivot B] [--main B] [--spec <file or text>] [--on-conflict ask|park|haiku] [--setup-only] [--feature B] [--pr N] [--heal-ai] [--focus <text>] [--force] [--repo <path>]`** fetches the PR again and carries on from the merge. Use it after the author pushed fixes, or after a review stopped half way (Ctrl-C, a crash, a restart). It also settles the open comment threads first. Before anything else it runs the automatic repair (see `workboy heal` below). When `setup.json` is missing or broken it is rebuilt from the review's `RECORD.md` and the PR.
   - `--target`, `--pivot`, `--main`: as in `review start`. Remembered for later.
   - `--spec`: a new story. It replaces the stored one.
   - `--on-conflict`: as in `review start`.
   - `--setup-only`: stop after setup.
   - `--feature <branch>`, `--pr <number>`: the feature branch and PR to rebuild the setup with, when `RECORD.md` does not say them (an older review made by the review skill).
   - `--heal-ai`: what the automatic repair can not fix goes to Haiku (a small, cheap Claude model), which works on copies of the review's record files only.
-  - Example (all options): `workboy review resume 17705 --spec ~/specs/eta-v2.md --on-conflict park --setup-only --feature feature/eta-statement --pr 17705 --heal-ai --repo ~/Projects/pharmacy-management-system`
+  - `--focus <text>`, `--force`: as in `review start`.
+  - A review whose last pass finished and that has nothing new to review stops before the agents run: see "Nothing new to review" below.
+  - Example (all options): `workboy review resume 17705 --spec ~/specs/eta-v2.md --on-conflict park --setup-only --feature feature/eta-statement --pr 17705 --heal-ai --focus "the rounding in totals" --force --repo ~/Projects/pharmacy-management-system`
 - **`review run <key> [--reparse] [--heal-ai] [--repo <path>]`** runs the agent stages again on a finished setup. It runs the automatic repair first, and when the setup is not finished (it stopped half way) it finishes the setup before the agents start. It fetches first; if the feature or main branch moved, the worktree is updated before the agents start.
   - `--reparse`: read the findings file again.
   - `--heal-ai`: as in `review resume`.
@@ -186,6 +196,8 @@ Results go to `data/worktrees.md`, with a verdict for each worktree: keep, or de
   - Example (all options): `workboy review post 17705 --date 2026-12-10 --dry-run --repost T2 --repo ~/Projects/pharmacy-management-system`
 - **`review finish <key> [--yes] [--force] [--delete-branch] [--feature <name>]`** cleans up the review's worktree for good, the same way as `workboy finish` (above). The review's own files in `data/reviews/<key>/` stay; its `setup.json` says `finished`.
   - Example (all options): `workboy review finish 17705 --yes --force --delete-branch --feature pms/invoices`
+
+**Nothing new to review.** `review start` on an existing review and `review resume` first fetch and run the branch checks (behind main, conflicts, development or staging merged in, PR to main, and the feature against the pivot when both are known), print them and write them to `SETUP.md` and the "Branch checks" part of the last review file. Then they compare the feature branch's last *real* commit with the one last reviewed. The real commit is the newest non-merge commit that is not already in main or in a development or staging branch (see the branch settings under `workboy config`), so merging main, development or staging into the feature branch does not count as new work. When the two are the same, the last pass finished (an unfinished review carries on as before), and `--spec` and `--focus` did not ask for something new, the agents do not run, which saves their cost. The step that settles the PR's comment threads is part of a review pass, so it is skipped too. workboy prints which commit it was (short id, subject, date), when it was reviewed and how many merge commits came after it. At a terminal it then asks "Review again anyway? [y/N]" and, on `y`, "Anything specific you want checked? (Enter to skip)", and the answer is used like `--focus`. Without a terminal it exits 0 after the message; `--force` reviews again. Known limit: a rebase gives the commits new ids, so a rebased branch counts as new work (the review runs, or asks). `review run` is unchanged: it is the explicit command to run the agents again and never skips.
 
 A review command stops its containers when it ends; `review resume` and `review run` start them again.
 

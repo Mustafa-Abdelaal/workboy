@@ -14,7 +14,10 @@ A flag is {"kind", "level": "info" | "warn", "text": a plain sentence, "details"
 import os
 import subprocess
 
-DEV_BRANCHES = ("development", "dev", "staging", "stg")
+DEFAULT_MAIN = ("main", "master")                    # then origin/HEAD
+DEFAULT_DEVELOPMENT = ("development", "develop", "dev")
+DEFAULT_STAGING = ("staging", "stg")
+DEV_BRANCHES = DEFAULT_DEVELOPMENT + DEFAULT_STAGING  # the default; the repo settings development_branch and staging_branch replace it
 EXAMPLES = 5            # example lines per file and per side in the content check
 DETAILS = 20            # commits or files listed under one flag
 
@@ -55,16 +58,49 @@ def remote_heads(repo):
             if "\trefs/heads/" in l}
 
 
-def default_branch(repo, heads):
-    """main when origin has it, else master, else what origin/HEAD points to. None when none of them is on origin.
-    origin/HEAD comes last: a repo whose default branch is `development` must not have development taken as main."""
-    if "main" in heads:
-        return "main"
-    if "master" in heads:
-        return "master"
+def default_branch(repo, heads, names=None):
+    """The main branch. `names` (the repo setting main_branch): the first of them that origin has; when none is there, the
+    first one, so the caller can say which name it did not find. Without `names`: main when origin has it, else master,
+    else what origin/HEAD points to; None when none of them is on origin. origin/HEAD comes last: a repo whose default
+    branch is `development` must not have development taken as main."""
+    if names:
+        return next((n for n in names if n in heads), names[0])
+    for n in DEFAULT_MAIN:
+        if n in heads:
+            return n
     p = _run(repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
     name = p.stdout.strip().removeprefix("refs/remotes/origin/") if p.returncode == 0 else None
     return name if name and name in heads else None
+
+
+def dev_branches(heads, main, development=None, staging=None):
+    """The development and staging branches origin has, development ones first. `development` and `staging` are the
+    repo settings (lists of names); unset, the defaults are used."""
+    names = [*(development or DEFAULT_DEVELOPMENT), *(staging or DEFAULT_STAGING)]
+    return [n for n in dict.fromkeys(names) if n in heads and n != main]
+
+
+def real_tip(repo, tip, main, dev=()):
+    """The newest non-merge commit of `tip` (a ref like origin/feature) that is authored work: not in main and not in
+    any of the development or staging branches, so commits that only came in by merging those into the feature branch
+    do not count. None when there is none. A rebase makes new commit ids, so a rebased branch counts as new."""
+    refs = [_ref(b) for b in dict.fromkeys([main, *dev]) if b]
+    p = _run(repo, "log", "--no-merges", "-1", "--format=%H", tip, "--not", *refs)
+    return p.stdout.strip() or None if p.returncode == 0 else None
+
+
+def merges_after(repo, real, tip, main, dev=()):
+    """(number of merge commits between `real` and `tip`, the names of the branches they merged in)."""
+    if not real:
+        return 0, []
+    commits = _lines(repo, "rev-list", "--merges", "--parents", f"{real}..{tip}")
+    names = []
+    for l in commits:
+        for parent in l.split()[2:]:
+            for b in dict.fromkeys([main, *dev]):
+                if b and b not in names and _is_ancestor(repo, parent, _ref(b)):
+                    names.append(b)
+    return len(commits), names
 
 
 def merge_tree(repo, ours, theirs):
@@ -100,9 +136,10 @@ def markdown(flags):
 
 # ---------------------------------------------------------------- the checks
 
-def check(repo, feature, main, target=None, pivot=None, dev=(), missing=()):
+def check(repo, feature, main, target=None, pivot=None, dev=(), missing=(), dev_names=None):
     """The list of flags. `target`, `pivot`: None when there is none; `dev`: the development/staging branches origin has;
-    `missing`: [role, branch] pairs that are not on origin."""
+    `missing`: [role, branch] pairs that are not on origin; `dev_names`: every development and staging name the repo
+    uses, for telling a pivot from them (default DEV_BRANCHES)."""
     flags = []
 
     def attempt(what, fn, *args):
@@ -118,7 +155,8 @@ def check(repo, feature, main, target=None, pivot=None, dev=(), missing=()):
     target = None if "target" in gone else target
     pivot = None if "pivot" in gone else pivot
     if feature.startswith("pivot/"):
-        attempt("which feature branch this pivot was made from", _looks_like_pivot, feature, main, target, dev)
+        attempt("which feature branch this pivot was made from", _looks_like_pivot, feature, main, target, dev,
+                dev_names or DEV_BRANCHES)
     attempt("commits on main that the feature branch lacks", _behind, feature, main)
     if target:
         attempt("conflicts with the target", _target_conflicts, feature, target, pivot)
@@ -134,8 +172,8 @@ def check(repo, feature, main, target=None, pivot=None, dev=(), missing=()):
     return flags
 
 
-def _looks_like_pivot(repo, feature, main, target, dev):
-    skip = {feature, main, target, *dev, *DEV_BRANCHES}
+def _looks_like_pivot(repo, feature, main, target, dev, dev_names=DEV_BRANCHES):
+    skip = {feature, main, target, *dev, *dev_names}
     tips = {}
     for l in _lines(repo, "for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes/origin"):
         sha, name = l.split(" ", 1)

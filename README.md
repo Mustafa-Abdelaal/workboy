@@ -69,7 +69,9 @@ Both places take the same keys. Every key is optional; an unknown key or a wrong
 | `test_lock_tools` | Tools that wait for the machine-wide test lock (default `test`, `check`) |
 | `worker_hooks` | `true` lets agents run with the repo's own Claude Code hooks (default `false`) |
 | `land_push` | `false` makes a `land` stage land on local `main` only, with no fetch or push (default `true`) |
-| `main_branch` | The branch `workboy review` merges into the reviewed code and compares against (default: origin's default branch, else `main` or `master`). Set it when origin's default branch is `development` |
+| `main_branch` | The branch `workboy review` merges into the reviewed code and compares against: a name, or a list tried in order (the first that exists on origin wins). Default: `main`, else `master`, else origin's default branch. Set it when origin has both `main` and `master`, or when its default branch is `development` |
+| `development_branch` | The development branch name, or a list of names, for the branch checks. Default: `development`, `develop`, `dev` |
+| `staging_branch` | The same for staging. Default: `staging`, `stg` |
 | `[review]` | Settings for `workboy review`, see below |
 | `[rules]` | Which rule files go with which paths, see "Rule-file lists" |
 
@@ -304,20 +306,24 @@ A **review key** names one review: the PR's linked work item id, else the featur
 - `<feature branch>`: the branch to review. It may differ from the PR's own source branch: when the PR comes from a pivot (a throwaway merge branch), review the feature branch and the pivot is checked against it.
 - `<PR number or link>`: a number, or an Azure DevOps or GitHub PR link.
 - `--spec <file or text>`: the story or feature description, plus anything you want looked at. It is saved with the review, so later `resume`, `run` or `start` use it again. Reviewers check that code, changed docs and tests match it and each other.
-- `--target`, `--pivot`, `--main <branch>`: name the three branches yourself. Defaults: the PR's target; the PR's source branch when it is not the feature branch; the `main_branch` repo setting, else `main`, else `master`, else origin's default branch.
+- `--target`, `--pivot`, `--main <branch>`: name the three branches yourself. Defaults: the PR's target; the PR's source branch when it is not the feature branch; the `main_branch` repo setting, else `main`, else `master`, else origin's default branch. Development and staging branches come from the `development_branch` and `staging_branch` settings (default `development`, `develop`, `dev` and `staging`, `stg`).
 - `--checks`: also run style, static analysis and tests. Off by default, because CI runs them.
 - `--on-conflict ask|park|haiku`: what to do when merging the main branch conflicts. `ask` (default) asks you; `park` stops and writes a note saying it waits for the author; `haiku` lets Haiku resolve the conflict locally (never pushed), and findings in those lines are marked as maybe coming from that fix.
 - `--dry-run`: read the PR and print what would happen; create nothing.
 - `--setup-only`: stop after the setup; run the agents later with `review run`.
 - `--fresh`: start over a review that already exists. Without it, `start` on an existing review carries it on like `review resume`, but only when the branch and PR you typed are the ones it was for; otherwise it stops and says to use `--fresh` or `review resume <key>`. The old `setup.json` is kept as `setup.json.bak-<date-time>`. `--fresh` refuses while another workboy command is working on the review.
 - `--heal-ai`: as for `review resume`.
+- `--focus <text>`: something specific the reviewers must also check; kept for later resumes. It counts as asking for a new review.
+- `--force`: review again even when nothing new was pushed since the last finished review (see below). Not the `--force` of `workboy retry`.
 - `--repo <path>`: the repo (default: the folder you are in).
+
+**Nothing new to review.** When `review start` finds an existing review, or on `review resume`, workboy compares the feature branch's last real commit (the newest non-merge commit that is not already in main, development or staging) with the one last reviewed. Merging main, development or staging into the branch does not count. If it is the same and the last pass finished, the agents do not run: you get the branch checks and a message saying which commit it was and when it was reviewed. At a terminal it asks "Review again anyway? [y/N]", then "Anything specific you want checked?"; without a terminal it exits 0, and `--force` reviews again. A rebase counts as new work. `review run` never skips.
 
 Example: `workboy review start feature/eta-statement 17705 --spec ~/specs/eta.md --repo ~/Projects/pharmacy-management-system`
 
 **`review run <key> [--reparse] [--heal-ai] [--repo <path>]`** runs, or runs again, the agent stages on a finished setup. When the setup stopped half way, it finishes the setup first. It fetches first, and updates the worktree when the feature or main branch moved. `--reparse` calls no model: it reads every stage's answer back from its saved log in `steps/` and rebuilds the review files (useful when a parsing bug lost an answer).
 
-**`review resume <key> [--on-conflict ask|park|haiku] [--setup-only] [--feature <branch>] [--pr <number>] [--heal-ai] [--repo <path>]`** fetches again, moves the review branch to the author's latest commits, merges main again and reviews again. Use it after a parked conflict, after the author pushes fixes, and after a review stopped half way (Ctrl-C, a crash, a restart). `--on-conflict` defaults to what the review started with. A missing or broken `setup.json` is rebuilt from `RECORD.md` and the PR; `--feature` and `--pr` give the branch and PR when `RECORD.md` does not say them (older reviews made by the review skill). `--heal-ai` hands what the automatic repair can not fix to Haiku.
+**`review resume <key> [--on-conflict ask|park|haiku] [--setup-only] [--feature <branch>] [--pr <number>] [--heal-ai] [--focus <text>] [--force] [--repo <path>]`** fetches again, moves the review branch to the author's latest commits, merges main again and reviews again. Use it after a parked conflict, after the author pushes fixes, and after a review stopped half way (Ctrl-C, a crash, a restart). `--on-conflict` defaults to what the review started with. A missing or broken `setup.json` is rebuilt from `RECORD.md` and the PR; `--feature` and `--pr` give the branch and PR when `RECORD.md` does not say them (older reviews made by the review skill). `--heal-ai` hands what the automatic repair can not fix to Haiku. `--focus` and `--force` are as in `review start`, including the "nothing new to review" check.
 
 #### Getting a stuck review or run going again: `workboy retry`
 

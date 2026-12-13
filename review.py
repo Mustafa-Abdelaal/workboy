@@ -442,6 +442,7 @@ def save_setup(setup):
 SETUP_DEFAULTS = {"version": SETUP_VERSION, "status": "parked", "phase": None, "created": None, "created_epoch": None,
                   "updated": None, "on_conflict": "ask", "checks_requested": False, "target_override": None,
                   "pivot_override": None, "main_override": None, "branches": None, "branch_checks": None, "spec": None,
+                  "focus": None,
                   "work_items": [], "threads": [], "shas": {}, "merge": None, "auto_resolved": [], "environment": None,
                   "graph": None, "changed_files": None, "rules": None, "entry_points": None, "checks": None,
                   "warnings": [], "park_reason": None, "park_note": None, "cost_usd": 0.0, "pr": {}}
@@ -587,7 +588,7 @@ def set_phase(setup, phase, status="running"):
 def plan_branches(main_dir, pr, feature, pivot_override, main_override, heads):
     """{"feature", "target", "pivot", "main"}: main is --main, else the repo setting `main_branch`, else origin's main,
     else master, else what origin/HEAD points to; the pivot is --pivot, else the PR's source branch when it is not the feature branch."""
-    main = main_override or (fm.repo_config(main_dir) or {}).get("main_branch") or branchcheck.default_branch(main_dir, heads)
+    main = main_override or branchcheck.default_branch(main_dir, heads, (fm.repo_config(main_dir) or {}).get("main_branch"))
     target = pr.get("target_branch") or None
     pivot = pivot_override or pr.get("source_branch") or None
     if pivot == feature or (not pivot_override and pivot in (main, target)):
@@ -610,7 +611,11 @@ def fetch_branches(setup):
     if b["main"] not in heads:
         raise ReviewError(f"origin has no main branch{' ' + b['main'] if b['main'] else ''}; name it with --main <branch> "
                           "or the `main_branch` repo setting")
-    b["dev"] = [d for d in branchcheck.DEV_BRANCHES if d in heads and d != b["main"]]
+    cfg = fm.repo_config(main_dir) or {}
+    dev_names = [*(cfg.get("development_branch") or branchcheck.DEFAULT_DEVELOPMENT),
+                 *(cfg.get("staging_branch") or branchcheck.DEFAULT_STAGING)]
+    b["dev"] = branchcheck.dev_branches(heads, b["main"], cfg.get("development_branch"), cfg.get("staging_branch"))
+    b["dev_names"] = dev_names
     b["missing"] = [[role, b[role]] for role in ("target", "pivot") if b[role] and b[role] not in heads]
     wanted = [b["feature"], b["main"], b["target"], b["pivot"], *b["dev"]]
     if b["feature"].startswith("pivot/"):
@@ -626,7 +631,7 @@ def check_branches(setup, show=True):
     """Run the static branch checks (branchcheck.py), keep them in setup.json and print them. Never stops a review."""
     b = setup["branches"]
     flags = branchcheck.check(setup["repo"]["path"], b["feature"], b["main"], b["target"], b["pivot"], b.get("dev") or (),
-                              b.get("missing") or ())
+                              b.get("missing") or (), b.get("dev_names"))
     setup["branch_checks"] = {"flags": flags}
     save_setup(setup)
     if show:
@@ -1700,7 +1705,7 @@ def new_setup(main_dir, common, profile, loc, pr, work, threads, key, args):
             "pr_ref": args.pr, "pr": pr, "feature_branch": args.branch,
             "target_override": getattr(args, "target", None), "pivot_override": getattr(args, "pivot", None),
             "main_override": getattr(args, "main", None), "branches": None, "branch_checks": None,
-            "spec": read_spec(args.spec) or saved_spec(key),
+            "spec": read_spec(args.spec) or saved_spec(key), "focus": (getattr(args, "focus", None) or "").strip() or None,
             "work_items": work, "threads": threads,
             "repo": {"path": main_dir, "common": common, "profile": profile.NAME},
             "run_slug": run_slug(key),
@@ -1853,7 +1858,8 @@ def cmd_start(args, profile):
         return cmd_resume(argparse.Namespace(
             key=key, spec=args.spec, on_conflict=None if args.on_conflict == "ask" else args.on_conflict,
             target=args.target, pivot=args.pivot, main=args.main, repo=args.repo, setup_only=args.setup_only,
-            heal_ai=False, feature=None, pr=None, healed=True), profile)
+            heal_ai=False, feature=None, pr=None, healed=True, force=getattr(args, "force", False),
+            focus=getattr(args, "focus", None)), profile)
     leftovers = os.path.isfile(fm.run_json_path(common, run_slug(key))) or os.path.isfile(
         os.path.join(review_dir(key), "RECORD.md"))
     return start_flow(args, profile, main_dir, common, loc, pr, work, threads, key, heal=leftovers)
@@ -1967,7 +1973,11 @@ def cmd_resume(args, profile):
     setup = read_setup(args.key)
     if setup is None:
         return resume_from_record(args, profile)
+    asked = new_ask(setup, args)   # a changed --spec or a --focus: the owner wants a new review, so never "nothing new"
     apply_resume_spec(setup, getattr(args, "spec", None))
+    if (getattr(args, "focus", None) or "").strip():
+        setup["focus"] = args.focus.strip()
+        save_setup(setup)
     if setup.get("spec") is not None and getattr(args, "spec", None):
         save_setup(setup)
     if not setup.get("spec") and saved_spec(args.key):
@@ -1994,6 +2004,10 @@ def cmd_resume(args, profile):
         retarget(pr, setup.get("target_override"))
         setup.update(pr=pr, work_items=work, threads=threads)
         fetch_branches(setup)
+        note = None if asked or getattr(args, "force", False) else nothing_new(setup)
+        if note:
+            if not answer_nothing_new(setup, note):
+                return 0
         if gone:
             say("the review worktree is gone; making it again")
             prepare_worktree(profile, setup)
@@ -2012,6 +2026,100 @@ def cmd_resume(args, profile):
         interrupted(setup, e)
         raise
     return then_agents(setup, rc, args)
+
+
+def new_ask(setup, args):
+    """True when this resume carries a request that needs a review: a --spec whose text differs from the saved one, or a
+    --focus."""
+    if (getattr(args, "focus", None) or "").strip():
+        return True
+    new = read_spec(getattr(args, "spec", None))
+    if not new:
+        return False
+    old = setup.get("spec") or saved_spec(setup["key"])
+    return not old or old.get("text") != new["text"]
+
+
+def _stdin_tty():
+    return sys.stdin.isatty()
+
+
+def nothing_new(setup):
+    """None, or what is known when the feature branch has no new authored work since the last finished review pass:
+    the real tip (the newest non-merge commit that is not main, development or staging work, branchcheck.real_tip) is the
+    same as the one last reviewed. Only a finished pass counts; an unfinished review carries on as before. Compares the
+    reviewed commit (reviewed_through, else the setup's feature commit for an older review) with origin's feature branch,
+    both through real_tip, so merging main, development or staging into the branch changes nothing."""
+    pass_ = setup.get("pass") or {}
+    b, repo = setup.get("branches") or {}, setup["repo"]["path"]
+    reviewed = setup.get("reviewed_through") or (setup.get("shas") or {}).get("feature")
+    if pass_.get("finished") is not True or not reviewed or not b.get("feature") or not b.get("main"):
+        return None
+    dev, tip = b.get("dev") or (), f"origin/{b['feature']}"
+    try:
+        now, before = branchcheck.real_tip(repo, tip, b["main"], dev), branchcheck.real_tip(repo, reviewed, b["main"], dev)
+        if not now or now != before:
+            return None
+        info = git(repo, "log", "-1", "--format=%h%x00%s%x00%cs", now).stdout.strip().split("\0")
+        count, names = branchcheck.merges_after(repo, now, tip, b["main"], dev)
+    except (branchcheck.CheckError, OSError):
+        return None
+    return {"sha": info[0], "subject": info[1] if len(info) > 1 else "", "date": info[2] if len(info) > 2 else "",
+            "merges": count, "merged": names}
+
+
+def nothing_new_text(setup, note):
+    done = (setup.get("review") or {}).get("date")
+    text = (f"Nothing new to review: the last real commit {note['sha']} '{note['subject']}' ({note['date']}) was reviewed "
+            + (f"on {done}." if done else "in the last review."))
+    if note["merges"]:
+        n = note["merges"]
+        text += (f" {n} merge commit{'s' if n != 1 else ''}" + (f" ({', '.join(note['merged'])})" if note["merged"] else "")
+                 + " came after it.")
+    return text + " The step that settles the PR's comment threads belongs to a review pass, so it is skipped too."
+
+
+def update_review_file_checks(setup):
+    """Put the new branch checks into the "Branch checks" part of the last review file (best effort)."""
+    name = (setup.get("review") or {}).get("file")
+    path = os.path.join(review_dir(setup["key"]), name) if name else None
+    if not path or not os.path.isfile(path) or setup.get("branch_checks") is None:
+        return
+    try:
+        with open(path, errors="replace") as f:
+            lines = f.read().split("\n")
+        block = ["## Branch checks", ""] + branchcheck.markdown(setup["branch_checks"]["flags"]) + [""]
+        start = next((i for i, l in enumerate(lines) if l.strip() == "## Branch checks"), None)
+        if start is None:
+            start = next((i for i, l in enumerate(lines) if l.startswith("## ")), None)
+            if start is None:
+                return
+            end = start
+        else:
+            end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+        with open(path, "w") as f:
+            f.write("\n".join(lines[:start] + block + lines[end:]))
+    except OSError:
+        pass
+
+
+def answer_nothing_new(setup, note):
+    """The mechanical part (branch checks into setup.json, SETUP.md and the review file), then the message. True when the
+    review should go on: only after a "y" at the terminal."""
+    check_branches(setup)
+    write_setup_md(setup)
+    update_review_file_checks(setup)
+    say(nothing_new_text(setup, note))
+    if not _stdin_tty():
+        say("Not asking (no terminal). Add --force to review again anyway.")
+        return False
+    if input("Review again anyway? [y/N] ").strip().lower() not in ("y", "yes"):
+        return False
+    focus = input("Anything specific you want checked? (Enter to skip) ").strip()
+    if focus:
+        setup["focus"] = focus
+        save_setup(setup)
+    return True
 
 
 def update_review(setup, profile, rec, on_conflict):
@@ -2069,6 +2177,10 @@ def in_session(fn, args, profile):
         return fn(args, profile)
 
 
+FOCUS_HELP = ("something specific the reviewers must also check; kept in the review for later resumes. Asking for it "
+              "means a new review, so the 'nothing new to review' check is skipped")
+FORCE_HELP = ("review again even when no new work was pushed since the last finished review (without it, a review with "
+              "nothing new stops, or asks at a terminal)")
 HEAL_AI_HELP = ("when the automatic repair can not fix the review's files, let Haiku try on a copy of them "
                 "(see `workboy heal --ai`)")
 
@@ -2093,6 +2205,8 @@ def add_parser(sub):
     s.add_argument("--fresh", action="store_true", help="start an existing review over (its setup.json is kept as a "
                    ".bak file); without it, an existing review is carried on")
     s.add_argument("--heal-ai", action="store_true", help=HEAL_AI_HELP)
+    s.add_argument("--focus", help=FOCUS_HELP)
+    s.add_argument("--force", action="store_true", help=FORCE_HELP)
     s.set_defaults(fn=lambda a, p: in_session(cmd_start, a, p))
     r = rv.add_parser("resume", help="fetch again and carry on from the merge; makes anything missing again "
                       "(setup from RECORD.md, worktree, stopped container, database)")
@@ -2106,6 +2220,8 @@ def add_parser(sub):
     r.add_argument("--feature", help="the feature branch, when the review's files do not say it (a record made by hand)")
     r.add_argument("--pr", help="the PR number or link, when the review's files do not say it")
     r.add_argument("--heal-ai", action="store_true", help=HEAL_AI_HELP)
+    r.add_argument("--focus", help=FOCUS_HELP)
+    r.add_argument("--force", action="store_true", help=FORCE_HELP)
     r.set_defaults(fn=lambda a, p: in_session(cmd_resume, a, p))
     import review_stages
     n = rv.add_parser("run", help="(re)run the agent stages on a finished setup: change map, reviewers, deep check, "

@@ -20,7 +20,13 @@ Keys (all optional, except `repo` in a data-folder file):
   commit_trailers    lines appended to the commit made by a publish stage with mode = "land"
   test_lock_tools    tools that take the machine-wide test lock (default: test, check)
   worker_hooks       true: workers run with the repo's own Claude Code hooks (default false: hooks disabled)
-  main_branch        the branch a review merges in and diffs against (default: origin's default branch, else main)
+  main_branch        the branch a review merges in and diffs against: a name, or a list of names tried in order (the
+                     first that exists on origin wins). Default: main, else master, else origin's default branch. Needed
+                     when origin has both main and master and the one that is not found first is the real one
+  development_branch the development branch(es) of the repo: a name or a list of names (all that exist on origin count).
+                     Used by the branch checks to spot development work merged into a feature branch. Default:
+                     development, develop, dev
+  staging_branch     the same for staging. Default: staging, stg
   land_push          true (default) or false: whether `land` fetches and pushes (a publish stage's `push` key wins)
   review             table for `workboy review`: kinds (kind = ["path pattern", ...], replaces the defaults),
                      rule_keywords (kind = ["word", ...]), rules_index ("docs/rules/index.md" by default),
@@ -39,10 +45,12 @@ import tomllib
 FILENAME = ".workboy.toml"
 REPOS_DIR = "repos"           # <data dir>/repos/<main checkout folder name>.toml
 KEYS = ("repo", "profile", "pipeline", "tools", "env", "allow", "commit_trailers", "test_lock_tools", "land_push", "worker_hooks",
-        "review", "rules", "main_branch")
+        "review", "rules", "main_branch", "development_branch", "staging_branch")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DEFAULT_TEST_LOCK_TOOLS = ["test", "check"]
+DEFAULT_DEVELOPMENT_BRANCHES = ["development", "develop", "dev"]
+DEFAULT_STAGING_BRANCHES = ["staging", "stg"]
 
 
 class ConfigError(Exception):
@@ -55,6 +63,20 @@ def _strings(raw, key, errs):
         errs.append(f"{key} must be a list of non-empty strings")
         return []
     return list(v)
+
+
+def _branch_names(raw, key, errs):
+    """A branch setting: one name or a list of names. Returns the list (None when the key is not set)."""
+    if key not in raw:
+        return None
+    v = raw[key]
+    names = [v] if isinstance(v, str) else v
+    if not isinstance(names, list) or not names or not all(
+            isinstance(x, str) and x.strip() and not any(c.isspace() for c in x.strip()) for x in names):
+        errs.append(f"{key} must be a branch name or a list of branch names, e.g. {key} = \"develop\" or "
+                    f"{key} = [\"develop\", \"dev\"]")
+        return None
+    return [x.strip() for x in names]
 
 
 def _expand(value):
@@ -138,7 +160,8 @@ def _rules(rc, errs, name=FILENAME):
 def empty(repo_dir=None):
     return {"path": None, "profile": None, "pipeline": None, "tools": {}, "env": {}, "allow": [],
             "commit_trailers": [], "test_lock_tools": list(DEFAULT_TEST_LOCK_TOOLS), "land_push": True, "worker_hooks": False,
-            "review": {}, "rules": None, "main_branch": None}
+            "review": {}, "rules": None, "main_branch": None,
+            "development_branch": None, "staging_branch": None}
 
 
 def main_checkout(repo_dir):
@@ -279,11 +302,10 @@ def load(repo_dir):
     cfg["commit_trailers"] = _strings(raw, "commit_trailers", errs)
     if "test_lock_tools" in raw:
         cfg["test_lock_tools"] = _strings(raw, "test_lock_tools", errs)
-    if "main_branch" in raw:
-        if not isinstance(raw["main_branch"], str) or not raw["main_branch"].strip():
-            errs.append("main_branch must be a branch name")
-        else:
-            cfg["main_branch"] = raw["main_branch"].strip()
+    for key in ("main_branch", "development_branch", "staging_branch"):
+        names = _branch_names(raw, key, errs)
+        if names:
+            cfg[key] = names   # always a list; None when the setting is not there
     if "land_push" in raw:
         if not isinstance(raw["land_push"], bool):
             errs.append("land_push must be true or false")

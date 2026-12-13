@@ -509,6 +509,8 @@ def spec_block(setup):
             text = (text[:SPEC_CHARS] + f"\n\n(The spec is cut here: it is {len(text)} characters and only the first "
                     f"{SPEC_CHARS} are shown. Read the rest in {path} before you judge against it.)")
         out.append("The owner's spec and what to look at:\n" + text)
+    if setup.get("focus"):
+        out.append("The owner also asked you to check: " + setup["focus"])
     return "\n\n".join(out)
 
 
@@ -2699,6 +2701,8 @@ def _run(run):
     if not run.replay:
         # an incomplete pass stays unfinished, so the next `review run` or `workboy retry` calls only the failed steps again
         s["pass"] = {"head": run.head, "base": run.base, "finished": not run.failures}
+        if not run.failures:
+            s["reviewed_through"] = s["shas"].get("feature")   # `review start` and `resume` compare new pushes against this
     rv.set_phase(s, "review written", "reviewed-incomplete" if run.failures else "reviewed")
     rv.say(f"review: {os.path.join(run.dir, name)} ({result_words(merged, run.failures)}; ${s.get('cost_usd', 0):.2f})")
     return 0
