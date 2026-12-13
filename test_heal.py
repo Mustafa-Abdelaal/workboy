@@ -203,6 +203,145 @@ class Compose(Repo):
         self.assertTrue(rep.fixed)
 
 
+class StaleVendor(Repo):
+    def lay(self, rec, installed, wanted="v13.46.0"):
+        wt = rec["path"]
+        write(os.path.join(wt, "composer.lock"), json.dumps({"packages": [{"name": "laravel/framework", "version": wanted}], "packages-dev": []}))
+        write(os.path.join(wt, "vendor", "autoload.php"), "<?php\n")
+        write(os.path.join(wt, "vendor", "composer", "installed.json"),
+              json.dumps({"packages": [{"name": "laravel/framework", "version": installed}]}))
+        return wt
+
+    def donor(self):
+        d = os.path.join(self.tmp, "donor")
+        write(os.path.join(d, "vendor", "autoload.php"), "<?php // donor\n")
+        return d
+
+    def test_matching_vendor_is_left_alone(self):
+        rec = self.make_run()
+        wt = self.lay(rec, "v13.46.0")
+        rep = heal.Report()
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertFalse([f for f in rep.fixed if "vendor" in f])
+        self.assertEqual(read(os.path.join(wt, "vendor", "autoload.php")), "<?php\n")
+        fm.exec_in.assert_not_called()
+
+    def test_stale_vendor_is_replaced_from_a_donor(self):
+        rec = self.make_run()
+        wt = self.lay(rec, "v10.50.5")
+        d = self.donor()
+        with mock.patch.object(fm, "find_vendor_donor", lambda *a: d):
+            rep = heal.Report()
+            quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertIn("donor", read(os.path.join(wt, "vendor", "autoload.php")))
+        self.assertTrue(any("out of date" in f and "10.50.5" in f and "13.46.0" in f for f in rep.fixed))
+        fm.exec_in.assert_not_called()
+
+    def test_stale_vendor_is_replaced_by_composer_install(self):
+        rec = self.make_run()
+        wt = self.lay(rec, "v10.50.5")
+        fm.exec_in.reset_mock()
+        rep = heal.Report()
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertFalse(os.path.exists(os.path.join(wt, "vendor")))
+        self.assertEqual(fm.exec_in.call_args.args[1:4], ("composer", "install", "--no-interaction"))
+        self.assertTrue(any("out of date" in f and "composer install" in f for f in rep.fixed))
+
+    def test_dry_run_only_reports(self):
+        rec = self.make_run()
+        wt = self.lay(rec, "v10.50.5")
+        fm.exec_in.reset_mock()
+        rep = heal.Report(dry=True)
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertTrue(any("would replace the out-of-date vendor/" in f for f in rep.fixed))
+        self.assertEqual(read(os.path.join(wt, "vendor", "autoload.php")), "<?php\n")
+        fm.exec_in.assert_not_called()
+
+
+class PhpVersion(Repo):
+    """The container's PHP must fit the checked-out branch's composer.json (`require.php`)."""
+    OLD = BASE_COMPOSE.replace("image: 'sail-8.3/app'", "build:\n            context: docker/php/8.2\n"
+                               "        image: 'isupply/rx'")
+
+    def lay(self, need, build_dir=None, image="isupply/rx", branch_compose=None):
+        """branch_compose: the compose.yml the checked-out branch itself has (committed in the worktree)."""
+        rec = self.make_run()
+        wt = rec["path"]
+        if branch_compose:
+            write(os.path.join(wt, "compose.yml"), branch_compose)
+            git("commit", "-q", "-am", "branch compose", cwd=wt)
+        write(os.path.join(wt, "composer.json"), json.dumps({"require": {"php": need}}))
+        ctx = os.path.join(wt, "docker", "php", "8.2")
+        text = read(rec["compose_file"]).replace("image: 'sail-8.3/app'",
+                                                 f"build:\n            context: '{ctx}'\n        image: '{image}'")
+        write(rec["compose_file"], text)
+        if build_dir:
+            write(os.path.join(wt, build_dir, "Dockerfile"), "FROM scratch\n")
+        self.runs = []
+        real = fm.run
+        def fake(cmd, **kw):
+            self.runs.append(cmd)
+            if cmd[:3] == ["docker", "image", "inspect"]:
+                return mock.Mock(returncode=0 if cmd[3].endswith(":php85") else 1, stdout="", stderr="")
+            if cmd[:1] == ["docker"]:
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            return real(cmd, **kw)
+        p = mock.patch.object(fm, "run", fake)
+        p.start()
+        self.addCleanup(p.stop)
+        return rec
+
+    def recreated(self):
+        return [c for c in self.runs if "--force-recreate" in c]
+
+    def test_satisfies(self):
+        self.assertTrue(heal.php_satisfies("8.5", "^8.5"))
+        self.assertFalse(heal.php_satisfies("8.2", "^8.5"))
+        self.assertTrue(heal.php_satisfies("8.2", "^8.1"))
+        self.assertTrue(heal.php_satisfies("8.4", "~8.3.0 || ^8.4"))
+        self.assertFalse(heal.php_satisfies("8.2", ">=8.3 <8.6"))
+
+    def test_matching_php_is_left_alone(self):
+        rec = self.lay("^8.2", build_dir="docker/php/8.2")
+        before = read(rec["compose_file"])
+        rep = heal.Report()
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertEqual(read(rec["compose_file"]), before)
+        self.assertEqual(self.recreated(), [])
+        self.assertFalse([f for f in rep.fixed if "PHP" in f])
+
+    def test_mismatch_regenerates_and_recreates(self):
+        # the branch's own compose builds PHP 8.5 from docker/php/8.5
+        rec = self.lay("^8.5", build_dir="docker/php/8.5",
+                       branch_compose=self.OLD.replace("docker/php/8.2", "docker/php/8.5"))
+        rep = heal.Report()
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertIn("docker/php/8.5", read(rec["compose_file"]))
+        self.assertEqual(len(self.recreated()), 1)
+        self.assertTrue(any("PHP 8.2 but composer.json needs ^8.5" in f and "recreated the container" in f for f in rep.fixed))
+
+    def test_missing_build_folder_falls_back_to_the_image_tag(self):
+        # the branch's compose still names docker/php/8.2, a folder the branch no longer has
+        rec = self.lay("^8.5", branch_compose=self.OLD)
+        rep = heal.Report()
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        text = read(rec["compose_file"])
+        self.assertIn("isupply/rx:php85", text)
+        self.assertNotIn("build:", text)
+        self.assertEqual(heal.php_problem(self.load()), "")
+        self.assertEqual(len(self.recreated()), 1)
+        self.assertTrue(any("prebuilt PHP 8.5 image" in f for f in rep.fixed))
+
+    def test_dry_run_changes_nothing(self):
+        rec = self.lay("^8.5")
+        before = read(rec["compose_file"])
+        rep = heal.Report(dry=True)
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertEqual(read(rec["compose_file"]), before)
+        self.assertEqual(self.recreated(), [])
+        self.assertTrue(any("would write the compose file again" in f and "recreate" in f for f in rep.fixed))
+
+
 class HalfBuilt(Repo):
     def test_missing_pieces_are_finished_and_nothing_is_dropped(self):
         rec = self.make_run()

@@ -19,6 +19,7 @@ are they copied back (old files kept as .bak copies)."""
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -361,12 +362,188 @@ def clean_review_worktree(wt, profile, rep, slug):
 
 # ---------------------------------------------------------------- finishing a half-built run
 
+# ---------------------------------------------------------------- the PHP version of the run's container
+
+PHP_IMAGE_VERSIONS = ("8.5", "8.4", "8.3", "8.2")   # prebuilt tags isupply/rx:php85 ... that a run may fall back to
+
+
+def php_requirement(wt):
+    """The `require.php` constraint of the worktree's composer.json (e.g. "^8.5"), or None."""
+    doc, _ = read_json(os.path.join(wt, "composer.json"))
+    req = doc.get("require") if isinstance(doc, dict) else None
+    val = req.get("php") if isinstance(req, dict) else None
+    return val if isinstance(val, str) and val.strip() else None
+
+
+def _ver(text):
+    parts = [int(x) for x in re.findall(r"\d+", text)[:3]]
+    return tuple(parts + [0] * (3 - len(parts)))
+
+
+def php_satisfies(version, constraint):
+    """Whether PHP `version` ("8.2") can satisfy a composer constraint such as "^8.5", ">=8.2 <8.5" or "~8.3.0 || ^8.4".
+    Only the common operators are understood; anything else counts as satisfied (never rebuild on a guess)."""
+    v = _ver(version)
+    for alt in constraint.split("||"):
+        ok = True
+        for tok in re.split(r"[\s,]+", alt.strip()):
+            if not tok:
+                continue
+            m = re.match(r"^(\^|~|>=|<=|>|<|==|=)?v?(\d+(?:\.\d+){0,2})(\.\*)?$", tok)
+            if not m:
+                return True
+            op, num, wild = m.group(1), m.group(2), m.group(3)
+            n = _ver(num)
+            depth = len(num.split("."))
+            if wild or (not op and depth < 3):
+                ok &= v[:depth] == n[:depth]
+            elif op == "^":
+                ok &= v >= n and v[0] == n[0]
+            elif op == "~":
+                keep = max(depth - 1, 1)
+                ok &= v >= n and v[:keep] == n[:keep]
+            elif op == ">=":
+                ok &= v >= n
+            elif op == ">":
+                ok &= v > n if depth == 3 else v[:2] > n[:2]
+            elif op == "<=":
+                ok &= v <= n if depth == 3 else v[:2] <= n[:2]
+            elif op == "<":
+                ok &= v < n
+            else:
+                ok &= v == n if depth == 3 else v[:2] == n[:2]
+        if ok:
+            return True
+    return False
+
+
+def compose_php(rec):
+    """(php version like "8.2" or None, build folder or None, image or None) of the run's compose service. The version
+    comes from the build folder name (docker/php/8.2, docker/8.5) or else the image tag (isupply/rx:php85)."""
+    try:
+        with open(rec["compose_file"]) as f:
+            doc = fm.parse_yaml(f.read())
+        services = doc.get("services") if isinstance(doc, dict) else None
+        svc = next(iter(services.values())) if isinstance(services, dict) and services else None
+    except (OSError, fm.WorkboyError):
+        return None, None, None
+    if not isinstance(svc, dict):
+        return None, None, None
+    build = svc.get("build")
+    ctx = build.get("context") if isinstance(build, dict) else build if isinstance(build, str) else None
+    if ctx and not os.path.isabs(ctx):
+        ctx = os.path.join(rec["path"], ctx)
+    image = svc.get("image") if isinstance(svc.get("image"), str) else None
+    ver = None
+    m = re.search(r"(\d)\.(\d+)$", ctx.rstrip("/")) if ctx else None
+    if m:
+        ver = f"{m.group(1)}.{m.group(2)}"
+    else:
+        m = re.search(r":php(\d)(\d+)$", image or "")
+        if m:
+            ver = f"{m.group(1)}.{m.group(2)}"
+    return ver, ctx, image
+
+
+def php_problem(rec):
+    """Why the run's compose file can not run the worktree's PHP code ("" when it can, or when nothing is known):
+    its PHP version fails composer.json's `require.php`, or its build folder is gone from the worktree."""
+    need = php_requirement(rec["path"])
+    if not need:
+        return ""
+    ver, ctx, _ = compose_php(rec)
+    if ver and not php_satisfies(ver, need):
+        return f"the container ran PHP {ver} but composer.json needs {need}"
+    if ctx and not os.path.isdir(ctx):
+        return f"the build folder {ctx} of the container no longer exists in the worktree (composer.json needs {need})"
+    return ""
+
+
+def pin_prebuilt_image(rec, need):
+    """Last resort: drop the build section of the run's compose file and use the prebuilt image tag whose PHP
+    satisfies `need` (isupply/rx:php85). Returns the PHP version used, or None when no such image exists."""
+    _, _, image = compose_php(rec)
+    repo = (image or "isupply/rx").split(":")[0]
+    pick = None
+    for ver in PHP_IMAGE_VERSIONS:
+        if not php_satisfies(ver, need):
+            continue
+        tag = f"{repo}:php{ver.replace('.', '')}"
+        if fm.run(["docker", "image", "inspect", tag], check=False).returncode == 0:
+            pick = (ver, tag)
+            break
+    if not pick:
+        return None
+    with open(rec["compose_file"]) as f:
+        lines = f.read().split("\n")
+    out, skipping = [], False
+    for line in lines:
+        if skipping and (not line.strip() or len(line) - len(line.lstrip()) > 8):
+            continue
+        skipping = False
+        if line.startswith("        build:"):
+            skipping = True
+            continue
+        if line.startswith("        image:"):
+            line = f"        image: '{pick[1]}'"
+        out.append(line)
+    backup(rec["compose_file"])
+    with open(rec["compose_file"], "w") as f:
+        f.write("\n".join(out))
+    return pick[0]
+
+
+def fix_php(profile, common, rec, rep):
+    """When the compose file's PHP does not fit the checked-out branch, make it again for the right PHP and recreate
+    the container. Returns False when the run can not go on."""
+    why = php_problem(rec)
+    if not why:
+        return True
+    need = php_requirement(rec["path"])
+    if rep.dry:
+        rep.fix(f"{why}; would write the compose file again for the right PHP and recreate the container")
+        return True
+    if not regenerate_compose(profile, common, rec, rep):
+        return False
+    how = "rebuilt the compose file"
+    if php_problem(rec):
+        ver = pin_prebuilt_image(rec, need)
+        if not ver:
+            rep.problem(f"{why}, and no prebuilt image for a PHP that fits {need} exists; build one and start the run again")
+            return False
+        how = f"the branch has no usable build folder, so pointed the compose file at the prebuilt PHP {ver} image"
+    else:
+        ver, _, _ = compose_php(rec)
+        how += f" for PHP {ver}" if ver else ""
+    fm.run(fm.compose_cmd(rec, "up", "-d", "--no-build", "--force-recreate"))
+    rep.fix(f"{why}; {how} and recreated the container")
+    return True
+
+
 def wrapper_texts(profile, rec):
     bindir = os.path.join(fm.runs_dir(rec["git_common_dir"]), rec["slug"], "bin")
     out = {os.path.join(bindir, "sail"): profile.sail_wrapper_text(rec)}
     fm_path = os.path.join(fm.HERE, "workboy.py")
     for name in getattr(profile, "TOOLS", ()):
         out[os.path.join(bindir, name)] = profile.tool_wrapper_text(fm_path, rec, name)
+    return out
+
+
+def stale_vendor(wt):
+    """Packages whose version in composer.lock differs from what vendor/ was installed with, as (name, installed,
+    wanted). Only packages found on both sides count (a --no-dev vendor lacks the dev ones). Unreadable files: none."""
+    lock, _ = read_json(os.path.join(wt, "composer.lock"))
+    inst, _ = read_json(os.path.join(wt, "vendor", "composer", "installed.json"))
+    if lock is None or inst is None:
+        return []
+    pk = inst.get("packages", [])
+    have = {p.get("name"): p.get("version") for p in pk if isinstance(p, dict)}
+    out = []
+    for p in lock.get("packages", []) + lock.get("packages-dev", []):
+        n = p.get("name")
+        if n in have and have[n] != p.get("version"):
+            out.append((n, have[n], p.get("version")))
+    out.sort(key=lambda t: t[0] != "laravel/framework")
     return out
 
 
@@ -406,17 +583,37 @@ def complete_run(profile, common, rec, rep, readd_worktree=True):
         fm.say(f"the compose file of {slug} can not be used as it is: {'; '.join(probs)}")
         if not regenerate_compose(profile, common, rec, rep):
             return
+    if not fix_php(profile, common, rec, rep):
+        return
     need_composer = False
-    if not os.path.isfile(os.path.join(wt, "vendor", "autoload.php")) and os.path.isfile(os.path.join(wt, "composer.lock")):
-        donor = fm.find_vendor_donor(rec["repo"], os.path.join(wt, "composer.lock"), wt)
-        if rep.dry:
-            rep.fix("would copy vendor/ " + (f"from {donor}" if donor else "with composer install"))
-        elif donor and not os.path.exists(os.path.join(wt, "vendor")):
-            fm.run(["cp", "-a", "--reflink=auto", os.path.join(donor, "vendor"), os.path.join(wt, "vendor")])
-            rec["vendor_from"] = donor
-            rep.fix(f"vendor/ was missing; copied it from {donor} (same composer.lock)")
-        else:
-            need_composer = True
+    lock = os.path.join(wt, "composer.lock")
+    vendor = os.path.join(wt, "vendor")
+    if os.path.isfile(lock):
+        has_vendor = os.path.isfile(os.path.join(vendor, "autoload.php"))
+        stale = stale_vendor(wt) if has_vendor else []
+        why = "vendor/ was missing"
+        if stale:
+            name, have, want = stale[0]
+            why = (f"vendor/ was out of date ({name} {have} installed, composer.lock wants {want}"
+                   + (f"; {len(stale) - 1} more packages differ" if len(stale) > 1 else "") + ")")
+        if not has_vendor or stale:
+            donor = fm.find_vendor_donor(rec["repo"], lock, wt)
+            if rep.dry:
+                rep.fix(("would replace the out-of-date vendor/ " if stale else "would copy vendor/ ")
+                        + (f"from {donor}" if donor else "with composer install"))
+            else:
+                if stale:
+                    real = os.path.realpath(vendor)
+                    if os.path.dirname(real) != os.path.realpath(wt) or os.path.basename(real) != "vendor":
+                        raise RuntimeError(f"refusing to remove {vendor}: it is not the vendor folder of {wt}")
+                    shutil.rmtree(vendor) if not os.path.islink(vendor) else os.remove(vendor)
+                if donor and not os.path.exists(vendor):
+                    fm.run(["cp", "-a", "--reflink=auto", os.path.join(donor, "vendor"), vendor])
+                    rec["vendor_from"] = donor
+                    rep.fix(f"{why}; replaced it with a copy from {donor} (same composer.lock)" if stale
+                            else f"{why}; copied it from {donor} (same composer.lock)")
+                else:
+                    need_composer = why
     if rep.dry:
         if fm.container_state(rec) != "running":
             rep.fix(f"would start the container {rec['container']}")
@@ -426,7 +623,7 @@ def complete_run(profile, common, rec, rep, readd_worktree=True):
         rep.fix(line)
     if need_composer:
         fm.exec_in(rec, "composer", "install", "--no-interaction", "--prefer-dist", user=rec["exec_user"])
-        rep.fix("vendor/ was missing; ran composer install in the container")
+        rep.fix(f"{need_composer}; ran composer install in the container")
     for path, text in wrapper_texts(profile, rec).items():
         try:
             with open(path) as f:
