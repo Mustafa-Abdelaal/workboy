@@ -303,7 +303,7 @@ The page shows the data folder as a file browser (Markdown rendered), every run 
 ### Reviewing a PR end to end
 
 1. **Start.** From the repo's folder: `workboy review start feature/eta-statement 17705 --spec story.md`. It sets up the worktree (for PMS with its own test database), then runs the stages: a change map (Haiku), a planner (Sonnet) that splits big PRs into at most four pieces, a rule sweep, reviewers (Sonnet, up to three at once), a deep check (Opus) on money, permissions, sync and migration lines and every Critical or Major finding, and a script that merges and numbers the findings.
-2. **Read.** Open `data/reviews/<key>/CHANGES.md` first (what the PR does, its files by layer, what QC should test), then `REVIEW-<date>.md`: a short box at the top, a summary table, then one section per finding (`### F1 · Major · TX3 · title`) with where, what's wrong, why it matters, how likely, how to make it happen and how to fix it.
+2. **Read.** Open `data/reviews/<key>/CHANGES.md` first (what the PR does, the routes and screens, the schema, the flows, the files by flow, what QC should test), then `REVIEW-<date>.md`: a short box at the top, a summary table, then one section per finding (`### F1 · Major · TX3 · title`) with where, what's wrong, why it matters, how likely, how to make it happen and how to fix it.
 3. **Write verdicts.** Each finding ends with the template line `Verdict: approve | reject · reason:`. Replace it with one of:
 
        Verdict: approve · reason: real bug, two refunds can run at once
@@ -370,7 +370,7 @@ All in `data/reviews/<key>/`.
 | `setup.json` | Everything the setup found: the PR, its threads, changed files, kinds, rule files, entry points, costs |
 | `SETUP.md` | A plain summary of the setup, and why it parked if it did |
 | `spec.md` | The `--spec` text, when given |
-| `CHANGES.md` | The change map: what the PR does, the top things to look at, one block per file (by layer) with its methods, why and watch-out points, and one section per route or screen with its risk and a numbered list of QC tests. A correction from a reviewer or the deep check replaces the entry and takes any point it disproves out of every other place that repeats it |
+| `CHANGES.md` | The change map, in this order: a read-this-first box and what the PR does; a table of routes and screens (screen, method, URI, severity, what changed) with the top things to look at; the schema changes, each migration with its `up()` code copied from the worktree; the flows, most important first, as short numbered stories; every file grouped by flow (one line per method, starting Added or Changed), then one table of tests; and QC checks by screen, written in screen names for QC to run as they are. Class names in backticks carry a hover title with the full class name. A correction from a reviewer or the deep check replaces the entry and takes any point it disproves out of every other place that repeats it (flows are not corrected). An old-shape map still renders, with files grouped by layer |
 | `REVIEW-<date>.md` | The review you read and fill in; a second one the same day is `REVIEW-<date>-2.md` |
 | `REVIEW-<date>.json` | The same findings as data, used for posting |
 | `RECORD.md` | Every round, every finding's status and every PR thread, across reviews |

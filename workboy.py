@@ -420,6 +420,78 @@ def container_state(rec):
     return p.stdout.strip() if p.returncode == 0 else "absent"
 
 
+CONTAINER_WAIT_STEPS = 30   # polls of 2 seconds: about 60 seconds for a started container to be "running"
+
+
+def nap(seconds):
+    time.sleep(seconds)   # one place to patch, so tests never wait
+
+
+def ensure_container_running(rec):
+    """Start the run's container when it is stopped or gone (compose up, no build) and wait until it is running.
+    Returns a plain line saying what was done, or None when it already ran. Raises when it cannot be started."""
+    state = container_state(rec)
+    if state == "running":
+        return None
+    if not rec.get("project") or not rec.get("compose_file") or not os.path.isfile(rec["compose_file"]):
+        raise WorkboyError(f"container {rec['container']} is {state} and cannot be started: the run's compose file "
+                           f"({rec.get('compose_file')}) is gone; remove the run and start the review again")
+    p = run(compose_cmd(rec, "up", "-d", "--no-build"), check=False)
+    if p.returncode != 0:
+        raise WorkboyError(f"container {rec['container']} was {state} and `docker compose up` failed: "
+                           f"{(p.stderr or p.stdout or '').strip()[-300:]}")
+    for _ in range(CONTAINER_WAIT_STEPS):
+        if container_state(rec) == "running":
+            return f"container {rec['container']} was {state}; started it"
+        nap(2)
+    raise WorkboyError(f"container {rec['container']} was {state} and did not reach 'running' within "
+                       f"{CONTAINER_WAIT_STEPS * 2} seconds after `docker compose up`")
+
+
+def ensure_mysql_running(profile):
+    """Start the shared MySQL container when it is stopped. Returns a plain line, or None when it already ran."""
+    name = getattr(profile, "MYSQL_CONTAINER", None)
+    if not name:
+        return None
+    def state():
+        p = run(["docker", "inspect", "-f", "{{.State.Status}}", name], check=False)
+        return p.stdout.strip() if p.returncode == 0 else "absent"
+    st = state()
+    if st == "running":
+        return None
+    if st == "absent":
+        raise WorkboyError(f"the shared MySQL container {name} does not exist; start the shared stack first")
+    p = run(["docker", "start", name], check=False)
+    if p.returncode != 0:
+        raise WorkboyError(f"the shared MySQL container {name} was {st} and `docker start` failed: "
+                           f"{(p.stderr or p.stdout or '').strip()[-300:]}")
+    for _ in range(CONTAINER_WAIT_STEPS):
+        if state() == "running" and run(["docker", "exec", name, "true"], check=False).returncode == 0:
+            return f"the shared MySQL container {name} was {st}; started it"
+        nap(2)
+    raise WorkboyError(f"the shared MySQL container {name} did not reach 'running' within {CONTAINER_WAIT_STEPS * 2} seconds")
+
+
+def heal_environment(profile, rec):
+    """Make a run's environment ready again before it is checked: MySQL started, the container started, recorded
+    databases that vanished created again (empty; the tests load their own schema). Creates and starts only, never
+    drops. Returns one plain line per repair."""
+    lines = []
+    if rec.get("profile", "pms") != "pms" or not rec.get("container"):
+        return lines
+    line = ensure_mysql_running(profile)
+    if line:
+        lines.append(line)
+    line = ensure_container_running(rec)
+    if line:
+        lines.append(line)
+    for name in dict.fromkeys((rec.get("databases") or {}).values()):
+        if not database_exists(profile, name):
+            create_database(profile, name)   # keeps its own name guards
+            lines.append(f"database {name} was missing; created it empty")
+    return lines
+
+
 def exec_in(rec, *cmd, user=None, check=True):
     args = ["exec", "-T"]
     if user:
@@ -573,8 +645,12 @@ def cmd_new(args, profile):
         raise WorkboyError(f"base '{base}' is not a known commit")
     if git(main_dir, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0:
         raise WorkboyError(f"branch '{branch}' already exists")
+    reuse = bool(getattr(args, "reuse_databases", False))   # a review heals its own leftovers: same names, no other run uses them
+    if reuse:
+        in_use = {v for r in all_runs(common) if r.get("status") != "closed" and r.get("slug") != slug
+                  for v in list((r.get("databases") or {}).values()) + list((r.get("planned_databases") or {}).values())}
     for key in dbs:
-        if database_exists(profile, dbs[key]):
+        if database_exists(profile, dbs[key]) and not (reuse and dbs[key] not in in_use):
             raise WorkboyError(f"database {dbs[key]} already exists; not touching it")
     env_src = os.path.join(main_dir, ".env")
     envt_src = os.path.join(main_dir, ".env.testing")
@@ -622,10 +698,11 @@ def cmd_new(args, profile):
 
     say("[2/8] databases")
     for key in dbs:
-        create_database(profile, dbs[key])
+        if not (reuse and database_exists(profile, dbs[key])):
+            create_database(profile, dbs[key])
         rec["databases"][key] = dbs[key]
         save_run(common, rec)
-    say(f"      created {', '.join(dbs.values())}")
+    say(f"      created {', '.join(dbs.values())}" + (" (existing ones from an earlier run of this review reused)" if reuse else ""))
 
     say("[3/8] .env and .env.testing")
     allowed = profile.allowed_databases(dbs)

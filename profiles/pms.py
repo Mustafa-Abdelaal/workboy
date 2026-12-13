@@ -181,12 +181,12 @@ def patch_phpunit_xml(text, test_db):
 
 # ---- hooks the pipeline engine calls (the engine passes the workboy module as `fm`)
 
-def provision(fm, slug, base, branch, repo):
+def provision(fm, slug, base, branch, repo, reuse_databases=False):
     """The phase 1 `worktree new` path, unchanged. Returns the run record."""
     import argparse
     import sys
     me = sys.modules[__name__]
-    fm.cmd_new(argparse.Namespace(slug=slug, base=base, branch=branch, repo=repo), me)
+    fm.cmd_new(argparse.Namespace(slug=slug, base=base, branch=branch, repo=repo, reuse_databases=reuse_databases), me)
     _, common = fm.resolve_repo(repo)
     rec = fm.load_run(common, slug)
     write_wrappers(fm, rec)

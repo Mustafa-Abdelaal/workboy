@@ -20,6 +20,15 @@ Stages, in order (the plan's "workboy review" section):
 Every finding is checked against a schema; one that misses a field goes back to its writer once, then is marked
 incomplete. Agents read the worktree and run read-only git; none of them writes a file. Posting and the owner's
 verdicts are part 3.
+
+CHANGES.md class hover links. To add them to a hand-written CHANGES.md (every backticked class name alone, like
+`InsuranceInvoiceReview`, becomes [`InsuranceInvoiceReview`](# "App\\Livewire\\Landlord\\InsuranceInvoiceReview")):
+
+    python3 -c "import review_stages as r; p='CHANGES.md'; i=r.class_index('/path/to/worktree', ['app/A.php']); \\
+        open(p,'w').write(r.linkify_classes(open(p).read(), i))"
+
+`class_index(worktree_path, changed_files)` maps a short class name to its full name (changed files first, then app/
+and tests/ by file name, unique names only); `changed_files` are paths or dicts with a `path`.
 """
 
 import concurrent.futures
@@ -391,7 +400,9 @@ def change_map(run):
 
 def normalise_map(data, files):
     """The change map as the renderer uses it. Older answers (one `unusual` paragraph per file, `qc` as one string,
-    a flat `unusual` list) are split into the same lists, so `review run --reparse` lays old reviews out the new way."""
+    a flat `unusual` list, routes with only a `route` string, no flows) are split into the same lists, so
+    `review run --reparse` lays old reviews out the new way. New keys: routes[] screen, method, uri, qc as
+    {title, setup, do, expect}; flows[] name, steps, small, files; file methods[] `change` (added or changed)."""
     by_path = {}
     for e in data.get("files") or []:
         if isinstance(e, dict) and e.get("path"):
@@ -402,15 +413,34 @@ def normalise_map(data, files):
         layer = e.get("layer") if e.get("layer") in LAYER_ORDER else guess_layer(f)
         risk = norm(e.get("risk")).lower()
         watch = e.get("watch_out") if e.get("watch_out") is not None else e.get("unusual")
-        out_files.append({"path": f["path"], "status": status_word(f["status"]), "layer": layer,
+        status = status_word(f["status"])
+        out_files.append({"path": f["path"], "status": status, "layer": layer,
                           "added": f.get("added"), "deleted": f.get("deleted"),
                           "what": strip_size(e.get("what")) or "(no summary from the change map)", "why": norm(e.get("why")),
-                          "methods": method_points(e.get("methods")), "watch_out": split_points(watch),
+                          "methods": method_points(e.get("methods"), default_change(status)), "watch_out": split_points(watch),
                           "risk": risk if risk in ("high", "medium", "low") else None, "corrected": False})
-    routes = [normalise_route(r) for r in data.get("routes") or [] if isinstance(r, dict) and r.get("route")]
+    routes = [normalise_route(r) for r in data.get("routes") or [] if isinstance(r, dict) and (r.get("screen") or r.get("route"))]
     top = data.get("top") if data.get("top") is not None else data.get("unusual")
     return {"summary": norm(data.get("summary")) or "(no summary from the change map)", "files": out_files,
-            "routes": routes, "top": top_points(top), "summary_corrected": False}
+            "routes": routes, "flows": normalise_flows(data.get("flows"), files), "top": top_points(top),
+            "summary_corrected": False}
+
+
+def default_change(status):
+    return "Added" if status == "new" else "Changed"
+
+
+def normalise_flows(value, files):
+    """Flows as {name, steps, small, files}, files only those in the PR. Flows are never corrected by reviewers."""
+    known = {f["path"] for f in files}
+    out = []
+    for fl in value or []:
+        if not isinstance(fl, dict) or not norm(fl.get("name")):
+            continue
+        paths = [p for p in (fl.get("files") or []) if isinstance(p, str) and p in known]
+        out.append({"name": norm(fl["name"]), "steps": split_points(fl.get("steps"), sentences=False),
+                    "small": norm(fl.get("small")), "files": paths})
+    return out
 
 
 SIZE_FILLER_RE = re.compile(r"^New\b[^.]{0,30}?\b\d+ lines(?:\.|,(?: and)?)\s*")
@@ -422,10 +452,50 @@ def strip_size(text):
     return text[:1].upper() + text[1:]
 
 
+QC_LABELS_RE = re.compile(r"(?i)\b(setup|action|do|expect(?:ed)?)\s*:\s*")
+
+
+def qc_items(value):
+    """QC checks as [{title, setup, do, expect}]. Accepts the new dicts, or the old strings (one check each, or a
+    numbered list in one string) with "Setup: ... Action: ... Expect: ..." split on those labels."""
+    out = []
+    for v in value if isinstance(value, (list, tuple)) else split_points(value, sentences=False):
+        if isinstance(v, dict):
+            item = {k: norm(v.get(k)) for k in ("title", "setup", "do", "expect")}
+            item["do"] = item["do"] or norm(v.get("action"))
+            if not item["title"]:
+                item["title"] = first_sentence(item["do"] or item["setup"] or item["expect"])
+        elif isinstance(v, str) and norm(v):
+            text = norm(v)
+            marks = list(QC_LABELS_RE.finditer(text))
+            item = {"title": "", "setup": "", "do": "", "expect": ""}
+            if marks:
+                head = text[:marks[0].start()].strip(" .:;-")
+                for i, m in enumerate(marks):
+                    end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+                    key = {"setup": "setup", "action": "do", "do": "do"}.get(m.group(1).lower(), "expect")
+                    item[key] = text[m.end():end].strip()
+                item["title"] = head or first_sentence(item["do"] or item["setup"] or item["expect"])
+            else:
+                item["title"] = text
+        else:
+            continue
+        if item["title"]:
+            out.append(item)
+    return out
+
+
+def qc_text(q):
+    return " ".join(q[k] for k in ("title", "setup", "do", "expect") if q.get(k))
+
+
 def normalise_route(r):
-    return {"route": norm(r["route"]), "what_changed": norm(r.get("what_changed")), "risk": norm(r.get("risk")).lower() or None,
-            "risk_reason": norm(r.get("risk_reason")), "qc": split_points(r.get("qc"), sentences=False),
-            "corrected": r.get("corrected") or False}
+    screen = norm(r.get("screen")) or norm(r.get("route"))
+    method = norm(r.get("method")).upper()
+    return {"screen": screen, "route": norm(r.get("route")) or screen, "method": method or None,
+            "uri": norm(r.get("uri")).strip("`") or None, "what_changed": norm(r.get("what_changed")),
+            "risk": norm(r.get("risk")).lower() or None, "risk_reason": norm(r.get("risk_reason")),
+            "qc": qc_items(r.get("qc")), "corrected": r.get("corrected") or False}
 
 
 def top_points(value):
@@ -438,14 +508,22 @@ def top_points(value):
     return out
 
 
-def method_points(value):
+CHANGE_WORDS = ("Added", "Changed", "Removed", "Renamed", "Moved")
+
+
+def method_points(value, default="Changed"):
+    """One line per method, keyword first: "Added `foo()`: does X". The keyword comes from the method's `change`
+    ("added" or "changed"), else `default` (Added for a new file, Changed otherwise)."""
     out = []
     for m in value or []:
         if isinstance(m, dict) and (m.get("name") or m.get("does")):
             name = norm(m.get("name")).strip("`")
-            out.append((f"`{name}`: " if name else "") + norm(m.get("does")))
+            word = {"added": "Added", "changed": "Changed", "removed": "Removed"}.get(norm(m.get("change")).lower(), default)
+            does = norm(m.get("does"))
+            out.append(f"{word} `{name}`" + (f": {does}" if does else "") if name else does)
         elif isinstance(m, str) and norm(m):
-            out.append(norm(m))
+            text = norm(m)
+            out.append(text if text.split(" ", 1)[0] in CHANGE_WORDS else f"{default} {text}")
     return out
 
 
@@ -539,7 +617,8 @@ def guess_layer(f):
 def apply_corrections(cmap, corrections, who):
     """Corrections from a reviewer or the deep check, applied per entry. Returns how many were applied.
     A point a correction takes away (a watch-out no longer in the file's list, or one named in `dropped`) is also taken
-    out of every other place that repeats it: the top list, and the QC steps of routes this batch did not rewrite."""
+    out of every other place that repeats it: the top list, and the QC steps of routes this batch did not rewrite.
+    Routes are matched on `screen` (or the old `route`). Flows (their steps and file lists) are not corrected."""
     n = 0
     files = {f["path"]: f for f in cmap["files"]}
     removed, kept_now, rewritten, touched = [], [], set(), set()
@@ -552,7 +631,7 @@ def apply_corrections(cmap, corrections, who):
                 if c.get(k):
                     e[k] = clean_sentences(c[k]) or (e[k] if k == "what" else "")
             if c.get("methods"):
-                e["methods"] = method_points(c["methods"])
+                e["methods"] = method_points(c["methods"], default_change(e["status"]))
             watch_key = "watch_out" if "watch_out" in c else "unusual" if "unusual" in c else None
             dropped = split_points(c.get("dropped"), sentences=False) if isinstance(c.get("dropped"), str) else \
                 split_points(c.get("dropped"))
@@ -567,10 +646,11 @@ def apply_corrections(cmap, corrections, who):
             e["corrected"] = who
             touched.add(e["path"])
             n += 1
-        elif c.get("route"):
-            r = next((r for r in cmap["routes"] if r["route"] == norm(c["route"])), None)
+        elif c.get("screen") or c.get("route"):
+            key = norm(c.get("screen") or c.get("route"))
+            r = next((r for r in cmap["routes"] if key in (r["screen"], r["route"])), None)
             if r is None:
-                r = normalise_route({"route": c["route"]})
+                r = normalise_route({"screen": key})
                 cmap["routes"].append(r)
             for k in ("what_changed", "risk_reason"):
                 if c.get(k):
@@ -578,9 +658,12 @@ def apply_corrections(cmap, corrections, who):
             if c.get("risk"):
                 r["risk"] = norm(c["risk"]).lower()
             if c.get("qc"):
-                r["qc"] = [q for q in split_points(c["qc"], sentences=False) if not CHATTER_RE.search(q)]
+                r["qc"] = [q for q in qc_items(c["qc"]) if not CHATTER_RE.search(qc_text(q))]
+            for k in ("method", "uri"):
+                if c.get(k):
+                    r[k] = norm(c[k]).upper() if k == "method" else norm(c[k]).strip("`")
             r["corrected"] = who
-            rewritten.add(r["route"])
+            rewritten.add(r["screen"])
             n += 1
         elif c.get("summary"):
             cmap["summary"], cmap["summary_corrected"] = clean_sentences(c["summary"]) or cmap["summary"], who
@@ -593,19 +676,22 @@ def apply_corrections(cmap, corrections, who):
             if e["path"] not in touched:
                 e["watch_out"] = [p for p in e["watch_out"] if not gone(p)]
         for r in cmap["routes"]:
-            if r["route"] not in rewritten:
-                r["qc"] = [q for q in r["qc"] if not gone(q)]
+            if r["screen"] not in rewritten:
+                r["qc"] = [q for q in r["qc"] if not gone(qc_text(q))]
     return n
 
 
 TOP_LIMIT = 5
+NOT_A_FEATURE_FLOW = ("not part of", "other change", "unrelated")
+FOLLOW_RE = re.compile(r"(?i)\b(imports?|namespace|renam\w+|moved|move of)\b")
+TEST_LAYER, SCHEMA_LAYER = "tests", "migrations"
 
 
 def size_words(f):
     a, d = f.get("added"), f.get("deleted")
     if a is None:
         return None
-    return f"{a} lines" if f["status"] == "new" else f"+{a} / -{d or 0} lines"
+    return f"{a} lines" if f["status"] == "new" else f"+{a} -{d or 0}"
 
 
 def first_sentence(text):
@@ -615,29 +701,16 @@ def first_sentence(text):
 def render_file(f):
     path = f["path"]
     folder, name = (path.rsplit("/", 1) if "/" in path else ("", path))
-    head = " · ".join(x for x in (f"`{name}`", f["status"], size_words(f)) if x)
-    out = [f"#### {head}" + (" *(corrected)*" if f.get("corrected") else "")]
+    head = ", ".join(x for x in (f["status"], size_words(f), "corrected" if f.get("corrected") else None) if x)
+    out = [f"#### `{name}` ({head})"]
     if folder:
         out.append(f"`{folder}/`")
-    out += ["", f["what"], ""]
-    if f.get("methods"):
-        out += [f"- {m}" for m in f["methods"]] + [""]
+    out.append("")
+    out += [f"- {m}" for m in f.get("methods") or []] or [f"- {f['what']}"]
     if f.get("why"):
-        out += [f"**Why:** {f['why']}", ""]
-    if f.get("watch_out"):
-        out += ["**Watch out:**", ""] + [f"- {p}" for p in f["watch_out"]] + [""]
-    return out
-
-
-def render_route(r):
-    out = [f"### {r['route']}" + (" *(corrected)*" if r.get("corrected") else ""), ""]
-    if r.get("what_changed"):
-        out += [f"**What changed:** {r['what_changed']}", ""]
-    risk = r.get("risk") or "not given"
-    out += [f"**Risk: {risk}.**" + (f" {r['risk_reason']}" if r.get("risk_reason") else ""), ""]
-    if r.get("qc"):
-        out += ["**QC should test:**", ""] + [f"{i + 1}. {q}" for i, q in enumerate(r["qc"])] + [""]
-    return out
+        out.append(f"- **Why:** {f['why']}")
+    out += [f"- **Watch out:** {p}" for p in f.get("watch_out") or []]
+    return out + [""]
 
 
 def render_top(cmap):
@@ -649,48 +722,308 @@ def render_top(cmap):
     return out
 
 
+def severity_word(risk):
+    return f"**{risk.capitalize()}**" if risk else "-"
+
+
+def render_routes_table(cmap):
+    out = ["| # | Screen | Method | URI | Severity | What changed |", "|---|--------|--------|-----|----------|--------------|"]
+    for i, r in enumerate(cmap["routes"], 1):
+        what = r.get("what_changed") or "-"
+        if r.get("corrected"):
+            what += " (corrected)"
+        uri = f"`{cell(r['uri'])}`" if r.get("uri") else "-"
+        out.append(f"| {i} | {cell(r['screen'])} | {cell(r.get('method') or '-')} | {uri} | {severity_word(r.get('risk'))} | {cell(what)} |")
+    return out
+
+
+def up_body(worktree, path):
+    """The text of a migration's `up()` method (from the line with `function up` to just before `function down`),
+    or "" when the file cannot be read or has no `up()`."""
+    try:
+        with open(os.path.join(worktree, path), errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except (OSError, TypeError):
+        return ""
+    start = next((i for i, l in enumerate(lines) if "function up" in l), None)
+    if start is None:
+        return ""
+    end = next((i for i in range(start + 1, len(lines)) if "function down" in lines[i]), len(lines))
+    body = lines[start:end]
+    # A docblock or attribute written above down() is cut with it.
+    while body and (not body[-1].strip() or re.match(r"^\s*(/\*|\*|//|#\[)", body[-1])):
+        body.pop()
+    indent = min((len(l) - len(l.lstrip()) for l in body if l.strip()), default=0)
+    return "\n".join(l[indent:] for l in body)
+
+
+def migration_table(body, path):
+    m = re.search(r"Schema::\w+\(\s*['\"]([\w.]+)['\"]", body)
+    if m:
+        return m.group(1)
+    m = re.search(r"_(?:to|from|in|on)_(\w+?)_table\.php$|create_(\w+?)_table\.php$", path)
+    return (m.group(1) or m.group(2)) if m else None
+
+
+def render_schema(cmap, worktree):
+    migs = [f for f in cmap["files"] if f["layer"] == SCHEMA_LAYER and f["status"] != "deleted"]
+    if not migs:
+        return ["No migrations in this PR.", ""]
+    multi = any("landlord" in f["path"].lower() for f in migs)
+    out = []
+    for f in migs:
+        body = up_body(worktree, f["path"]) if worktree else ""
+        db = "Landlord DB" if "landlord" in f["path"].lower() else ("Tenant DB" if multi or "tenant" in f["path"].lower() else "Database")
+        table = migration_table(body, f["path"])
+        size = ", ".join(x for x in (f["status"], size_words(f)) if x)
+        out += [f"**{db}" + (f", table `{table}`" if table else "") + f":** {f['what']}",
+                f"`{f['path']}` ({size})", ""]
+        if body:
+            out += ["```php", body, "```", ""]
+    watch = [p for f in migs for p in f.get("watch_out") or []]
+    if watch:
+        out += ["**Watch out**", ""] + [f"- {p}" for p in watch] + [""]
+    return out
+
+
+def is_feature_flow(name):
+    return not norm(name).lower().startswith(NOT_A_FEATURE_FLOW)
+
+
+def flow_titles(flows):
+    """[(flow, heading)]: "Flow 1. name" for each feature flow, the plain name for one like "Not part of this feature"."""
+    out, n = [], 0
+    for fl in flows:
+        if is_feature_flow(fl["name"]):
+            n += 1
+            out.append((fl, f"Flow {n}. {fl['name']}"))
+        else:
+            out.append((fl, fl["name"]))
+    return out
+
+
+def render_flows(cmap):
+    flows = cmap.get("flows") or []
+    if not flows:
+        return ["No flows were given for this map. Section 4 lists the files by layer.", ""]
+    titles = flow_titles(flows)
+    n = sum(1 for fl in flows if is_feature_flow(fl["name"]))
+    out = [f"{n} flow{'s' if n != 1 else ''}. Each one says how the pieces connect. Method-level detail is in section 4.", ""]
+    for fl, title in titles:
+        out += [f"## {title}", ""]
+        if is_feature_flow(fl["name"]):
+            out += [f"{i}. {step}" for i, step in enumerate(fl["steps"], 1)]
+        else:
+            out += [f"- {step}" for step in fl["steps"]]
+        if fl["steps"]:
+            out.append("")
+        small = re.sub(r"(?i)^small supporting changes:\s*", "", fl.get("small") or "")
+        if small:
+            out += [f"Small supporting changes: {small}", ""]
+    return out
+
+
+def file_groups(cmap):
+    """[(heading, [file entries])] for section 4: per flow in the model's order, then "Other changes"; per layer when
+    the map has no flows. Migrations (section 2) and tests (the Tests table) are left out."""
+    shown = [f for f in cmap["files"] if f["layer"] not in (SCHEMA_LAYER, TEST_LAYER)]
+    by_path = {f["path"]: f for f in shown}
+    groups, seen = [], set()
+    if cmap.get("flows"):
+        for fl, title in flow_titles(cmap["flows"]):
+            entries = [by_path[p] for p in fl["files"] if p in by_path and p not in seen]
+            seen.update(f["path"] for f in entries)
+            groups.append([title, entries])
+        rest = [f for f in shown if f["path"] not in seen]
+        if rest:
+            other = next((g for g in groups if g[0].lower() == "other changes"), None)
+            if other:
+                other[1] += rest
+            else:
+                groups.append(["Other changes", rest])
+    else:
+        for layer in LAYER_ORDER:
+            entries = [f for f in shown if f["layer"] == layer]
+            if entries:
+                groups.append([layer.capitalize(), entries])
+    return [(t, e) for t, e in groups if e]
+
+
+def render_tests(cmap):
+    tests = [f for f in cmap["files"] if f["layer"] == TEST_LAYER]
+    if not tests:
+        return []
+    def change(f):
+        size = size_words(f)
+        return f"{f['status'].capitalize()}" + (f", {size}" if size else "") + f". {f['what']}"
+    follow = [f for f in tests if FOLLOW_RE.search(f["what"]) and not f.get("methods") and f["status"] != "new"]
+    rows = []
+    if len(follow) > 1:
+        names = ", ".join(f"`{f['path'].rsplit('/', 1)[-1]}`" for f in follow)
+        rows.append(f"| {len(follow)} test files: {names} | {cell(first_sentence(follow[0]['what']))} Each changed by one or two lines. |")
+    else:
+        follow = []
+    rows += [f"| `{f['path']}` | {cell(change(f))} |" for f in tests if f not in follow]
+    return ["## Tests", "", "| File | Change |", "|---|---|"] + rows + [""]
+
+
+def render_qc(cmap):
+    out = []
+    for r in cmap["routes"]:
+        if not r.get("qc"):
+            continue
+        out += [f"## {r['screen']}", ""]
+        for q in r["qc"]:
+            out.append(f"- [ ] **{q['title']}**")
+            for label, key in (("Setup", "setup"), ("Do", "do"), ("Expect", "expect")):
+                if q.get(key):
+                    out.append(f"  - **{label}:** {q[key]}")
+        out.append("")
+    return out or ["No QC checks were given.", ""]
+
+
 def render_changes(setup, cmap):
     pr, files = setup.get("pr") or {}, setup.get("changed_files") or []
     added = sum(f.get("added") or 0 for f in files)
     deleted = sum(f.get("deleted") or 0 for f in files)
     by = cmap.get("drafted_by") or "nobody (the model gave no answer)"
+    worktree = (setup.get("worktree") or {}).get("path")
     out = [f"# What changed: {pr.get('title', setup['key'])}", "",
-           f"> **Read this first.** The map of PR {pr.get('id')} ({pr.get('source_branch')} into {pr.get('target_branch')}): "
-           f"{len(files)} files, {added} lines added and {deleted} removed, up to commit `{(setup['shas'].get('feature') or '')[:10]}`.",
-           f"> Drafted by {by} from the diff. Entries marked *corrected* were fixed by a reviewer or the deep check "
-           "after reading the code.", "",
-           "## What this PR does", "", cmap["summary"] + (" *(corrected)*" if cmap.get("summary_corrected") else ""), ""]
-    out += ["## Top things to look at", ""]
-    out += render_top(cmap) or ["Nothing stood out."]
-    out += ["", "## Files, by layer", ""]
-    for layer in LAYER_ORDER:
-        group = [f for f in cmap["files"] if f["layer"] == layer]
-        if not group:
-            continue
-        out += [f"### {layer.capitalize()}", ""]
-        for f in group:
-            out += render_file(f)
-    out += ["## Routes and screens affected", ""]
+           "> **Read this first**",
+           f"> PR {pr.get('id')}, `{pr.get('source_branch')}` into {pr.get('target_branch')}. {len(files)} files, "
+           f"+{added} -{deleted}, up to commit `{(setup['shas'].get('feature') or '')[:10]}`.",
+           "> Order: routes table, schema, the flows (most important first), file by file, then QC checks written in screen names.",
+           f"> Drafted by {by} from the diff. \"(corrected)\" means a reviewer or the deep check fixed the entry after reading the code.",
+           "", "**What the PR does:** " + cmap["summary"] + (" (corrected)" if cmap.get("summary_corrected") else ""), "",
+           "---", "", "# 1. Routes and screens affected", ""]
     if cmap["routes"]:
-        out += ["| Route or screen | Risk |", "|---|---|"]
-        out += [f"| {cell(r['route'])} | {cell(r.get('risk') or '?')} |" for r in cmap["routes"]]
-        out.append("")
-        for r in cmap["routes"]:
-            out += render_route(r)
+        out += render_routes_table(cmap) + [""]
     else:
         out += ["None found.", ""]
+    out += ["**Look at first**", ""] + (render_top(cmap) or ["- Nothing stood out."]) + ["", "---", "",
+            "# 2. Schema changes", ""] + render_schema(cmap, worktree) + ["---", "",
+            "# 3. The flows, most important first", ""] + render_flows(cmap) + ["---", "",
+            "# 4. File by file, grouped by flow" if cmap.get("flows") else "# 4. File by file, grouped by layer", "",
+            "Each file: status and size, its folder, then one line per method (Added or Changed), then why and watch-outs.", ""]
+    for title, entries in file_groups(cmap):
+        out += [f"## {title}", ""]
+        for f in entries:
+            out += render_file(f)
+    out += render_tests(cmap)
     if setup.get("auto_resolved"):
         out += ["## Lines written by the automatic conflict fix", "",
                 "The branch conflicted with the target; Haiku merged these lines, not the author:", ""]
         for a in setup["auto_resolved"]:
+            if a.get("method") == "ours (lock file)":
+                out.append(f"- `{a['file']}` taken from the review branch ({a['method']}), not merged")
+                continue
             out.append(f"- `{a['file']}` lines " + ", ".join(f"{s}-{e}" for s, e in a.get("lines") or []))
         out.append("")
     if cmap.get("cut"):
-        out += [f"The diff of {len(cmap['cut'])} large file(s) was cut short for the draft: "
-                + ", ".join(f"`{p}`" for p in cmap["cut"][:20]) + "."]
+        out += [f"**Draft limit:** the diff of {len(cmap['cut'])} large file(s) was cut short for the draft: "
+                + ", ".join(f"`{p}`" for p in cmap["cut"][:20]) + ". Their entries are less certain.", ""]
+    out += ["---", "", "# 5. QC checks, by screen", "",
+            "Written to send to QC as is. Screens are in the same order as the routes table. Tick a box when it passes.", ""]
+    out += render_qc(cmap)
     while out and out[-1] == "":
         out.pop()
-    return "\n".join(out) + "\n"
+    text = "\n".join(out) + "\n"
+    return linkify_classes(text, class_index(worktree, files))
+
+
+# ---- class names with a hover title
+
+CLASS_RE = re.compile(r"(?<![\[\w`])`([A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*)`(?![\]\w`])")
+NAMESPACE_RE = re.compile(r"^namespace\s+([\w\\]+)\s*;", re.M)
+DECLARATION_RE = re.compile(r"^\s*(?:(?:final|abstract|readonly)\s+)*(?:class|trait|enum|interface)\s+(\w+)", re.M)
+
+
+def declared_class(path):
+    """The full class name declared in a PHP file, or None."""
+    try:
+        with open(path, errors="replace") as fh:
+            text = fh.read(20000)
+    except (OSError, TypeError):
+        return None
+    decl = DECLARATION_RE.search(text)
+    if not decl:
+        return None
+    ns = NAMESPACE_RE.search(text)
+    return (ns.group(1) + "\\" if ns else "") + decl.group(1)
+
+
+class ClassIndex(dict):
+    """Short class name to full class name. Holds the changed files up front; `get` falls back to app/ and tests/ by
+    file name, only when exactly one file there carries the name. A name two changed files share is left out."""
+
+    def __init__(self, worktree):
+        super().__init__()
+        self.worktree, self._by_name, self._missing = worktree, None, set()
+
+    def lookup(self, name):
+        if name in self:
+            return self[name]
+        if not self.worktree or name in self._missing or name in self.ambiguous:
+            return None
+        if self._by_name is None:
+            self._by_name = {}
+            for top in ("app", "tests"):
+                for root, _dirs, names in os.walk(os.path.join(self.worktree, top)):
+                    for n in names:
+                        if n.endswith(".php"):
+                            self._by_name.setdefault(n[:-4], []).append(os.path.join(root, n))
+        paths = self._by_name.get(name) or []
+        full = declared_class(paths[0]) if len(paths) == 1 else None
+        if full and full.rsplit("\\", 1)[-1] == name:
+            self[name] = full
+            return full
+        self._missing.add(name)
+        return None
+
+    ambiguous = frozenset()
+
+
+def class_index(worktree_path, changed_files):
+    """A ClassIndex for the worktree: the classes of `changed_files` (paths or dicts with a `path`) first, the rest of
+    app/ and tests/ on demand. An empty index when the worktree is missing."""
+    idx = ClassIndex(worktree_path if worktree_path and os.path.isdir(worktree_path) else None)
+    if not idx.worktree:
+        return idx
+    seen, clash = {}, set()
+    for f in changed_files or []:
+        path = f.get("path") if isinstance(f, dict) else f
+        if not isinstance(path, str) or not path.endswith(".php"):
+            continue
+        full = declared_class(os.path.join(idx.worktree, path))
+        if not full:
+            continue
+        short = full.rsplit("\\", 1)[-1]
+        if short in seen and seen[short] != full:
+            clash.add(short)
+        seen[short] = full
+    idx.update({k: v for k, v in seen.items() if k not in clash})
+    idx.ambiguous = frozenset(clash)
+    return idx
+
+
+def linkify_classes(text, index):
+    """`text` with each backticked CamelCase class name that is alone in its backticks turned into a link with a hover
+    title: [`Name`](# "Full\\Name"). Method calls (`foo()`), paths, `A::B`, names inside headings, fenced code or an
+    existing link stay as they are. `index` is a dict or ClassIndex from class_index(); no index entry, no link."""
+    if index is None or (not index and not getattr(index, "worktree", None)):
+        return text
+    look = index.lookup if hasattr(index, "lookup") else index.get
+    def link(m):
+        full = look(m.group(1))
+        return f'[`{m.group(1)}`](# "{full}")' if full else m.group(0)
+    out, fenced = [], False
+    for line in text.split("\n"):
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        elif not fenced and not line.startswith("#"):
+            line = CLASS_RE.sub(link, line)
+        out.append(line)
+    return "\n".join(out)
 
 
 def cell(text):
@@ -2189,4 +2522,5 @@ def cmd_run(args, profile):
     if not ok or not (setup.get("shas") or {}).get("head"):
         raise StageError(f"review {args.key} is {setup.get('status')}; its setup must finish first "
                          f"(`workboy review resume {args.key}`)")
+    rv.heal_container(setup)   # a stopped container breaks the stages
     return run_stages(setup)

@@ -183,6 +183,11 @@ function renderMarkdown(text, baseDir) {
   for (const a of box.querySelectorAll("a[href]")) {
     try {
       const href = a.getAttribute("href");
+      if (href.trim() === "#") {   // a class-name hover: the title holds the full name; clicking does nothing
+        a.classList.add("cls");
+        a.addEventListener("click", (ev) => ev.preventDefault());
+        continue;
+      }
       if (/^[a-z]+:/i.test(href) || href.startsWith("#") || href.startsWith("//")) { a.target = "_blank"; continue; }
       const target = joinPath(baseDir, href.split("#")[0]);   // a link to another file in data/ opens it here
       if (target === undefined) { inert(a); continue; }
@@ -362,6 +367,109 @@ function decorate(box) {
     if (first && /read this first/i.test(first.textContent)) bq.classList.add("lead");
   }
   emojiPills(box);
+  try { levelPills(box); } catch { /* colour is a nicety */ }
+  highlightCode(box);
+}
+
+// ---- severity and HTTP-method colour (whole-cell matches only) and code highlighting
+const LEVEL_TONE = { critical: "crit", high: "red", major: "red", medium: "amber", minor: "amber", low: "green" };
+const METHOD_TONE = { GET: "blue", POST: "green", PUT: "amber", PATCH: "amber", DELETE: "red", CLI: "gray" };
+
+function plainOnly(node) {   // true when node holds only text, bold or italic (a nested list does not count)
+  return [...node.childNodes].every((c) => c.nodeType === Node.TEXT_NODE ||
+    (c.nodeType === Node.ELEMENT_NODE && /^(STRONG|EM)$/.test(c.tagName) && plainOnly(c)));
+}
+
+function levelPills(box) {
+  for (const cell of box.querySelectorAll("td, li")) {
+    try {
+      const isCell = cell.tagName === "TD";
+      const kids = [...cell.childNodes].filter((c) => !(isCell === false && /^(UL|OL)$/.test(c.tagName || "")));
+      const holder = document.createElement("span");
+      holder.append(...kids.map((c) => c.cloneNode(true)));
+      if (!plainOnly(holder)) continue;
+      const word = holder.textContent.trim();
+      const key = word.toLowerCase();
+      if (isCell && METHOD_TONE[word.toUpperCase()] && /^(get|post|put|patch|delete|cli)$/i.test(word)) {
+        const m = pill(word.toUpperCase(), METHOD_TONE[word.toUpperCase()], "method");
+        for (const k of kids) k.remove();
+        cell.prepend(m);
+      } else if (LEVEL_TONE[key]) {
+        for (const k of kids) k.remove();
+        cell.prepend(pill(word, LEVEL_TONE[key]));
+      }
+    } catch { /* leave the cell as it is */ }
+  }
+  for (const td of box.querySelectorAll("td")) {   // **High** leading a cell
+    const f = td.firstElementChild;
+    if (f && f.tagName === "STRONG" && f === td.firstChild && LEVEL_TONE[f.textContent.trim().toLowerCase()])
+      f.replaceWith(pill(f.textContent.trim(), LEVEL_TONE[f.textContent.trim().toLowerCase()]));
+  }
+}
+
+const PHP_KW = new Set(("abstract and array as break case catch class clone const continue declare default do echo else elseif " +
+  "enum extends final finally fn for foreach function global if implements include include_once instanceof interface " +
+  "isset list match namespace new or print private protected public readonly require require_once return static switch " +
+  "throw trait try unset use var while yield xor strict_types").split(" "));
+const PHP_CONST = new Set(["null", "true", "false", "void", "int", "string", "bool", "float", "mixed", "self", "parent"]);
+const PHP_RE = new RegExp([
+  "(?<com>\\/\\*[\\s\\S]*?(?:\\*\\/|$)|\\/\\/[^\\n]*|#(?!\\[)[^\\n]*)",
+  "(?<tag><\\?php|<\\?=|\\?>)",
+  "(?<str>'(?:\\\\.|[^'\\\\])*'?|\"(?:\\\\.|[^\"\\\\])*\"?)",
+  "(?<var>\\$[A-Za-z_]\\w*)",
+  "(?<mem>(?:->|\\?->|::)[A-Za-z_]\\w*)",
+  "(?<num>\\b\\d[\\d_]*(?:\\.\\d+)?\\b)",
+  "(?<word>[A-Za-z_\\\\][\\w\\\\]*)",
+].join("|"), "y");
+
+function phpTokens(src) {   // [[class or null, text], ...] covering src exactly
+  const out = [];
+  let i = 0, plain = "";
+  const flush = () => { if (plain) { out.push([null, plain]); plain = ""; } };
+  while (i < src.length) {
+    PHP_RE.lastIndex = i;
+    const m = PHP_RE.exec(src);
+    if (!m) { plain += src[i++]; continue; }
+    const g = m.groups;
+    let cls = null;
+    if (g.com !== undefined) cls = "tk-com";
+    else if (g.tag !== undefined) cls = "tk-tag";
+    else if (g.str !== undefined) cls = "tk-str";
+    else if (g.var !== undefined) cls = "tk-var";
+    else if (g.mem !== undefined) cls = "tk-mem";
+    else if (g.num !== undefined) cls = "tk-num";
+    else if (g.word !== undefined) {
+      const w = m[0], lw = w.toLowerCase();
+      if (PHP_KW.has(lw)) cls = "tk-kw";
+      else if (PHP_CONST.has(lw)) cls = "tk-const";
+      else if (/^\\?[A-Z]/.test(w)) cls = "tk-cls";
+    }
+    if (cls) { flush(); out.push([cls, m[0]]); } else plain += m[0];
+    i += m[0].length || 1;
+  }
+  flush();
+  return out;
+}
+
+function highlightCode(box) {
+  for (const code of box.querySelectorAll("pre > code")) {
+    try {
+      const text = code.textContent;
+      if (code.classList.contains("language-php")) {
+        const frag = document.createDocumentFragment();
+        for (const [cls, t] of phpTokens(text)) frag.append(cls ? el("span", { class: cls }, t) : document.createTextNode(t));
+        code.replaceChildren(frag);
+      } else if (code.classList.contains("language-diff")) {
+        const frag = document.createDocumentFragment();
+        for (const line of text.split(/(?<=\n)/)) {
+          const cls = /^(\+\+\+|---|diff |index )/.test(line) ? "df-meta" : line.startsWith("@@") ? "df-hunk"
+            : line.startsWith("+") ? "df-add" : line.startsWith("-") ? "df-del" : null;
+          frag.append(cls ? el("span", { class: cls }, line) : document.createTextNode(line));
+        }
+        code.replaceChildren(frag);
+      }
+    } catch { /* leave the block as plain text */ }
+  }
 }
 
 function fitTables(root) {   // a table wider than its column scrolls inside its own box, never the page

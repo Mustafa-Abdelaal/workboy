@@ -64,10 +64,10 @@ When you are done, reply with one JSON object and nothing else (a ```json block 
   "findings": [ <finding objects as above> ],
   "corrections": [
     {"file": "path of a change-map entry that is wrong or shallow", "what": "the corrected text", "why": "the corrected reason",
-     "methods": [{"name": "create()", "does": "..."}], "watch_out": ["the file's full list of watch-out points after your correction"],
+     "methods": [{"name": "create()", "change": "added | changed", "does": "..."}], "watch_out": ["the file's full list of watch-out points after your correction"],
      "dropped": ["each point of the map that turned out wrong, in a few words, so it is removed everywhere it appears"]},
-    {"route": "a route or screen of the change map", "what_changed": "...", "risk": "high | medium | low", "risk_reason": "...",
-     "qc": ["the full list of QC tests for the route after your correction, one per item"]},
+    {"screen": "the screen label of a route of the change map", "what_changed": "...", "risk": "high | medium | low", "risk_reason": "...",
+     "qc": [{"title": "...", "setup": "...", "do": "...", "expect": "..."}]  (the full list of QC checks for the screen after your correction)},
     {"summary": "a corrected summary of the whole PR, only when the map's summary is wrong"}
   ],
   "sweep": [{"id": "S1", "ruling": "confirmed | rejected", "note": "why, in a few words"}],

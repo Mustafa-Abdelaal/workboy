@@ -17,6 +17,7 @@ The review worktree never pushes: its branch has no upstream and nothing here ru
 
 import datetime
 import difflib
+import hashlib
 import html
 import json
 import os
@@ -40,7 +41,10 @@ MERGE_CONFLICT_CATEGORY = "merge-conflict"
 CONFLICT_MODEL = "haiku"           # overrides the category's own model for this job
 CONFLICT_BUDGET_USD = 0.5
 CONFLICT_TIMEOUT_S = 600
-CONFLICT_MAX_BYTES = 200_000       # bigger conflicted files are never sent to a model; the review parks instead
+CONFLICT_MAX_BYTES = 200_000       # bigger conflicted text files are resolved block by block, not sent whole
+CONFLICT_MAX_BLOCKS = 25           # a bigger file with more conflict blocks than this stops the automatic fix
+CONFLICT_CONTEXT_LINES = 40        # lines of context sent before and after each block
+LOCK_FILES = ("composer.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml")   # never sent to a model
 CALLER_DEPTH = 3                   # how far callers are followed up from a changed service or model
 CALLER_LIMIT = 200                 # files looked at per changed file, so a hub class cannot stall the setup
 GRAPHIFY_TIMEOUT_S = 1800
@@ -445,14 +449,15 @@ def rev(repo, ref):
     return p.stdout.strip() if p.returncode == 0 else None
 
 
-def create_worktree(profile, setup):
+def create_worktree(profile, setup, reuse=False):
     """The profile's worktree (and for PMS its container and databases) on review/<slug> from origin/<feature>."""
     rp, wt = setup["repo"], setup["worktree"]
     common, slug = rp["common"], wt["run_slug"]
     if os.path.isfile(fm.run_json_path(common, slug)) and fm.load_run(common, slug).get("status") != "closed":
         raise ReviewError(f"a review worktree for '{setup['key']}' already exists (run {slug}). Resume it with "
                           f"`{resume_cmd(setup)}`, or remove it first: workboy worktree rm {slug} --delete-branch --repo {rp['path']}")
-    rec = profile.provision(fm, slug, f"origin/{setup['feature_branch']}", wt["branch"], rp["path"])
+    extra = {"reuse_databases": True} if reuse and profile.NAME == "pms" else {}
+    rec = profile.provision(fm, slug, f"origin/{setup['feature_branch']}", wt["branch"], rp["path"], **extra)
     # a branch made from a remote-tracking branch tracks it by default: a review branch must have no upstream
     git(rp["path"], "branch", "--unset-upstream", wt["branch"])
     # the run's base is the target, so the profile's "changed files" (PHPStan, pint) mean what this PR changes
@@ -461,6 +466,55 @@ def create_worktree(profile, setup):
     fm.save_run(common, rec)
     wt["path"] = rec["path"]
     return rec
+
+
+def worktree_entries(main_dir):
+    out = git(main_dir, "worktree", "list", "--porcelain").stdout
+    entries, cur = [], {}
+    for line in out.splitlines() + [""]:
+        if not line:
+            if cur:
+                entries.append(cur)
+            cur = {}
+            continue
+        k, _, v = line.partition(" ")
+        cur[k] = v
+    return entries
+
+
+def prepare_worktree(profile, setup):
+    """Clear the leftovers of a review worktree that is gone or half gone, so create_worktree can make it fresh:
+    prune dead worktree entries, remove a CLEAN leftover worktree of the review branch, set a stale run record
+    aside, delete the local-only review branch. A worktree with uncommitted changes is never touched."""
+    rp, wt = setup["repo"], setup["worktree"]
+    main_dir, common, slug, branch = rp["path"], rp["common"], wt["run_slug"], wt["branch"]
+    git(main_dir, "worktree", "prune")
+    ref = "refs/heads/" + branch
+    path = wt.get("path") or (profile.worktree_path(slug) if hasattr(profile, "worktree_path") else None)
+    for e in worktree_entries(main_dir):
+        if e.get("branch") != ref:
+            continue
+        if os.path.realpath(e["worktree"]) == os.path.realpath(main_dir):
+            raise ReviewError(f"the main checkout {main_dir} is on the review branch {branch}; not touching it")
+        if git(e["worktree"], "status", "--porcelain").stdout.strip():
+            raise ReviewError(f"the review worktree {e['worktree']} has uncommitted changes; clean it before resuming")
+        p = git(main_dir, "worktree", "remove", e["worktree"])
+        if p.returncode != 0:
+            raise ReviewError(f"could not remove the old review worktree {e['worktree']}: {(p.stderr or '').strip()[-300:]}")
+        say(f"removed the old, clean worktree {e['worktree']} (its run record was missing)")
+    if path and os.path.exists(path):
+        raise ReviewError(f"{path} exists but is not a worktree of {branch}; not touching it. Move it away and resume again")
+    old = fm.run_json_path(common, slug)
+    if os.path.isfile(old):
+        if fm.load_run(common, slug).get("status") != "closed":
+            os.replace(old, os.path.join(os.path.dirname(old), time.strftime("run.closed-%Y%m%d-%H%M%S.json")))
+            say(f"set the stale run record of {slug} aside (its worktree is gone)")
+    if rev(main_dir, ref):
+        up = upstream_of(main_dir, branch)
+        if up:
+            raise ReviewError(f"local branch {branch} tracks {up}; a review branch must be local only. Not deleting it")
+        git_ok(main_dir, "branch", "-D", branch)
+        say(f"deleted the old local review branch {branch} (it is made again from origin/{setup['feature_branch']})")
 
 
 def upstream_of(repo, branch):
@@ -627,31 +681,127 @@ def conflict_model():
     return claude_adapter.resolve_model({"category": MERGE_CONFLICT_CATEGORY, "model": CONFLICT_MODEL})
 
 
+def cache_path(steps_dir, key):
+    return os.path.join(steps_dir, "accepted", key + ".txt")
+
+
+def cache_key(*parts):
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(p.encode("utf-8", "replace") + b"\0")
+    return h.hexdigest()[:24]
+
+
+def cache_get(steps_dir, key):
+    """A model answer accepted on an earlier try for the same conflicted text, or None."""
+    try:
+        with open(cache_path(steps_dir, key), encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def cache_put(steps_dir, key, text):
+    p = cache_path(steps_dir, key)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def block_prompt(rel, before, block, after):
+    return (f"You resolve one git merge conflict block in the file `{rel}`. The branch under review is the `HEAD` side "
+            "(ours); the target branch being merged in is the other side (theirs).\n\n"
+            "Rules:\n- Keep the changes of BOTH sides. When both change the same lines, combine them so each side's intent "
+            "survives; never drop one side to make it simple.\n- Answer with the resolved block only, never the surrounding lines.\n"
+            "- Leave no conflict markers (<<<<<<<, =======, >>>>>>>, |||||||).\n- Do not use any tools.\n\n"
+            f"Answer with the resolved block and nothing else, between a line `{FILE_BEGIN}` and a line `{FILE_END}`.\n\n"
+            f"The lines before the block (context only):\n\n{before}\nThe conflict block:\n\n{block}\n"
+            f"The lines after the block (context only):\n\n{after}")
+
+
+def resolve_blocks(rel, text, model, effort, steps_dir, wt):
+    """Resolve a big text file one conflict block at a time. Returns (new_text, lines, cost, problem)."""
+    lines = text.splitlines(keepends=True)
+    regions = conflict_regions(lines)
+    if not regions:
+        return None, [], 0.0, f"{rel}: too big for an automatic fix and no conflict blocks found"
+    if len(regions) > CONFLICT_MAX_BLOCKS:
+        return None, [], 0.0, f"{rel}: too big for an automatic fix ({len(regions)} conflict blocks, the limit is {CONFLICT_MAX_BLOCKS})"
+    answers, cost = [], 0.0
+    for n, (s, e) in enumerate(regions):
+        block = "".join(lines[s:e + 1])
+        before = "".join(lines[max(0, s - CONFLICT_CONTEXT_LINES):s])
+        after = "".join(lines[e + 1:e + 1 + CONFLICT_CONTEXT_LINES])
+        prompt = block_prompt(rel, before, block, after)
+        key = cache_key(rel, prompt)
+        new = cache_get(steps_dir, key)
+        if new is None:
+            res = call_model(prompt, model, effort, os.path.join(steps_dir, slugify(rel) + f"-block{n + 1}"), wt)
+            cost += float(res.get("cost") or 0.0)
+            new = extract_resolved(res.get("text"), block)
+            if res.get("error") or new is None:
+                return None, [], cost, f"{rel}: {model} gave no resolved block (block {n + 1} of {len(regions)})"
+            if MARKER_RE.search(new):
+                return None, [], cost, f"{rel}: {model} left conflict markers (block {n + 1} of {len(regions)})"
+            cache_put(steps_dir, key, new)
+        answers.append(new)
+    out, pos, ranges, out_lines = [], 0, [], 0
+    for (s, e), new in zip(regions, answers):
+        keep = "".join(lines[pos:s])
+        out.append(keep)
+        out_lines += len(lines[pos:s])
+        n_new = len(new.splitlines())
+        if n_new:
+            ranges.append([out_lines + 1, out_lines + n_new])
+        out.append(new)
+        out_lines += n_new
+        pos = e + 1
+    out.append("".join(lines[pos:]))
+    return "".join(out), ranges, cost, None
+
+
 def resolve_with_model(wt, files, steps_dir):
-    """Resolve every conflicted file with Haiku and commit the merge locally. Returns (auto_resolved, cost, problem):
-    problem is None on success, else why the merge was given up (the caller aborts it and parks)."""
+    """Resolve every conflicted file and commit the merge locally. Lock files are never sent to a model: the review
+    branch's own version is kept. Returns (auto_resolved, cost, problem): problem is None on success, else why the merge
+    was given up (the caller aborts it and parks); auto_resolved then lists the files that were fine before that."""
     model, effort = conflict_model()
     done, cost = [], 0.0
     for rel in files:
         path = os.path.join(wt, rel)
+        if os.path.basename(rel) in LOCK_FILES:
+            if git(wt, "checkout", "--ours", "--", rel).returncode != 0 or git(wt, "add", "--", rel).returncode != 0:
+                return done, cost, f"{rel}: lock file could not be taken from the review branch (needs a person)"
+            done.append({"file": rel, "lines": [], "model": "none", "method": "ours (lock file)"})
+            continue
         if not os.path.isfile(path):
             return done, cost, f"{rel}: deleted on one side and changed on the other (needs a person)"
         with open(path, "rb") as f:
             raw = f.read()
-        if len(raw) > CONFLICT_MAX_BYTES or b"\0" in raw:
-            return done, cost, f"{rel}: too big or binary for an automatic fix"
+        if b"\0" in raw:
+            return done, cost, f"{rel}: binary file (needs a person)"
         text = raw.decode("utf-8", "replace")
-        res = call_model(conflict_prompt(rel, text), model, effort, os.path.join(steps_dir, slugify(rel)), wt)
-        cost += float(res.get("cost") or 0.0)
-        new = extract_resolved(res.get("text"), text)
-        if res.get("error") or new is None:
-            return done, cost, f"{rel}: {model} gave no resolved file"
-        if MARKER_RE.search(new):
-            return done, cost, f"{rel}: {model} left conflict markers"
+        if len(raw) > CONFLICT_MAX_BYTES:
+            new, lines, c, problem = resolve_blocks(rel, text, model, effort, steps_dir, wt)
+            cost += c
+            if problem:
+                return done, cost, problem
+        else:
+            key = cache_key(rel, text)
+            new = cache_get(steps_dir, key)
+            if new is None:
+                res = call_model(conflict_prompt(rel, text), model, effort, os.path.join(steps_dir, slugify(rel)), wt)
+                cost += float(res.get("cost") or 0.0)
+                new = extract_resolved(res.get("text"), text)
+                if res.get("error") or new is None:
+                    return done, cost, f"{rel}: {model} gave no resolved file"
+                if MARKER_RE.search(new):
+                    return done, cost, f"{rel}: {model} left conflict markers"
+                cache_put(steps_dir, key, new)
+            lines = resolved_ranges(text, new)
         with open(path, "w") as f:
             f.write(new)
         git_ok(wt, "add", "--", rel)
-        done.append({"file": rel, "lines": resolved_ranges(text, new), "model": model})
+        done.append({"file": rel, "lines": lines, "model": model, "method": f"{model}, " + ("block by block" if len(raw) > CONFLICT_MAX_BYTES else "whole file")})
     p = git(wt, "commit", "--no-edit", "--no-verify")
     if p.returncode != 0:
         return done, cost, f"the merge commit failed: {(p.stderr or p.stdout).strip()[-300:]}"
@@ -660,7 +810,11 @@ def resolve_with_model(wt, files, steps_dir):
 
 # ---- parking
 
-def write_park_note(setup, files):
+def park_why(setup, files, reason=None):
+    return reason or f"waiting for the author to fix the merge conflicts in {', '.join(files)}"
+
+
+def write_park_note(setup, files, reason=None, resume=None):
     d = parked_dir()
     os.makedirs(d, exist_ok=True)
     path = park_note_path(setup)
@@ -669,21 +823,23 @@ def write_park_note(setup, files):
         f.write(f"# Parked: review {setup['key']} ({os.path.basename(setup['repo']['path'])})\n\n"
                 f"- PR: {pr.get('id')} {pr.get('title')} ({pr.get('url')})\n"
                 f"- Feature branch: {setup['feature_branch']}, target: {pr.get('target_branch')}\n"
-                f"- Why: waiting for the author to fix the merge conflicts in {', '.join(files)}\n"
+                f"- Why: {park_why(setup, files, reason)}\n"
                 f"- Worktree (kept): {setup['worktree']['path']}\n"
-                f"- Resume once the author has pushed: {resume_cmd(setup)}\n")
+                f"- {'Resume' if reason else 'Resume once the author has pushed'}: {resume or resume_cmd(setup)}\n")
     return path
 
 
-def park(setup, files):
+def park(setup, files, reason=None, resume=None):
+    """Park the review. `reason` is the true reason when it is not "waiting for the author" (Haiku failed);
+    `resume` is the command to print for it."""
     setup["merge"] = {"result": "conflict-parked", "conflicted_files": files}
-    setup["park_reason"] = f"waiting for the author to fix the merge conflicts in {', '.join(files)}"
-    setup["park_note"] = write_park_note(setup, files)
+    setup["park_reason"] = park_why(setup, files, reason)
+    setup["park_note"] = write_park_note(setup, files, reason, resume)
     set_phase(setup, "merge", "parked")
     write_setup_md(setup)
     say(f"parked: {setup['park_reason']}")
     say(f"note: {setup['park_note']}")
-    say(f"resume: {resume_cmd(setup)}")
+    say(f"resume: {resume or resume_cmd(setup)}")
 
 
 # ---------------------------------------------------------------- changed files, kinds, rule files
@@ -1010,6 +1166,9 @@ def environment(profile, rec):
     if not rec.get("container") and not rec.get("databases"):
         return {"status": "skipped", "note": f"profile {rec.get('profile')} has no containers or databases"}
     main_dir, common = rec["repo"], rec["git_common_dir"]
+    # heal first (MySQL, container, databases), so the safety check below sees the real, rebuilt state
+    for line in fm.heal_environment(profile, rec):
+        say(line)
     main_env = main_env_text(main_dir)
     problems = env_safety_problems(rec, main_env, _read(os.path.join(rec["path"], ".env.testing")),
                                    fm.all_runs(common), getattr(profile, "PROTECTED_DATABASES", ()),
@@ -1109,6 +1268,10 @@ def write_setup_md(setup):
                 "conflict-parked": "merge conflicts; parked until the author fixes them"}.get(m.get("result"), m.get("result"))
         L.append(f"- Merge: {what}.")
     for a in setup.get("auto_resolved") or []:
+        if a.get("method") == "ours (lock file)":
+            L.append(f"  - {a['file']}: taken from the review branch ({a['method']}), not merged; it may not match the merged "
+                     "dependency file")
+            continue
         L.append(f"  - {a['file']} lines {', '.join(f'{x}-{y}' for x, y in a['lines']) or '(none)'}: a finding here may "
                  "come from the automatic conflict fix, not the author")
     env = setup.get("environment") or {}
@@ -1169,11 +1332,65 @@ def read_spec(value):
     return {"source": "text", "text": value}
 
 
+def write_spec(key, spec):
+    """spec.md in the review folder; an older one is kept as spec.md.bak-<date>."""
+    path = os.path.join(review_dir(key), "spec.md")
+    if os.path.isfile(path):
+        shutil.copyfile(path, f"{path}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+    with open(path, "w") as f:
+        f.write(spec["text"])
+
+
+def heal_container(setup):
+    """Start the review's stopped container (and MySQL) before `run` or a finished resume. No-op without a live run."""
+    rp = setup.get("repo") or {}
+    slug = (setup.get("worktree") or {}).get("run_slug")
+    if not rp.get("common") or not slug or not os.path.isfile(fm.run_json_path(rp["common"], slug)):
+        return
+    rec = fm.load_run(rp["common"], slug)
+    if rec.get("status") == "closed":
+        return
+    for line in fm.heal_environment(fm.load_profile(rp["profile"]), rec):
+        say(line)
+
+
+def parse_record_prs(path):
+    """(PR number, source branch, note) from the '## PRs' table of a RECORD.md: the last active row, else the last row."""
+    with open(path, errors="replace") as f:
+        lines = f.read().splitlines()
+    rows, inside = [], False
+    for line in lines:
+        if line.startswith("## "):
+            inside = line[3:].strip().lower() == "prs"
+            continue
+        if inside:
+            m = re.match(r"^\|\s*#?(\d+)\s*\|\s*`?([^|\s`]+)`?\s*(?:→|->)\s*`?([^|\s`]+)`?\s*\|\s*([^|]*?)\s*\|", line)
+            if m:
+                rows.append(m.groups())
+    if not rows:
+        raise ReviewError(f"{path} has no row in its '## PRs' table that looks like "
+                          f"`| <PR number> | <source> → <target> | <status> |`; start the review with `workboy review start <branch> <PR>`")
+    active = [r for r in rows if r[3].lower().startswith("active")]
+    row = (active or rows)[-1]
+    note = "" if active else "no active PR row; took the last one"
+    return row[0], row[1], note
+
+
+def retarget(pr, target):
+    """--target: merge and diff against this branch instead of the PR's own target (for example `main` while the PR's
+    target has moved to a newer framework version than the feature branch). The PR's own target is kept as `pr_target_branch`."""
+    if target and target != pr.get("target_branch"):
+        pr["pr_target_branch"] = pr.get("target_branch")
+        pr["target_branch"] = target
+        say(f"note: the PR targets {pr['pr_target_branch']}; merging and diffing against {target} as asked (--target)")
+
+
 def gather(args):
     """Steps 1 and 2: the PR and where the review goes. Creates nothing."""
     main_dir, common = fm.resolve_repo(args.repo)
     loc = pr_location(args.pr, main_dir)
     pr, work, threads = read_pr(loc)
+    retarget(pr, getattr(args, "target", None))
     feature = args.branch
     if pr.get("source_branch") and pr["source_branch"] != feature:
         say(f"note: the PR's source branch is {pr['source_branch']}; reviewing {feature} as given")
@@ -1207,7 +1424,8 @@ def print_dry_run(main_dir, profile, loc, pr, work, threads, key, args):
 def new_setup(main_dir, common, profile, loc, pr, work, threads, key, args):
     return {"version": SETUP_VERSION, "key": key, "status": "running", "phase": "read-pr", "created": now_iso(),
             "created_epoch": time.time(), "updated": None, "on_conflict": args.on_conflict, "checks_requested": bool(args.checks),
-            "pr_ref": args.pr, "pr": pr, "feature_branch": args.branch, "spec": read_spec(args.spec),
+            "pr_ref": args.pr, "pr": pr, "feature_branch": args.branch,
+            "target_override": getattr(args, "target", None), "spec": read_spec(args.spec),
             "work_items": work, "threads": threads,
             "repo": {"path": main_dir, "common": common, "profile": profile.NAME},
             "run_slug": run_slug(key),
@@ -1242,9 +1460,18 @@ def continue_from_merge(setup, profile, on_conflict, reset_to=None):
                 if problem:
                     git(path, "merge", "--abort")
                     setup["warnings"].append(f"Haiku could not resolve the conflicts ({problem}); parked instead")
-                    park(setup, files)
+                    n = len(done)
+                    reason = (f"Haiku could not resolve {problem.split(':')[0] if ':' in problem else 'the conflicts'} "
+                              f"({problem.split(': ', 1)[-1]}); it resolved {n} other file(s) before that "
+                              f"({', '.join(a['file'] for a in done) or 'none'}), the merge was dropped. "
+                              "Fix it by hand or ask the author, then resume with the command below")
+                    park(setup, files, reason, f"{resume_cmd(setup)} --on-conflict haiku")
                     return 3
                 setup["auto_resolved"] = done
+                if any(a.get("method") == "ours (lock file)" for a in done):
+                    setup["warnings"].append("A lock file was taken from the review branch (" + ", ".join(
+                        a["file"] for a in done if a.get("method") == "ours (lock file)")
+                        + "); it may not match the merged composer.json or package.json")
                 result = "auto-resolved"
             else:
                 git(path, "merge", "--abort")
@@ -1321,18 +1548,24 @@ def cmd_start(args, profile):
         old = load_setup(key)
         if old.get("status") in ("parked", "running") and old.get("run_slug"):
             raise ReviewError(f"review {key} is already set up ({old['status']}); resume it with `{resume_cmd(old)}`")
+    return start_flow(args, profile, main_dir, common, loc, pr, work, threads, key)
+
+
+def start_flow(args, profile, main_dir, common, loc, pr, work, threads, key, heal=False):
+    """Steps 3 to 10 of `start`: new setup, fetch, worktree, merge. `heal`: leftovers of an earlier worktree are cleared first."""
     os.makedirs(review_dir(key), exist_ok=True)
     setup = new_setup(main_dir, common, profile, loc, pr, work, threads, key, args)
     if setup["spec"]:
-        with open(os.path.join(review_dir(key), "spec.md"), "w") as f:
-            f.write(setup["spec"]["text"])
+        write_spec(key, setup["spec"])
     set_phase(setup, "worktree")
     try:
         say(f"fetching {args.branch} and {pr['target_branch']}")
         fetch(main_dir, [args.branch, pr["target_branch"]])
         if not rev(main_dir, f"origin/{args.branch}"):
             raise ReviewError(f"origin has no branch {args.branch}")
-        create_worktree(profile, setup)
+        if heal:
+            prepare_worktree(profile, setup)
+        create_worktree(profile, setup, reuse=heal)
         setup["worktree"]["upstream"] = upstream_of(main_dir, setup["worktree"]["branch"])
         if setup["worktree"]["upstream"]:
             raise ReviewError(f"{setup['worktree']['branch']} still tracks {setup['worktree']['upstream']}; stopping")
@@ -1345,23 +1578,75 @@ def cmd_start(args, profile):
     return then_agents(setup, rc, args)
 
 
+def apply_resume_spec(setup, value):
+    """--spec on resume: the new text replaces the stored one (the old spec.md is kept as a .bak file)."""
+    spec = read_spec(value)
+    if spec:
+        write_spec(setup["key"], spec)
+        setup["spec"] = spec
+        say(f"spec replaced from {spec['source']}")
+
+
+def resume_from_record(args, profile):
+    """No setup.json, but a RECORD.md: start the review again from the PR in its table, keeping the folder and RECORD.md."""
+    record = os.path.join(review_dir(args.key), "RECORD.md")
+    if not os.path.isfile(record):
+        raise ReviewError(f"no review '{args.key}' ({setup_path(args.key)} is missing) and there is no RECORD.md to rebuild "
+                          f"it from; start it with `workboy review start <branch> <PR>`")
+    pr_number, branch, note = parse_record_prs(record)
+    say(f"{setup_path(args.key)} is missing; rebuilding the setup from {record}: PR {pr_number}, branch {branch}"
+        + (f" ({note})" if note else ""))
+    import argparse
+    sargs = argparse.Namespace(branch=branch, pr=pr_number, repo=getattr(args, "repo", None), spec=getattr(args, "spec", None),
+                               checks=False, on_conflict=getattr(args, "on_conflict", None) or "ask", dry_run=False,
+                               target=getattr(args, "target", None),
+                               setup_only=getattr(args, "setup_only", False))
+    if sargs.on_conflict not in ON_CONFLICT:
+        raise ReviewError(f"--on-conflict must be one of {', '.join(ON_CONFLICT)}")
+    main_dir, common, loc, pr, work, threads, key = gather(sargs)
+    if key != args.key:
+        raise ReviewError(f"PR {pr_number} gives review key {key}, not {args.key}; "
+                          f"start it with `workboy review start {branch} {pr_number}`")
+    if not pr.get("target_branch"):
+        raise ReviewError("the PR has no target branch")
+    return start_flow(sargs, profile, main_dir, common, loc, pr, work, threads, key, heal=True)
+
+
 def cmd_resume(args, profile):
+    if not os.path.isfile(setup_path(args.key)):
+        return resume_from_record(args, profile)
     setup = load_setup(args.key)
-    if setup.get("status") == "ready":
-        say(f"review {args.key} is already set up: {setup_path(args.key)}")
-        return 0
+    apply_resume_spec(setup, getattr(args, "spec", None))
+    if setup.get("spec") is not None and getattr(args, "spec", None):
+        save_setup(setup)
     rp = setup["repo"]
+    wt = setup["worktree"]
+    rec = fm.load_run(rp["common"], wt["run_slug"]) if os.path.isfile(fm.run_json_path(rp["common"], wt["run_slug"])) else None
+    gone = rec is None or rec.get("status") == "closed" or not wt.get("path") or not os.path.isdir(wt["path"])
+    if setup.get("status") == "ready" and not gone:
+        say(f"review {args.key} is already set up: {setup_path(args.key)}")
+        heal_container(setup)   # so the next `workboy review run` finds its container running
+        return 0
     profile = fm.load_profile(rp["profile"])
-    rec = fm.load_run(rp["common"], setup["worktree"]["run_slug"])
-    if rec.get("status") == "closed" or not setup["worktree"].get("path") or not os.path.isdir(setup["worktree"]["path"]):
-        raise ReviewError(f"review {args.key} has no worktree to resume; start it again with `workboy review start`")
     try:
         loc = pr_location(setup["pr_ref"], rp["path"])
         pr, work, threads = read_pr(loc)
+        if getattr(args, "target", None):
+            setup["target_override"] = args.target
+        retarget(pr, setup.get("target_override"))
         setup.update(pr=pr, work_items=work, threads=threads)
         say(f"fetching {setup['feature_branch']} and {pr['target_branch']}")
         fetch(rp["path"], [setup["feature_branch"], pr["target_branch"]])
-        path = setup["worktree"]["path"]
+        if gone:
+            say("the review worktree is gone; making it again")
+            prepare_worktree(profile, setup)
+            rec = create_worktree(profile, setup, reuse=True)
+            setup["worktree"]["upstream"] = upstream_of(rp["path"], wt["branch"])
+            if setup["worktree"]["upstream"]:
+                raise ReviewError(f"{wt['branch']} still tracks {wt['upstream']}; stopping")
+            save_setup(setup)
+            say(f"worktree: {wt['path']} on {wt['branch']} (no upstream)")
+        path = wt["path"]
         if git(path, "status", "--porcelain", "--untracked-files=no").stdout.strip():
             raise ReviewError(f"the review worktree {path} has uncommitted changes; clean it before resuming")
         setup["agent_stages"] = False   # back in the setup until it finishes again
@@ -1395,13 +1680,18 @@ def add_parser(sub):
     s.add_argument("--spec", help="the story or feature description: a file, or the text itself")
     s.add_argument("--checks", action="store_true", help="run style, static analysis and tests (off: CI runs them)")
     s.add_argument("--on-conflict", choices=ON_CONFLICT, default="ask")
+    s.add_argument("--target", help="merge and diff against this branch instead of the PR's target "
+                   "(for example main, when the PR's target is on a newer framework version than the feature branch)")
     s.add_argument("--repo")
     s.add_argument("--dry-run", action="store_true", help="read the PR and print what would happen; create nothing")
     s.add_argument("--setup-only", action="store_true", help="stop after the setup; run the agents later with `review run`")
     s.set_defaults(fn=lambda a, p: cmd_start(a, p))
-    r = rv.add_parser("resume", help="fetch again and carry on from the merge")
+    r = rv.add_parser("resume", help="fetch again and carry on from the merge; makes anything missing again "
+                      "(setup from RECORD.md, worktree, stopped container, database)")
     r.add_argument("key")
+    r.add_argument("--spec", help="a new story or feature description (a file, or the text itself); replaces the stored one")
     r.add_argument("--on-conflict", choices=ON_CONFLICT, default=None)
+    r.add_argument("--target", help="as in `review start`; remembered for later resumes")
     r.add_argument("--repo")
     r.add_argument("--setup-only", action="store_true", help="stop after the setup")
     r.set_defaults(fn=lambda a, p: cmd_resume(a, p))

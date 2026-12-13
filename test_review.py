@@ -378,7 +378,8 @@ class Conflicts(ReviewRepo):
         s = self.setup()
         wt = s["worktree"]["path"]
         self.assertEqual(s["merge"]["result"], "auto-resolved")
-        self.assertEqual(s["auto_resolved"], [{"file": "shared.txt", "lines": [[2, 3]], "model": "haiku"}])
+        self.assertEqual(s["auto_resolved"], [{"file": "shared.txt", "lines": [[2, 3]], "model": "haiku",
+                                                  "method": "haiku, whole file"}])
         self.assertEqual(len(git("rev-list", "--parents", "-n", "1", "HEAD", cwd=wt).split()), 3)   # a merge commit
         with open(os.path.join(wt, "shared.txt")) as f:
             self.assertNotIn("<<<<<<<", f.read())
@@ -393,6 +394,110 @@ class Conflicts(ReviewRepo):
         s = self.setup()
         self.assertEqual(s["status"], "parked")
         self.assertTrue(any("left conflict markers" in w for w in s["warnings"]))
+
+    def both_change(self, name, main_text, feature_text, binary=False):
+        """main and the feature branch each add the same file with different content: a conflict in `name`."""
+        mode = "wb" if binary else "w"
+        self.g("checkout", "-q", "feature/x")
+        with open(os.path.join(self.repo, name), mode) as f:
+            f.write(feature_text)
+        self.g("add", "-A")
+        self.g("commit", "-q", "-m", f"feature adds {name}")
+        self.g("push", "-q", "origin", "feature/x")
+        self.g("checkout", "-q", "main")
+        with open(os.path.join(self.repo, name), mode) as f:
+            f.write(main_text)
+        self.g("add", "-A")
+        self.g("commit", "-q", "-m", f"main adds {name}")
+        self.g("push", "-q", "origin", "main")
+
+    def shared_stub(self, calls):
+        def stub(prompt, model, effort, step_dir, cwd):
+            calls.append(prompt)
+            if "conflict block in" in prompt:
+                return {"text": f"{review.FILE_BEGIN}\nboth\n{review.FILE_END}", "cost": 0.01, "error": False}
+            return {"text": f"{review.FILE_BEGIN}\nline one\nfeature two\nmain two\nline three\n{review.FILE_END}",
+                    "cost": 0.01, "error": False}
+        return stub
+
+    def test_lock_file_is_taken_as_ours_and_never_sent_to_a_model(self):
+        self.both_change("composer.lock", "main lock\n", "feature lock\n")
+        calls = []
+        with mock.patch.object(review, "call_model", self.shared_stub(calls)):
+            rc, out = self.start("--on-conflict", "haiku")
+        self.assertEqual(rc, 0, out)
+        s = self.setup()
+        self.assertFalse(any("composer.lock" in c for c in calls))
+        with open(os.path.join(s["worktree"]["path"], "composer.lock")) as f:
+            self.assertEqual(f.read(), "feature lock\n")
+        lock = [a for a in s["auto_resolved"] if a["file"] == "composer.lock"][0]
+        self.assertEqual((lock["method"], lock["model"], lock["lines"]), ("ours (lock file)", "none", []))
+        self.assertTrue(any("lock file was taken from the review branch" in w for w in s["warnings"]))
+
+    def test_oversized_text_file_is_resolved_block_by_block(self):
+        base = [f"row {i}\n" for i in range(100)]
+        main_l, feat_l = list(base), list(base)
+        main_l[10], feat_l[10] = "main ten\n", "feature ten\n"
+        main_l[80], feat_l[80] = "main eighty\n", "feature eighty\n"
+        self.both_change("big.txt", "".join(main_l), "".join(feat_l))
+        calls = []
+        with mock.patch.object(review, "CONFLICT_MAX_BYTES", 100), \
+                mock.patch.object(review, "call_model", self.shared_stub(calls)):
+            rc, out = self.start("--on-conflict", "haiku")
+        self.assertEqual(rc, 0, out)
+        block_calls = [c for c in calls if "conflict block in" in c]
+        self.assertEqual(len(block_calls), 2)
+        self.assertNotIn("row 99", block_calls[0])   # only about 40 lines of context, not the whole file
+        s = self.setup()
+        with open(os.path.join(s["worktree"]["path"], "big.txt")) as f:
+            got = f.read()
+        want = list(base)
+        want[10] = want[80] = "both\n"
+        self.assertEqual(got, "".join(want))
+        big = [a for a in s["auto_resolved"] if a["file"] == "big.txt"][0]
+        self.assertEqual(big["lines"], [[11, 11], [81, 81]])
+
+    def test_too_many_blocks_parks_and_names_the_file_and_the_true_reason(self):
+        rows = lambda t: "".join(f"{t} {i}\n" if i % 10 == 5 else f"same {i}\n" for i in range(30))  # noqa: E731
+        self.both_change("zbig.txt", rows("m"), rows("f"))
+        calls = []
+        with mock.patch.object(review, "CONFLICT_MAX_BYTES", 10), mock.patch.object(review, "CONFLICT_MAX_BLOCKS", 1), \
+                mock.patch.object(review, "call_model", self.shared_stub(calls)):
+            rc, out = self.start("--on-conflict", "haiku")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("Haiku could not resolve zbig.txt", out)
+        self.assertIn("resolved 1 other file(s)", out)
+        self.assertIn("shared.txt", out)
+        self.assertNotIn("waiting for the author", out)
+        self.assertIn("--on-conflict haiku", out)
+        with open(self.setup()["park_note"]) as f:
+            note = f.read()
+        self.assertIn("Haiku could not resolve zbig.txt", note)
+        self.assertIn("workboy review resume 777 --on-conflict haiku", note)
+        self.assertNotIn("waiting for the author", note)
+
+    def test_binary_file_stops_the_merge_and_is_named(self):
+        self.both_change("pic.bin", b"main\0bytes", b"feature\0bytes", binary=True)
+        with mock.patch.object(review, "call_model", self.shared_stub([])):
+            rc, out = self.start("--on-conflict", "haiku")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("Haiku could not resolve pic.bin (binary file", out)
+
+    def test_an_accepted_answer_is_reused_on_the_next_try(self):
+        rows = lambda t: "".join(f"{t} {i}\n" if i % 10 == 5 else f"same {i}\n" for i in range(30))  # noqa: E731
+        self.both_change("zbig.txt", rows("m"), rows("f"))
+        calls = []
+        with mock.patch.object(review, "CONFLICT_MAX_BYTES", 10), mock.patch.object(review, "CONFLICT_MAX_BLOCKS", 1), \
+                mock.patch.object(review, "call_model", self.shared_stub(calls)):
+            self.assertEqual(self.start("--on-conflict", "haiku")[0], 3)
+        first = len(calls)
+        calls.clear()
+        with mock.patch.object(review, "CONFLICT_MAX_BYTES", 10), mock.patch.object(review, "CONFLICT_MAX_BLOCKS", 99), \
+                mock.patch.object(review, "call_model", self.shared_stub(calls)):
+            rc, out = self.wb("review", "resume", "777", "--on-conflict", "haiku")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(first, 1)
+        self.assertFalse(any("shared.txt" in c for c in calls))   # shared.txt came from the saved answer
 
     def resume_with_a_held_file(self, applies):
         """A file the worktree patched and hid (PMS: the tenant test helper) that the author changed since the last
@@ -444,6 +549,226 @@ class Conflicts(ReviewRepo):
         rc, out = self.start()   # default --on-conflict ask; the test has no terminal
         self.assertEqual(rc, 3, out)
         self.assertIn("no terminal to ask", out)
+
+
+RECORD_TEXT = textwrap.dedent("""\
+    # Review 777
+
+    ## PRs
+    | PR | Source → target | Status |
+    |---|---|---|
+    | 10 | feature/old → main | merged |
+    | 12 | feature/x → main | active |
+
+    ## Passes
+    | Date | Reviewed through | Outcome |
+    |---|---|---|
+    """)
+
+
+class RecordTable(unittest.TestCase):
+    def parse(self, text):
+        path = os.path.join(tempfile.mkdtemp(prefix="workboy-record-"), "RECORD.md")
+        self.addCleanup(shutil.rmtree, os.path.dirname(path), True)
+        write(path, text)
+        return review.parse_record_prs(path)
+
+    def test_last_active_row_wins(self):
+        text = RECORD_TEXT.replace("| 10 | feature/old → main | merged |", "| 10 | feature/old → main | active |")
+        self.assertEqual(self.parse(text), ("12", "feature/x", ""))
+
+    def test_no_active_row_takes_the_last_and_says_so(self):
+        pr, branch, note = self.parse(RECORD_TEXT.replace("| active |", "| merged |"))
+        self.assertEqual((pr, branch), ("12", "feature/x"))
+        self.assertIn("no active", note)
+
+    def test_table_that_does_not_match_names_the_file(self):
+        with self.assertRaises(review.ReviewError) as cm:
+            self.parse("# x\n\n## PRs\nnothing here\n")
+        self.assertIn("RECORD.md", str(cm.exception))
+
+
+class ResumeHeals(ReviewRepo):
+    def started(self, *extra):
+        rc, out = self.start("--setup-only", *extra)
+        self.assertEqual(rc, 0, out)
+        return self.setup()
+
+    def resume(self, *extra):
+        return self.wb("review", "resume", "777", "--repo", self.repo, "--setup-only", *extra)
+
+    def test_missing_setup_is_rebuilt_from_record(self):
+        record = os.path.join(review.review_dir("777"), "RECORD.md")
+        write(record, RECORD_TEXT)
+        real = review.pr_location   # a bare PR number needs a real Azure remote; the test remote is a local folder
+        with mock.patch.object(review, "pr_location", side_effect=lambda ref, d: real(AZ_LINK, d)):
+            rc, out = self.resume()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("rebuilding the setup from", out)
+        s = self.setup()
+        self.assertEqual((s["status"], s["feature_branch"], s["pr"]["id"]), ("ready", "feature/x", 12))
+        self.assertTrue(os.path.isdir(s["worktree"]["path"]))
+        with open(record) as f:
+            self.assertEqual(f.read(), RECORD_TEXT)
+
+    def test_no_setup_and_no_record_says_to_start(self):
+        rc, out = self.resume()
+        self.assertEqual(rc, 1)
+        self.assertIn("workboy review start <branch> <PR>", out)
+
+    def test_missing_worktree_directory_is_made_again(self):
+        s = self.started()
+        old = s["worktree"]["path"]
+        shutil.rmtree(old)   # the directory is gone; the run record, the branch and git's entry are not
+        rc, out = self.resume()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("deleted the old local review branch", out)
+        self.assertTrue(os.path.isfile(os.path.join(old, "feat.txt")))
+        self.assertEqual(self.setup()["status"], "ready")
+
+    def test_closed_run_is_made_again(self):
+        s = self.started()
+        common = s["repo"]["common"]
+        rec = review.fm.load_run(common, s["worktree"]["run_slug"])
+        rec["status"] = "closed"
+        review.fm.save_run(common, rec)
+        git("worktree", "remove", s["worktree"]["path"], cwd=self.repo)
+        rc, out = self.resume()
+        self.assertEqual(rc, 0, out)
+        self.assertNotEqual(review.fm.load_run(common, s["worktree"]["run_slug"])["status"], "closed")
+
+    def test_missing_run_record_with_clean_worktree_is_made_again(self):
+        s = self.started()
+        os.remove(review.fm.run_json_path(s["repo"]["common"], s["worktree"]["run_slug"]))
+        rc, out = self.resume()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("removed the old, clean worktree", out)
+        self.assertTrue(os.path.isfile(review.fm.run_json_path(s["repo"]["common"], s["worktree"]["run_slug"])))
+
+    def test_missing_run_record_with_dirty_worktree_refuses(self):
+        s = self.started()
+        os.remove(review.fm.run_json_path(s["repo"]["common"], s["worktree"]["run_slug"]))
+        write(os.path.join(s["worktree"]["path"], "feat.txt"), "my edit\n")
+        rc, out = self.resume()
+        self.assertEqual(rc, 1)
+        self.assertIn("uncommitted changes", out)
+        with open(os.path.join(s["worktree"]["path"], "feat.txt")) as f:
+            self.assertEqual(f.read(), "my edit\n")
+
+    def test_dirty_worktree_with_a_run_record_still_refuses(self):
+        s = self.started()
+        write(os.path.join(s["worktree"]["path"], "feat.txt"), "my edit\n")
+        self.advance_main()
+        s["status"] = "parked"
+        review.save_setup(s)
+        rc, out = self.resume()
+        self.assertEqual(rc, 1)
+        self.assertIn("uncommitted changes; clean it before resuming", out)
+
+    def test_spec_on_resume_replaces_the_stored_one(self):
+        self.started("--spec", "the old story")
+        rc, out = self.resume("--spec", "the new story")
+        self.assertEqual(rc, 0, out)
+        folder = review.review_dir("777")
+        self.assertEqual(self.setup()["spec"]["text"], "the new story")
+        with open(os.path.join(folder, "spec.md")) as f:
+            self.assertEqual(f.read(), "the new story")
+        baks = [n for n in os.listdir(folder) if n.startswith("spec.md.bak-")]
+        self.assertEqual(len(baks), 1)
+        with open(os.path.join(folder, baks[0])) as f:
+            self.assertEqual(f.read(), "the old story")
+
+    def test_resume_without_spec_keeps_the_stored_one(self):
+        self.started("--spec", "the old story")
+        self.assertEqual(self.resume()[0], 0)
+        self.assertEqual(self.setup()["spec"]["text"], "the old story")
+
+    def test_ready_review_still_heals_its_container(self):
+        self.started()
+        with mock.patch.object(review, "heal_container") as heal:
+            self.assertEqual(self.resume()[0], 0)
+        heal.assert_called_once()
+
+
+class ContainerHealing(unittest.TestCase):
+    """Fakes for docker: no real container, MySQL or compose file is touched."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="workboy-heal-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.compose = os.path.join(self.tmp, "compose.yml")
+        write(self.compose, "services: {}\n")
+        self.rec = {"slug": "rv-1", "profile": "pms", "container": "rx-run-rv-1-laravel.test-1", "project": "rx-run-rv-1",
+                    "compose_file": self.compose, "databases": {"default": "rx_run_rv_1", "test": "rx_run_rv_1_test"}}
+        self.states, self.calls = [], []
+        for target, new in (("container_state", self.fake_state), ("run", self.fake_run), ("nap", lambda s: None),
+                            ("ensure_mysql_running", lambda p: None)):
+            p = mock.patch.object(workboy, target, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fake_state(self, rec):
+        return self.states.pop(0) if len(self.states) > 1 else self.states[0]
+
+    def fake_run(self, cmd, **kw):
+        self.calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def test_stopped_container_is_started_and_waited_for(self):
+        self.states = ["exited", "created", "running"]
+        line = workboy.ensure_container_running(self.rec)
+        self.assertIn("was exited; started it", line)
+        self.assertEqual(self.calls[0][:3], ["docker", "compose", "-p"])
+        self.assertEqual(self.calls[0][-3:], ["up", "-d", "--no-build"])
+
+    def test_running_container_is_left_alone(self):
+        self.states = ["running"]
+        self.assertIsNone(workboy.ensure_container_running(self.rec))
+        self.assertEqual(self.calls, [])
+
+    def test_container_that_never_starts_gives_a_clear_error(self):
+        self.states = ["exited"]
+        with self.assertRaises(workboy.WorkboyError) as cm:
+            workboy.ensure_container_running(self.rec)
+        self.assertIn("did not reach 'running'", str(cm.exception))
+
+    def test_gone_compose_file_gives_a_clear_error(self):
+        os.remove(self.compose)
+        self.states = ["absent"]
+        with self.assertRaises(workboy.WorkboyError) as cm:
+            workboy.ensure_container_running(self.rec)
+        self.assertIn("compose file", str(cm.exception))
+        self.assertEqual(self.calls, [])
+
+    def test_missing_database_is_created_empty_and_nothing_is_dropped(self):
+        self.states = ["running"]
+        profile = review.fm.load_profile("pms")
+        made = []
+        with mock.patch.object(workboy, "database_exists", side_effect=lambda p, n: n.endswith("_test") is False), \
+                mock.patch.object(workboy, "create_database", side_effect=lambda p, n: made.append(n)):
+            lines = workboy.heal_environment(profile, self.rec)
+        self.assertEqual(made, ["rx_run_rv_1_test"])
+        self.assertIn("created it empty", lines[0])
+
+    def test_environment_heals_before_the_safety_check(self):
+        order = []
+        profile = mock.Mock(PROTECTED_DATABASES=(), DB_PREFIX="rx_run_")
+        profile.check.return_value = (True, "OK")
+        rec = dict(self.rec, repo=self.tmp, git_common_dir=self.tmp, path=self.tmp)
+        with mock.patch.object(review.fm, "heal_environment", side_effect=lambda p, r: order.append("heal") or ["healed"]), \
+                mock.patch.object(review, "env_safety_problems", side_effect=lambda *a, **k: order.append("safety") or []):
+            out = review.environment(profile, rec)
+        self.assertEqual(order, ["heal", "safety"])
+        self.assertEqual(out["status"], "ready")
+
+    def test_unsafe_database_still_stops_after_healing(self):
+        profile = mock.Mock(PROTECTED_DATABASES=(), DB_PREFIX="rx_run_")
+        rec = dict(self.rec, repo=self.tmp, git_common_dir=self.tmp, path=self.tmp)
+        with mock.patch.object(review.fm, "heal_environment", return_value=[]), \
+                mock.patch.object(review, "env_safety_problems", return_value=["not safe"]):
+            with self.assertRaises(review.ReviewError):
+                review.environment(profile, rec)
+        profile.check.assert_not_called()
 
 
 SAMPLE_INDEX = textwrap.dedent("""\

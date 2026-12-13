@@ -536,10 +536,10 @@ class WholeRun(Repo):
             self.assertIn(p, phases)
 
         changes = self.read("CHANGES.md")
-        self.assertIn("#### `WalletService.php` · changed · +1 / -1 lines *(corrected)*\n`app/Services/`\n\n"
-                      "debit now subtracts refunds without a lock\n\n**Why:** refunds\n", changes)
-        self.assertIn("Adds refunds; the wallet debit changes too. *(corrected)*", changes)
-        self.assertIn("| POST /api/refunds |", changes)
+        self.assertIn("#### `WalletService.php` (changed, +1 -1, corrected)\n`app/Services/`\n\n"
+                      "- debit now subtracts refunds without a lock\n- **Why:** refunds\n", changes)
+        self.assertIn("Adds refunds; the wallet debit changes too. (corrected)", changes)
+        self.assertIn("| 1 | POST /api/refunds |", changes)
         self.assertIn("(no summary from the change map)", changes)              # NewThing.php was left out by Haiku
 
         name = setup["review"]["file"]
@@ -828,11 +828,11 @@ class ChangeMapLayout(unittest.TestCase):
 
     def test_file_block(self):
         md = rs.render_changes(self.setup_(), self.cmap())
-        self.assertIn("#### `StockService.php` · new · 162 lines\n`app/Services/Stock/`\n\nReads stock for pharmacies.\n\n"
-                      "- `pharmacyItems()`: reads stock rows in one query\n- `availableItems()`: the fill rule\n\n"
-                      "**Why:** One owner of the fill rule.\n\n**Watch out:**\n\n- A broken tenant disappears quietly.\n"
-                      "- Nothing locks the stock.\n", md)
-        self.assertIn("#### `UpdateItemService.php` · changed · +20 / -4 lines\n", md)
+        self.assertIn("#### `StockService.php` (new, 162 lines)\n`app/Services/Stock/`\n\n"
+                      "- Added `pharmacyItems()`: reads stock rows in one query\n- Added `availableItems()`: the fill rule\n"
+                      "- **Why:** One owner of the fill rule.\n- **Watch out:** A broken tenant disappears quietly.\n"
+                      "- **Watch out:** Nothing locks the stock.\n", md)
+        self.assertIn("#### `UpdateItemService.php` (changed, +20 -4)\n", md)
         self.assertNotIn("**Unusual:**", md)
 
     def test_file_with_nothing_unusual_has_no_watch_out(self):
@@ -844,16 +844,16 @@ class ChangeMapLayout(unittest.TestCase):
 
     def test_route_section_has_a_real_qc_list(self):
         md = rs.render_changes(self.setup_(), self.cmap())
-        self.assertIn("| PATCH /api/items/{item} (Customer > Change quantity) | medium |", md)
-        self.assertIn("### PATCH /api/items/{item} (Customer > Change quantity)\n\n**What changed:** Raises are checked.\n\n"
-                      "**Risk: medium.** A wrong check blocks a valid raise.\n\n**QC should test:**\n\n"
-                      "1. Raise to 2.5: accepted.\n2. Raise to 2.51: refused.\n3. Confirm ownership", md)
+        self.assertIn("| 1 | PATCH /api/items/{item} (Customer > Change quantity) | - | - | **Medium** | Raises are checked. |", md)
+        qc = md.split("# 5. QC checks, by screen")[1]
+        self.assertIn("## PATCH /api/items/{item} (Customer > Change quantity)\n\n- [ ] **Raise to 2.5: accepted.**\n"
+                      "- [ ] **Raise to 2.51: refused.**\n- [ ] **Confirm ownership", qc)
         self.assertNotIn("1)", md)
 
     def test_top_list_is_short(self):
         cmap = self.cmap(top=[{"file": "app/Services/Stock/StockService.php", "point": f"point {i}. More words."} for i in range(8)])
         md = rs.render_changes(self.setup_(), cmap)
-        top = md.split("## Top things to look at")[1].split("##")[0]
+        top = md.split("**Look at first**")[1].split("---")[0]
         self.assertEqual(top.count("\n- "), 5)
         self.assertIn("- `StockService.php`: point 0.", top)
         self.assertNotIn("More words", top)
@@ -868,9 +868,9 @@ class ChangeMapLayout(unittest.TestCase):
         self.assertNotIn("not in the diff", md)                                  # gone from the file, the top list ...
         self.assertNotIn("Confirm ownership", md)                                # ... and the route's QC steps
         self.assertIn("A broken tenant disappears from the list", md)            # other points stay
-        self.assertIn("\n\nOwnership is checked at line 53, before the stock check.\n", md)
+        self.assertIn("\n\n- Ownership is checked at line 53, before the stock check.\n", md)
         self.assertNotIn("The draft", md)                                        # no note to the drafter
-        self.assertIn("2. Raise to 2.51: refused.", md)
+        self.assertIn("- [ ] **Raise to 2.51: refused.**", md)
 
     def test_old_style_correction_note_is_turned_into_a_drop(self):
         cmap = self.cmap()
@@ -888,7 +888,209 @@ class ChangeMapLayout(unittest.TestCase):
                                      "qc": ["Another customer's item returns 404 before any stock answer."]},
                                     {"file": "app/Services/Stock/UpdateItemService.php", "watch_out": [],
                                      "dropped": ["another customer's item returns 404"]}], "reviewer")
-        self.assertEqual(cmap["routes"][0]["qc"], ["Another customer's item returns 404 before any stock answer."])
+        self.assertEqual([q["title"] for q in cmap["routes"][0]["qc"]], ["Another customer's item returns 404 before any stock answer."])
+
+
+EMOJI_RE = re.compile("[\U0001F000-\U0001FFFF\u2600-\u27BF\u2B00-\u2BFF\u2300-\u23FF\uFE0F]")
+MIGRATION = """<?php
+
+use Illuminate\\Database\\Migrations\\Migration;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('invoice_items', function (Blueprint $table) {
+            $table->decimal('final_rejected_share', 10, 2)->nullable();
+        });
+    }
+
+    /** Roll back. */
+    public function down(): void
+    {
+        Schema::table('invoice_items', function (Blueprint $table) {
+            $table->dropColumn('final_rejected_share');
+        });
+    }
+};
+"""
+
+
+class NewChangeMapLayout(unittest.TestCase):
+    """The six-part CHANGES.md: routes table, schema with the up() code, flows, files by flow, tests table, QC by screen."""
+
+    MIG = "database/migrations/landlord/2026_12_08_add_share_to_invoice_items_table.php"
+    FILES = [{"path": "app/Livewire/InsuranceInvoiceReview.php", "status": "M", "added": 50, "deleted": 1, "kinds": ["livewire"]},
+             {"path": "app/Services/FinalRejectService.php", "status": "A", "added": 90, "deleted": 0, "kinds": ["service"]},
+             {"path": "app/Services/CartService.php", "status": "M", "added": 2, "deleted": 1, "kinds": ["service"]},
+             {"path": "app/Enum/Leftover.php", "status": "M", "added": 1, "deleted": 0, "kinds": []},
+             {"path": MIG, "status": "A", "added": 20, "deleted": 0, "kinds": ["migration"]},
+             {"path": "tests/Unit/FinalRejectTest.php", "status": "A", "added": 200, "deleted": 0, "kinds": ["test"]},
+             {"path": "tests/Unit/AOneTest.php", "status": "M", "added": 1, "deleted": 1, "kinds": ["test"]},
+             {"path": "tests/Unit/BTwoTest.php", "status": "M", "added": 1, "deleted": 1, "kinds": ["test"]}]
+
+    def setUp(self):
+        self.wt = tempfile.mkdtemp(prefix="wb-wt-")
+        self.addCleanup(shutil.rmtree, self.wt, True)
+        php = "<?php\n\nnamespace %s;\n\nfinal class %s {}\n"
+        for path, ns, name in (("app/Livewire/InsuranceInvoiceReview.php", "App\\Livewire", "InsuranceInvoiceReview"),
+                               ("app/Services/FinalRejectService.php", "App\\Services", "FinalRejectService")):
+            write(os.path.join(self.wt, path), php % (ns, name))
+        write(os.path.join(self.wt, self.MIG), MIGRATION)
+
+    def setup_(self, wt=True):
+        return {"key": "k2", "pr": {"id": 9, "title": "Final reject", "source_branch": "f", "target_branch": "main"},
+                "shas": {"feature": "abcdef0123456"}, "changed_files": self.FILES,
+                "worktree": {"path": self.wt if wt else "/nonexistent/worktree"}}
+
+    def data(self):
+        return {"summary": "Reviewer final-rejects one line.",
+                "routes": [{"screen": "Landlord > Insurance invoice review", "method": "get",
+                            "uri": "landlord/wallet-invoices/{wallet_invoice}", "risk": "high",
+                            "what_changed": "Added Final Reject button.",
+                            "qc": [{"title": "Reject one line", "setup": "A claim with two lines.",
+                                    "do": "Click Final Reject on line 2.", "expect": "Line 2 shows the Final rejected badge."}]},
+                           {"screen": "Scheduled insurance payout run (no screen)", "method": "CLI",
+                            "uri": "insurance-payouts:activate", "risk": "medium", "what_changed": "Changed handle().",
+                            "qc": ["Setup: a claim with a rejected line. Action: run the payout. Expect: no money moves."]}],
+                "flows": [{"name": "Reviewer final-rejects one line",
+                           "steps": ["Entry point. Added `finalRejectItem()` in `InsuranceInvoiceReview`.", "New service. Added `FinalRejectService`."],
+                           "small": "lang strings", "files": ["app/Livewire/InsuranceInvoiceReview.php", "app/Services/FinalRejectService.php"]},
+                          {"name": "Not part of this feature", "steps": ["Cart query change."], "files": ["app/Services/CartService.php"]}],
+                "files": [{"path": "app/Livewire/InsuranceInvoiceReview.php", "layer": "livewire", "what": "Final reject action.",
+                           "methods": [{"name": "finalRejectItem()", "change": "added", "does": "checks the reason"},
+                                       {"name": "mount()", "does": "loads lines"}],
+                           "why": "Reviewers need it.", "watch_out": ["Only guard at Final Approval."]},
+                          {"path": "app/Services/CartService.php", "layer": "services", "what": "Loads the product price."},
+                          {"path": "app/Enum/Leftover.php", "layer": "other", "what": "Adds a case."},
+                          {"path": self.MIG, "layer": "migrations", "what": "One nullable column for the stored share.",
+                           "watch_out": ["Rollback loses the shares."]},
+                          {"path": "tests/Unit/FinalRejectTest.php", "layer": "tests", "what": "Covers the reject."},
+                          {"path": "tests/Unit/AOneTest.php", "layer": "tests", "what": "Import follows the moved trait."},
+                          {"path": "tests/Unit/BTwoTest.php", "layer": "tests", "what": "Import follows the moved trait."}],
+                "top": [{"file": "app/Services/CartService.php", "point": "Unrelated POS change."}]}
+
+    def render(self, **kw):
+        return rs.render_changes(self.setup_(**kw), rs.normalise_map(self.data(), self.FILES))
+
+    def test_layout_order_and_content(self):
+        md = self.render()
+        marks = ["# 1. Routes and screens affected", "# 2. Schema changes", "# 3. The flows, most important first",
+                 "# 4. File by file, grouped by flow", "## Tests", "# 5. QC checks, by screen"]
+        self.assertEqual([md.index(m) for m in marks], sorted(md.index(m) for m in marks))
+        self.assertIn("> **Read this first**", md)
+        self.assertIn("| # | Screen | Method | URI | Severity | What changed |", md)
+        self.assertIn("| 1 | Landlord > Insurance invoice review | GET | `landlord/wallet-invoices/{wallet_invoice}` | **High** | Added Final Reject button. |", md)
+        self.assertIn("| 2 | Scheduled insurance payout run (no screen) | CLI | `insurance-payouts:activate` | **Medium** |", md)
+        self.assertIn("**Look at first**\n\n- `CartService.php`: Unrelated POS change.", md)
+        self.assertIn("**Landlord DB, table `invoice_items`:** One nullable column for the stored share.", md)
+        self.assertIn("```php\npublic function up(): void\n{\n    Schema::table('invoice_items'", md)
+        self.assertNotIn("function down", md)
+        self.assertNotIn("Roll back", md)
+        self.assertIn("- Rollback loses the shares.", md)
+        self.assertIn("## Flow 1. Reviewer final-rejects one line\n\n1. Entry point.", md)
+        self.assertIn("Small supporting changes: lang strings", md)
+        self.assertIn("\n## Not part of this feature\n\n- Cart query change.", md)
+        files = md.split("# 4. File by file")[1].split("## Tests")[0]
+        self.assertIn("## Flow 1. Reviewer final-rejects one line\n\n#### `InsuranceInvoiceReview.php` (changed, +50 -1)", files)
+        self.assertIn("- Added `finalRejectItem()`: checks the reason\n- Changed `mount()`: loads lines\n", files)
+        self.assertIn("- **Why:** Reviewers need it.\n- **Watch out:** Only guard at Final Approval.", files)
+        self.assertIn("## Other changes\n\n#### `Leftover.php`", files)
+        self.assertNotIn("2026_12_08", files)                                   # migrations are only in section 2
+        self.assertNotIn("FinalRejectTest", files)
+        tests = md.split("## Tests")[1].split("# 5.")[0]
+        self.assertIn("| `tests/Unit/FinalRejectTest.php` | New, 200 lines. Covers the reject. |", tests)
+        self.assertIn("| 2 test files: `AOneTest.php`, `BTwoTest.php` |", tests)
+        qc = md.split("# 5. QC checks, by screen")[1]
+        self.assertIn("## Landlord > Insurance invoice review\n\n- [ ] **Reject one line**\n  - **Setup:** A claim with two lines.\n"
+                      "  - **Do:** Click Final Reject on line 2.\n  - **Expect:** Line 2 shows the Final rejected badge.", qc)
+        self.assertIn("## Scheduled insurance payout run (no screen)\n\n- [ ] **", qc)
+        self.assertIn("  - **Do:** run the payout.", qc)                       # old "Setup: ... Action: ..." string split
+        self.assertNotIn("finalRejectItem", qc)
+        self.assertNotIn("insurance-payouts:activate", qc)
+        self.assertFalse(EMOJI_RE.search(md))
+
+    def test_classes_are_linked_in_prose_but_not_headings(self):
+        md = self.render()
+        self.assertIn('Added `finalRejectItem()` in [`InsuranceInvoiceReview`](# "App\\Livewire\\InsuranceInvoiceReview").', md)
+        self.assertIn('[`FinalRejectService`](# "App\\Services\\FinalRejectService")', md)
+
+    def test_unreadable_migration_prints_no_code_and_missing_worktree_does_not_crash(self):
+        os.remove(os.path.join(self.wt, self.MIG))
+        md = self.render()
+        self.assertNotIn("```php", md)
+        self.assertIn("`%s` (new, 20 lines)" % self.MIG, md)
+        md = self.render(wt=False)
+        self.assertNotIn("](# ", md)
+        self.assertIn("`InsuranceInvoiceReview`", md)
+
+    def test_old_shape_map_still_renders(self):
+        old = {"summary": "Adds refunds.", "files": [{"path": "app/Services/CartService.php", "layer": "services", "what": "debit changed",
+                                                      "methods": ["`debit()`: subtracts"], "unusual": "no lock"}],
+               "routes": [{"route": "POST /api/refunds", "what_changed": "new", "risk": "high", "risk_reason": "money",
+                           "qc": "1) Refund twice. 2) Refund a returned line."}], "unusual": ["no lock on the balance"]}
+        cmap = rs.normalise_map(old, self.FILES)
+        self.assertEqual(cmap["flows"], [])
+        md = rs.render_changes(self.setup_(), cmap)
+        self.assertIn("| 1 | POST /api/refunds | - | - | **High** | new |", md)
+        self.assertIn("No flows were given", md)
+        self.assertIn("## Services\n\n####", md)
+        self.assertIn("#### `CartService.php`", md)
+        self.assertIn("- Changed `debit()`: subtracts", md)
+        self.assertIn("- [ ] **Refund twice.**", md)
+        self.assertIn("- [ ] **Refund a returned line.**", md)
+        self.assertFalse(EMOJI_RE.search(md))
+        self.assertEqual(rs.normalise_map({}, self.FILES)["routes"], [])
+        rs.render_changes(self.setup_(), rs.normalise_map({}, self.FILES))
+
+    def test_route_correction_matches_on_screen(self):
+        cmap = rs.normalise_map(self.data(), self.FILES)
+        rs.apply_corrections(cmap, [{"screen": "Landlord > Insurance invoice review", "what_changed": "Added button.", "risk": "medium"}],
+                             "reviewer")
+        self.assertEqual(len(cmap["routes"]), 2)
+        self.assertEqual((cmap["routes"][0]["what_changed"], cmap["routes"][0]["risk"], cmap["routes"][0]["corrected"]),
+                         ("Added button.", "medium", "reviewer"))
+        self.assertIn("Added button. (corrected)", rs.render_changes(self.setup_(), cmap))
+
+
+class LinkifyClasses(unittest.TestCase):
+    def setUp(self):
+        self.wt = tempfile.mkdtemp(prefix="wb-wt-")
+        self.addCleanup(shutil.rmtree, self.wt, True)
+        for path, ns, name in (("app/Services/Alpha.php", "App\\Services", "Alpha"),
+                               ("app/Models/Landlord/Dup.php", "App\\Models\\Landlord", "Dup"),
+                               ("app/Models/Tenant/Dup.php", "App\\Models\\Tenant", "Dup"),
+                               ("app/Events/OnlyInApp.php", "App\\Events", "OnlyInApp"),
+                               ("app/Other/Twin.php", "App\\Other", "Twin"),
+                               ("app/Services/Twin.php", "App\\Services", "Twin")):
+            write(os.path.join(self.wt, path), f"<?php\n\nnamespace {ns};\n\nclass {name} {{}}\n")
+
+    def test_links_and_what_stays_alone(self):
+        idx = rs.class_index(self.wt, ["app/Services/Alpha.php", "app/Services/Twin.php"])
+        self.assertEqual(idx["Alpha"], "App\\Services\\Alpha")
+        text = ("Uses `Alpha`, `OnlyInApp`, `Dup`, `Twin` and `alpha()` and `Alpha::run` and `app/Alpha.php` and `Alpha()`.\n"
+                "# Heading with `Alpha`\n"
+                "```php\nnew `Alpha`;\n```\n"
+                "Already [`Alpha`](# \"App\\Services\\Alpha\") linked.\n")
+        out = rs.linkify_classes(text, idx)
+        first = out.split("\n")[0]
+        self.assertIn('[`Alpha`](# "App\\Services\\Alpha")', first)
+        self.assertIn('[`OnlyInApp`](# "App\\Events\\OnlyInApp")', first)         # found in app/ by file name
+        self.assertIn('[`Twin`](# "App\\Services\\Twin")', first)                 # the changed file wins over app/Other/Twin
+        self.assertIn(", `Dup`, [`Twin`", first)                                      # two unchanged files share it: skipped
+        for plain in ("`alpha()`", "`Alpha::run`", "`app/Alpha.php`", "`Alpha()`"):
+            self.assertIn(plain, first)
+        self.assertEqual(out.split("\n")[1], "# Heading with `Alpha`")
+        self.assertIn("```php\nnew `Alpha`;\n```", out)
+        self.assertEqual(out.count('[`Alpha`](# "App\\Services\\Alpha")'), 2)       # the existing link is not wrapped again
+        self.assertNotIn("[[", out)
+
+    def test_ambiguous_changed_files_are_skipped_and_no_worktree_is_fine(self):
+        idx = rs.class_index(self.wt, ["app/Models/Landlord/Dup.php", "app/Models/Tenant/Dup.php"])
+        self.assertEqual(rs.linkify_classes("`Dup`", idx), "`Dup`")
+        idx = rs.class_index("/nonexistent", ["app/Services/Alpha.php"])
+        self.assertEqual(rs.linkify_classes("`Alpha`", idx), "`Alpha`")
+        self.assertEqual(rs.linkify_classes("`Alpha`", rs.class_index(None, [])), "`Alpha`")
 
 
 class FindingLayout(unittest.TestCase):
@@ -1023,7 +1225,7 @@ class Reparse(Repo):
         self.assertIn("| deep check | opus | 0.25 | done |", review)
         self.assertIn("offload (saved answer)", review)
         self.assertAlmostEqual(setup["cost_usd"], cost)                  # counted once, not twice
-        self.assertIn("| POST /api/refunds |", self.read("CHANGES.md"))
+        self.assertIn("| 1 | POST /api/refunds |", self.read("CHANGES.md"))
         record = self.read("RECORD.md")
         self.assertEqual(record.count(f"({name})"), 1)                  # the round is rebuilt, not added
         self.assertNotIn("INCOMPLETE", record)

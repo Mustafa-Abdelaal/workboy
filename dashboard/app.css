@@ -292,6 +292,24 @@ input[type=text]:focus, textarea:focus { outline: 0; border-color: var(--accent)
 }
 .md pre code { background: none; color: var(--text); padding: 0; font-size: inherit; overflow-wrap: normal; }
 pre.raw { white-space: pre-wrap; word-break: break-word; }
+.md a.cls {
+  font: .86em/1.4 var(--mono); background: var(--code-bg); color: var(--code-ink); padding: .12em .38em; border-radius: 5px;
+  text-decoration: underline dotted; text-decoration-color: var(--muted); text-underline-offset: .22em; cursor: help;
+}
+.md a.cls code { background: none; padding: 0; font-size: 1em; color: inherit; }
+.pill.method { font: 700 .74em/1.6 var(--mono); border-radius: 5px; padding: .05em .5em; letter-spacing: .02em; }
+.md .tk-com { color: var(--muted); font-style: italic; }
+.md .tk-str { color: light-dark(oklch(45% 0.13 150), oklch(80% 0.13 150)); }
+.md .tk-var { color: light-dark(oklch(46% 0.16 245), oklch(80% 0.11 240)); }
+.md .tk-kw { color: light-dark(oklch(47% 0.19 305), oklch(76% 0.14 305)); font-weight: 600; }
+.md .tk-const, .md .tk-num { color: light-dark(oklch(52% 0.15 60), oklch(80% 0.13 75)); }
+.md .tk-cls { color: light-dark(oklch(48% 0.12 190), oklch(80% 0.1 190)); }
+.md .tk-mem { color: light-dark(oklch(48% 0.15 25), oklch(78% 0.11 30)); }
+.md .tk-tag { color: var(--muted); }
+.md .df-add { display: inline-block; min-width: 100%; background: var(--green-soft); color: var(--green); }
+.md .df-del { display: inline-block; min-width: 100%; background: var(--red-soft); color: var(--red); }
+.md .df-hunk { color: var(--violet); }
+.md .df-meta { color: var(--muted); font-weight: 600; }
 .md blockquote {
   margin: 0 0 1.2rem; padding: .85rem 1.15rem; border-radius: var(--radius); color: var(--text-2);
   background: var(--surface); border: 1px solid var(--line-soft);
