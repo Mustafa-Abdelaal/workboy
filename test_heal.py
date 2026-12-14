@@ -29,6 +29,8 @@ import workboy as fm  # noqa: E402
 
 PMS = fm.load_profile("pms")
 REAL_RUNS_PARENT = PMS.RUNS_PARENT   # where real run worktrees live; tests must never add anything there
+REAL_FIND_VENDOR_DONOR = fm.find_vendor_donor   # Repo fakes it; VendorDonor tests the real one
+REAL_CONTAINER_FILE = fm.container_file          # Repo fakes it; PhpunitOverride tests the real one
 
 BASE_COMPOSE = """services:
     laravel.test:
@@ -111,12 +113,16 @@ class Repo(unittest.TestCase):
         def container_up(rec):
             self.started.append(rec["container"])
             return None
+
+        def container_file(rec, name):   # a healthy container: it sees the run's patched copy
+            path = rec.get("phpunit_override")
+            return read(path) if path and os.path.isfile(path) else None
         fakes = {"docker_reachable": lambda: True, "ensure_docker": lambda: None, "ensure_mysql_running": lambda p: None,
                  "database_exists": lambda p, n: n in self.existing,
                  "create_database": lambda p, n: (self.created.append(n), self.existing.add(n)),
                  "drop_database": mock.Mock(side_effect=AssertionError("a heal must never drop a database")),
                  "container_state": lambda rec: "running", "ensure_container_running": container_up,
-                 "find_vendor_donor": lambda *a: None, "exec_in": mock.Mock()}
+                 "find_vendor_donor": lambda *a: None, "exec_in": mock.Mock(), "container_file": container_file}
         for name, fake in fakes.items():
             p = mock.patch.object(fm, name, fake)
             p.start()
@@ -258,6 +264,150 @@ class StaleVendor(Repo):
         fm.exec_in.assert_not_called()
 
 
+class VendorDonor(Repo):
+    """Only a checkout whose vendor/ was installed from its own composer.lock may hand its vendor/ on: one that is
+    behind its lock (the main checkout after a `git pull` without `composer install`) would be copied run after run."""
+    LOCK = {"packages": [{"name": "laravel/framework", "version": "v13.46.0"}], "packages-dev": []}
+
+    def lay(self, d, installed):
+        write(os.path.join(d, "composer.lock"), json.dumps(self.LOCK))
+        write(os.path.join(d, "vendor", "autoload.php"), "<?php\n")
+        if installed:
+            write(os.path.join(d, "vendor", "composer", "installed.json"),
+                  json.dumps({"packages": [{"name": "laravel/framework", "version": installed}]}))
+
+    def find(self, wt):
+        return REAL_FIND_VENDOR_DONOR(self.repo, os.path.join(wt, "composer.lock"), wt)
+
+    def test_a_checkout_whose_vendor_is_behind_its_own_lock_is_no_donor(self):
+        wt = self.make_run()["path"]
+        self.lay(wt, "v13.45.0")
+        self.lay(self.repo, "v13.45.0")   # the main checkout: the same composer.lock, its vendor/ never updated
+        self.assertIsNone(self.find(wt))
+        other = self.make_run("r2", "feature/r2")["path"]
+        self.lay(other, "v13.46.0")
+        self.assertEqual(os.path.realpath(self.find(wt)), os.path.realpath(other))
+
+    def test_a_vendor_that_can_not_show_what_it_installed_is_no_donor(self):
+        wt = self.make_run()["path"]
+        self.lay(wt, "v13.45.0")
+        self.lay(self.repo, None)
+        self.assertIsNone(self.find(wt))
+
+    def test_without_a_good_donor_composer_install_runs_once_and_not_on_the_next_run(self):
+        wt = self.make_run()["path"]
+        self.lay(wt, "v13.45.0")
+        self.lay(self.repo, "v13.45.0")
+
+        def exec_in(rec, *cmd, **kw):
+            if cmd[:2] == ("composer", "install"):
+                self.lay(wt, "v13.46.0")   # what composer install does: vendor/ from composer.lock
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(fm, "find_vendor_donor", REAL_FIND_VENDOR_DONOR), \
+                mock.patch.object(fm, "exec_in", side_effect=exec_in) as ex:
+            rep = heal.Report()
+            quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+            again = heal.Report()
+            quiet(heal.complete_run, PMS, self.common, self.load(), again)
+        self.assertEqual([c.args[1:3] for c in ex.call_args_list], [("composer", "install")])
+        self.assertEqual(ex.call_args.kwargs.get("user"), PMS.EXEC_USER)   # in the run's container, as sail
+        self.assertTrue(any("13.45.0 installed" in f and "ran composer install" in f for f in rep.fixed))
+        self.assertFalse([f for f in again.fixed if "vendor" in f])
+        self.assertNotIn("vendor_from", self.load())
+        self.assertIn("v13.45.0", read(os.path.join(self.repo, "vendor", "composer", "installed.json")))   # untouched
+
+
+class PhpunitOverride(Repo):
+    """The run's patched phpunit.xml (the run's own test database) is mounted over the worktree's. After a merge it
+    is made again from the merged file, and the container is recreated when it does not see the copy: a file replaced
+    under a running container loses its mount there, and the container then reads DB_DATABASE=testing."""
+    NEW = PHPUNIT.replace("<php>", '<php><env name="APP_ENV" value="testing"/>')
+
+    def recreated(self):
+        log = read(self.docker_log) if os.path.isfile(self.docker_log) else ""
+        return [line for line in log.splitlines() if "--force-recreate" in line]
+
+    def merge_new_phpunit(self, wt):
+        write(os.path.join(wt, "phpunit.xml"), self.NEW)
+        git("commit", "-q", "-am", "the target's phpunit.xml", cwd=wt)
+
+    def test_reading_the_file_as_the_container_sees_it(self):
+        rec = self.make_run()
+        with mock.patch.object(fm, "exec_in", return_value=mock.Mock(returncode=0, stdout="<phpunit/>")) as ex:
+            self.assertEqual(REAL_CONTAINER_FILE(rec, "phpunit.xml"), "<phpunit/>")
+        self.assertEqual(ex.call_args.args[1:], ("cat", "phpunit.xml"))
+        self.assertEqual(ex.call_args.kwargs, {"user": PMS.EXEC_USER, "check": False})
+        with mock.patch.object(fm, "exec_in", return_value=mock.Mock(returncode=1, stdout="")):
+            self.assertIsNone(REAL_CONTAINER_FILE(rec, "phpunit.xml"))
+
+    def test_healthy_run_is_left_alone(self):
+        self.make_run()
+        rep = heal.Report()
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertEqual(rep.fixed, [])
+        self.assertEqual(self.recreated(), [])
+
+    def test_merged_phpunit_file_is_patched_again_and_the_container_recreated(self):
+        rec = self.make_run()
+        old = read(rec["phpunit_override"])
+        self.merge_new_phpunit(rec["path"])
+        rep = heal.Report()
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        text = read(rec["phpunit_override"])
+        self.assertIn('name="APP_ENV"', text)
+        self.assertIn(f'name="DB_DATABASE" value="{rec["planned_databases"]["test"]}"', text)
+        self.assertNotIn('name="DB_DATABASE" value="testing"', text)
+        self.assertEqual([read(b) for b in baks(rec["phpunit_override"])], [old])
+        self.assertEqual(len(self.recreated()), 1)
+        self.assertTrue(any("changed (a merge)" in f and "recreated the container" in f for f in rep.fixed))
+        again = heal.Report()
+        quiet(heal.complete_run, PMS, self.common, self.load(), again)
+        self.assertEqual(again.fixed, [])
+        self.assertEqual(len(self.recreated()), 1)
+
+    def test_container_that_lost_the_mount_after_the_merge_is_recreated(self):
+        # the last review's state: the copy on disk is right, the container reads the worktree's own file
+        rec = self.make_run()
+        plain = read(os.path.join(rec["path"], "phpunit.xml"))
+        with mock.patch.object(fm, "container_file", lambda r, n: plain):
+            rep, _ = quiet(heal.after_merge, PMS, self.load())
+        self.assertEqual(rep.problems, [])
+        self.assertEqual(len(self.recreated()), 1)
+        self.assertTrue(any("the container saw the worktree's own phpunit.xml" in f and "recreated" in f
+                            for f in rep.fixed))
+        self.assertEqual(baks(rec["phpunit_override"]), [])   # the copy itself was right
+        self.assertIn(rec["planned_databases"]["test"], read(rec["phpunit_override"]))
+        fm.drop_database.assert_not_called()
+
+    def test_a_stopped_container_is_only_started(self):
+        rec = self.make_run()
+        with mock.patch.object(fm, "container_state", lambda r: "exited"), \
+                mock.patch.object(fm, "container_file", side_effect=AssertionError("not read when stopped")):
+            rep = heal.Report()
+            quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertEqual(self.recreated(), [])
+        self.assertEqual(self.started, [rec["container"]])
+
+    def test_compose_file_without_the_mount_is_written_again(self):
+        rec = self.make_run()
+        text = read(rec["compose_file"])
+        write(rec["compose_file"], "\n".join(l for l in text.split("\n") if "/var/www/html/phpunit.xml" not in l))
+        rep = heal.Report()
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertIn(f"{rec['phpunit_override']}:/var/www/html/phpunit.xml", read(rec["compose_file"]))
+        self.assertEqual(len(self.recreated()), 1)
+
+    def test_dry_run_changes_nothing(self):
+        rec = self.make_run()
+        old = read(rec["phpunit_override"])
+        self.merge_new_phpunit(rec["path"])
+        rep = heal.Report(dry=True)
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertEqual(read(rec["phpunit_override"]), old)
+        self.assertEqual(self.recreated(), [])
+        self.assertTrue(any("would make the patched copy again" in f for f in rep.fixed))
+
+
 class PhpVersion(Repo):
     """The container's PHP must fit the checked-out branch's composer.json (`require.php`)."""
     OLD = BASE_COMPOSE.replace("image: 'sail-8.3/app'", "build:\n            context: docker/php/8.2\n"
@@ -319,6 +469,17 @@ class PhpVersion(Repo):
         self.assertIn("docker/php/8.5", read(rec["compose_file"]))
         self.assertEqual(len(self.recreated()), 1)
         self.assertTrue(any("PHP 8.2 but composer.json needs ^8.5" in f and "recreated the container" in f for f in rep.fixed))
+
+    def test_phpunit_and_php_repairs_recreate_the_container_once(self):
+        rec = self.lay("^8.5", build_dir="docker/php/8.5",
+                       branch_compose=self.OLD.replace("docker/php/8.2", "docker/php/8.5"))
+        write(os.path.join(rec["path"], "phpunit.xml"), PhpunitOverride.NEW)
+        git("commit", "-q", "-am", "the target's phpunit.xml", cwd=rec["path"])
+        rep = heal.Report()
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertEqual(len(self.recreated()), 1)
+        self.assertIn('name="APP_ENV"', read(rec["phpunit_override"]))
+        self.assertTrue(any("mounts the run's patched copy" in f for f in rep.fixed))
 
     def test_missing_build_folder_falls_back_to_the_image_tag(self):
         # the branch's compose still names docker/php/8.2, a folder the branch no longer has

@@ -520,6 +520,65 @@ def fix_php(profile, common, rec, rep):
     return True
 
 
+def _volumes(profile, rec):
+    """The volume lines of the run's one service in its compose file ([] when it can not be read)."""
+    try:
+        doc = fm.parse_yaml(_read_text(rec["compose_file"]))
+        vols = doc["services"][profile.SERVICE]["volumes"]
+    except (fm.WorkboyError, KeyError, TypeError):
+        return []
+    return vols if isinstance(vols, list) else []
+
+
+def fix_phpunit_override(profile, common, rec, rep):
+    """The run's patched phpunit file (the run's own test database in place of the one the repo names), mounted over
+    the worktree's own file, must be made from the phpunit file the worktree has now: a merge can change it. And a
+    merge or reset that replaces the worktree's file while the container runs makes Linux drop the container's mount
+    of the patched copy, so the container sees the plain file (DB_DATABASE=testing) until it is recreated.
+    Writes the patched copy (or the compose file) again when it is out of date, the old one kept as a .bak copy.
+    Returns why the container must be recreated ("" when it need not be), or None when the run can not go on."""
+    wt, slug = rec["path"], rec["slug"]
+    pname, ptext = fm.base_file(wt, "HEAD", profile.PHPUNIT_CANDIDATES)
+    if ptext is None:
+        return ""
+    patched, changed = profile.patch_phpunit_xml(ptext, rec["planned_databases"]["test"])
+    want = os.path.join(os.path.dirname(rec["compose_file"]), pname) if changed else None
+    target = f"/var/www/html/{pname}"
+    sources = [str(v).split(":")[0] for v in _volumes(profile, rec) if str(v).split(":")[1:2] == [target]]
+    action = None
+    mounts_right = sources == ([want] if want else [])
+    if mounts_right:
+        rec["phpunit_override"] = want   # a rebuilt or older record may lack it; the compose file mounts it already
+    if not mounts_right:
+        action = "compose"
+        why = (f"the compose file of {slug} does not mount the run's patched {pname}" if want else
+               f"the compose file of {slug} mounts a patched {pname}, but the worktree's {pname} names no database")
+    elif want and _read_text(want) != patched:
+        action = "copy"
+        why = f"the worktree's {pname} changed (a merge), so the run's patched copy of it was out of date"
+    elif want and fm.container_state(rec) == "running":
+        seen = fm.container_file(rec, pname)
+        if seen is None or seen == patched:
+            return ""
+        why = (f"the container saw the worktree's own {pname} instead of the run's patched copy (a merge or reset "
+               "replaced the file while the container ran, which drops the container's mount of the copy)")
+    else:
+        return ""
+    if rep.dry:
+        rep.fix(f"{why}; would make the patched copy again from the worktree's {pname} and recreate the container")
+        return ""
+    if action == "compose":
+        if not regenerate_compose(profile, common, rec, rep):
+            return None
+        return why + f"; wrote the compose file and the patched {pname} again"
+    if action == "copy":
+        bak = backup(want)
+        with open(want, "w") as f:   # in place: a container that still mounts it sees the new text
+            f.write(patched)
+        return why + f"; made it again from the merged {pname}" + (f" (the old one is kept as {bak})" if bak else "")
+    return why
+
+
 def wrapper_texts(profile, rec):
     bindir = os.path.join(fm.runs_dir(rec["git_common_dir"]), rec["slug"], "bin")
     out = {os.path.join(bindir, "sail"): profile.sail_wrapper_text(rec)}
@@ -657,8 +716,17 @@ def complete_run(profile, common, rec, rep, readd_worktree=True):
         fm.say(f"the compose file of {slug} can not be used as it is: {'; '.join(probs)}")
         if not regenerate_compose(profile, common, rec, rep):
             return
+    # before fix_php: a compose file written again here loses a prebuilt-image pin, which fix_php then puts back
+    phpunit_why = fix_phpunit_override(profile, common, rec, rep)
+    if phpunit_why is None:
+        return
+    php_recreates = bool(php_problem(rec))
     if not fix_php(profile, common, rec, rep):
         return
+    if phpunit_why:
+        if not php_recreates:
+            fm.run(fm.compose_cmd(rec, "up", "-d", "--no-build", "--force-recreate"))
+        rep.fix(f"{phpunit_why}; recreated the container so it mounts the run's patched copy")
     need_composer = False
     vendor_changed = False
     lock = os.path.join(wt, "composer.lock")

@@ -622,8 +622,16 @@ def say(msg):
 # ---------------------------------------------------------------- commands
 
 def find_vendor_donor(repo, lock_path, exclude):
+    """Another worktree of the repo whose vendor/ can be copied: same composer.lock, AND its vendor/ was installed
+    from that lock (vendor/composer/installed.json readable, no package at another version). A checkout whose
+    vendor/ is behind its own lock would only hand the same out-of-date vendor/ on, run after run."""
     import hashlib
-    want = hashlib.sha1(open(lock_path, "rb").read()).hexdigest()
+    import heal
+
+    def digest(path):
+        with open(path, "rb") as f:
+            return hashlib.sha1(f.read()).hexdigest()
+    want = digest(lock_path)
     cands = []
     for line in git(repo, "worktree", "list", "--porcelain").stdout.split("\n"):
         if line.startswith("worktree "):
@@ -633,7 +641,11 @@ def find_vendor_donor(repo, lock_path, exclude):
             continue
         lock = os.path.join(d, "composer.lock")
         if os.path.isfile(lock) and os.path.isfile(os.path.join(d, "vendor", "autoload.php")):
-            if hashlib.sha1(open(lock, "rb").read()).hexdigest() == want:
+            if digest(lock) != want:
+                continue
+            if heal.read_json(os.path.join(d, "vendor", "composer", "installed.json"))[1] != "ok":
+                continue
+            if not heal.stale_vendor(d):
                 return d
     return None
 
@@ -672,6 +684,13 @@ def phpunit_db_overrides(rec):
                     res[n] = el.get("value", "")
             return name, res
     return None, {}
+
+
+def container_file(rec, name):
+    """The text of `name` (relative to the app folder) as the run's running container sees it, or None when it can
+    not be read."""
+    p = exec_in(rec, "cat", name, user=rec.get("exec_user"), check=False)
+    return p.stdout if p.returncode == 0 else None
 
 
 def cmd_check(args, profile):
@@ -889,7 +908,8 @@ def cmd_new(args, profile):
         rec["vendor_from"] = donor
     else:
         need_composer = True
-        say("      no sibling with the same composer.lock; composer install will run in the container")
+        say("      no sibling whose vendor/ was installed from the same composer.lock; composer install will run in the "
+            "container")
     say("      node_modules / built assets: not needed for PHP tests (skipped)")
 
     say("[6/8] starting container")
