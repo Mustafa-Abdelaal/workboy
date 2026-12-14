@@ -63,6 +63,29 @@ class PromptCase(unittest.TestCase):
         self.assertIn("STATUS: QUESTION", p)
         self.assertNotIn("Nobody is available", p)
 
+    def test_owner_mode_carries_on_and_lists_open_questions_instead_of_stopping(self):
+        p = ca.build_prompt(spec_for(self.tmp), self.home, "S")
+        self.assertIn("Do not stop to ask", p)
+        self.assertIn("finish the stage with `STATUS: DONE`", p)
+        self.assertIn("`## Open questions`", p)
+        self.assertIn("- Depends on it:", p)
+        self.assertIn("`STATUS: QUESTION` is allowed only when the work cannot continue at all", p)
+        self.assertNotIn("do not guess. Stop", p)
+        self.assertIn("Never use a bare label", p)                         # the plain-words rules stay
+
+    def test_owner_mode_carries_the_test_versus_code_rule(self):
+        p = ca.build_prompt(spec_for(self.tmp), self.home, "S")
+        self.assertIn("RULE (from the owner)", p)
+        self.assertIn("it is almost certainly the TEST that is wrong", p)
+        self.assertIn("never loosen an assertion", p)
+        self.assertIn("`## Test fixes made`", p)
+        self.assertIn("PRODUCT code has a real bug", p)
+        self.assertIn("Record it as an open question", p)
+
+    def test_judgement_mode_text_is_unchanged(self):
+        self.assertEqual(ca.answers_block("judgement", "/d.md"), ca.ANSWERS_JUDGEMENT.format(decisions="/d.md"))
+        self.assertNotIn("Open questions", ca.answers_block("judgement", "/d.md"))
+
     def test_manager_role_gets_no_answers_block(self):
         p = ca.build_prompt(spec_for(self.tmp, role="manager"), self.home, "S")
         self.assertNotIn("When something is unclear", p)
@@ -107,6 +130,51 @@ class PromptCase(unittest.TestCase):
         self.assertIn("EARLIER", p)
         self.assertIn("Question: Q1\nAnswer: A1", p)
         self.assertIn("Answer: A1", ca.resume_prompt(s))
+
+
+class OpenQuestionsSection(unittest.TestCase):
+    BODY = ("Built the statement.\n\n## Open questions\n\n### Which fee\n- Question: q1\n- Pick: a\n\n"
+            "### Rounding\n- Question: q2\n\n## Test fixes made\n- FooTest: wrong helper\n")
+
+    def test_section_runs_to_the_next_heading_and_counts_entries(self):
+        text, n = ca.open_questions_of(self.BODY)
+        self.assertEqual(n, 2)
+        self.assertTrue(text.startswith("### Which fee"))
+        self.assertIn("- Question: q2", text)
+        self.assertNotIn("FooTest", text)
+
+    def test_no_section_or_none_written_is_zero(self):
+        self.assertEqual(ca.open_questions_of("did it\n"), ("", 0))
+        self.assertEqual(ca.open_questions_of(""), ("", 0))
+        for empty in ("None.", "- none", "(none)", "No open questions", ""):
+            self.assertEqual(ca.open_questions_of(f"x\n## Open questions\n{empty}\n## Next\ny"), ("", 0), empty)
+
+    def test_list_items_count_when_there_are_no_entry_headings(self):
+        self.assertEqual(ca.open_questions_of("## open questions\n- one\n  more\n- two\n")[1], 2)
+        self.assertEqual(ca.open_questions_of("## Open questions (2):\n- one\n- two\n")[1], 2)
+        self.assertEqual(ca.open_questions_of("## Open questionsX\n- one\n"), ("", 0))
+        self.assertEqual(ca.open_questions_of("## Open questions\nJust one paragraph.\n")[1], 1)
+
+
+class ColdResume(unittest.TestCase):
+    def test_fifty_minutes_is_the_line(self):
+        self.assertEqual(ca.COLD_RESUME_S, 50 * 60)
+        t = 1_000_000.0
+        self.assertFalse(ca.session_is_cold(t - 49 * 60, at=t))
+        self.assertTrue(ca.session_is_cold(t - 51 * 60, at=t))
+        self.assertFalse(ca.session_is_cold(None, at=t))                   # unknown: resumed as before
+        self.assertFalse(ca.session_is_cold(True, at=t))
+
+    def test_left_off_block_carries_question_answer_and_git_note(self):
+        s = {"answers": [{"question": "Which fee?", "answer": "the flat one"}], "resume_note": None}
+        b = ca.left_off_block(s, "it has been idle for 120 minutes")
+        self.assertTrue(b.startswith("## Where you left off"))
+        self.assertIn("idle for 120 minutes", b)
+        self.assertIn("Which fee?", b)
+        self.assertIn("the flat one", b)
+        self.assertIn("`git status`", b)
+        self.assertIn("`git diff`", b)
+        self.assertIn("git log -1", b)
 
 
 class ModelsAndCommand(unittest.TestCase):

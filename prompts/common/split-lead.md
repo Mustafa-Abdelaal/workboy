@@ -19,7 +19,7 @@ Write the plan with the Write tool to this exact path: {plan_file}
 - `id`: lower-case letters, digits, `-` or `_`, unique. Not `plan` or `integrate`.
 - `after`: the ids that must be finished first. Among the packages that are ready, they run in plan order.
 - `tests`: the scope the package must pass with the `test` tool before it reports done, for example `--group=<one group>` or one test file. Leave it out when the stage runs no tests, such as a review.
-- `model`: `haiku`, `sonnet` or `opus`; `sonnet` when left out. Choose `opus` only for money, auth, permissions, migrations or concurrency work. `haiku` only for small mechanical edits. A package never runs on a stronger model than this stage allows.
+- `model`: `haiku`, `sonnet` or `opus`; `sonnet` when left out. Choose `opus` only when the package itself holds money, wallet or insurance math, auth, permissions, migrations, concurrency or sync logic. Writing tests, fixtures and mechanical edits are always `sonnet`, even in those areas. `haiku` only for small mechanical edits. A package never runs on a stronger model than this stage allows.
 - For a review: split the diff into chunks by file or area, one package per chunk. Each package reviews its chunk and lists its findings; the lead check merges them into one review.
 
 Report for a plan: line 1 `STATUS: PLANNED`, then one line per package (id and goal). No VERDICT line.

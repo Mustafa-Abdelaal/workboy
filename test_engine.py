@@ -316,6 +316,8 @@ class WaitingAndPausing(EngineCase):
         spec = json.loads(read(os.path.join(engine.rdir(self.common, "q"), "steps", "a-1", "spec.json")))
         self.assertEqual(spec["answers"], [{"question": "Which colour?", "answer": "blue"}])
         self.assertEqual(spec["answers_mode"], "owner")
+        # when the asking session last did anything, so the adapter can start fresh instead of resuming a cold one
+        self.assertLess(time.time() - spec["resume_last_active"], 60)
         self.assertIn("blue", read(os.path.join(engine.rdir(self.common, "q"), "artifacts", "decisions.md")))
 
     def test_answer_from_file(self):
@@ -328,6 +330,44 @@ class WaitingAndPausing(EngineCase):
             f.write("because\n")
         self.workboy("run", "answer", "qf", "@" + af, "--repo", self.repo)
         self.wait("qf", ("done",))
+
+    def test_open_questions_in_a_done_report_are_collected_without_pausing(self):
+        body = ("Built it.\n\n## Open questions\n\n### Which colour\n- Question: red or blue?\n- Pick: blue\n\n"
+                "### Rounding\n- Question: up or down?\n\n## Test fixes made\n- none\n")
+        p = self.pipeline(self.agent("a") + self.agent("b"))
+        self.script({"a": [{"body": body}], "b": [{"body": "no questions here"}]})
+        self.start("oq", p)
+        st = self.wait("oq", ("done",))
+        self.assertEqual(self.verdicts("oq"), [("a", 1, "DONE"), ("b", 1, "DONE")])   # never waited
+        self.assertEqual(st["open_questions"], {"a-1": 2})
+        rd = engine.rdir(self.common, "oq")
+        path = os.path.join(rd, "artifacts", "open-questions.md")
+        text = read(path)
+        self.assertIn("## a visit 1\n", text)
+        self.assertIn("### Which colour", text)
+        self.assertNotIn("Test fixes made", text)
+        self.assertIn(f"2 open question(s) from stage 'a' visit 1: {path}", read(os.path.join(rd, "events.log")))
+        rc, out, _ = self.workboy("run", "status", "oq", "--repo", self.repo)
+        self.assertIn("open questions: 2", out)
+        self.assertIn(path, out)
+        rc, out, _ = self.workboy("run", "report", "oq", "--repo", self.repo)
+        self.assertIn("Open questions: 2", out)
+        self.assertIn("#### Which colour", out)                           # one level below the report's section
+        self.assertIn("### a visit 1", out)
+
+    def test_a_rerun_step_replaces_its_open_questions(self):
+        st = {"common": self.common, "slug": "oq2", "history": []}
+        os.makedirs(engine.rdir(self.common, "oq2"), exist_ok=True)
+        engine.collect_open_questions(st, "a", 1, None, "## Open questions\n### One\n- q\n")
+        engine.collect_open_questions(st, "b", 2, "p1", "## Open questions\n- x\n- y\n")
+        engine.collect_open_questions(st, "a", 1, None, "## Open questions\n### Two\n- q\n")
+        text = read(engine.open_questions_path(st))
+        self.assertEqual((text.count("## a visit 1\n"), "One" in text, "Two" in text), (1, False, True))
+        self.assertIn("## b visit 2 package p1", text)
+        self.assertEqual(engine.open_question_count(st), 3)
+        engine.collect_open_questions(st, "a", 1, None, "all settled now")
+        self.assertNotIn("a visit 1", read(engine.open_questions_path(st)))
+        self.assertEqual(st["open_questions"], {"b-2-p1": 2})
 
     def test_manager_with_no_basis_falls_back_to_waiting_for_the_owner(self):
         p = self.pipeline(self.agent("a"))

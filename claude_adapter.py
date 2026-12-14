@@ -49,12 +49,52 @@ in their head. Write it so it makes sense on its own:
   explanation, in backticks.
 """
 
+OPEN_QUESTIONS_HEADING = "## Open questions"
+TEST_FIXES_HEADING = "## Test fixes made"
+
+TEST_RULE = """## RULE (from the owner): a failing test is almost always the test's fault
+When a test fails against the product code, or a test cannot run at all (its setup crashes, a frozen clock, a fixture
+that breaks a database constraint, made-up data, a wrong helper, a test that asserts behaviour the repo deliberately
+forbids or that no code path can produce), it is almost certainly the TEST that is wrong. Fix the test yourself:
+keep the intent of its ledger row and its real assertions, and never loosen an assertion just to make it pass. List
+every such test edit in the report body under a section headed exactly `""" + TEST_FIXES_HEADING + """`: which test,
+what was wrong with it, what you changed.
+The one exception: when you believe the PRODUCT code has a real bug and the test shows the correct behaviour, it is
+not a test fix. Do not change the test to match the code. Record it as an open question (or end with
+`STATUS: QUESTION` if it blocks all further work), because the owner looks into those personally.
+"""
+
 ANSWERS_ASK = """## When something is unclear
+Do not stop to ask. The owner reads your report later, often hours later, and a stage that stops to wait for an
+answer is expensive to restart. If the spec does not settle something that matters, pick the option you would
+recommend, keep working on that basis, and finish the stage with `STATUS: DONE`. At the end of the report body add a
+section headed exactly `""" + OPEN_QUESTIONS_HEADING + """`, with one entry per question in this form:
+
+### <short title>
+- Question: <what was unclear, with the situation explained>
+- Options: <each option, and what it means in practice>
+- Pick: <the option you carried on with, and why>
+- Depends on it: <the files that would change if the owner picks differently>
+
+Leave the section out when nothing was unclear. Only list things that really change the result.
+`STATUS: QUESTION` is allowed only when the work cannot continue at all without the answer: there is nothing sensible
+to build in the meantime, and any guess would be thrown away. Then write `STATUS: QUESTION` on line 1 and the question
+under it, in the same form. Someone will answer and your work will continue.
+
+Write every open question in plain words, following these rules.
+""" + PLAIN_WORDS + "\n" + TEST_RULE
+
+# Manager mode: a manager agent answers within minutes, so a worker may still stop and ask.
+ANSWERS_MANAGER = """## When something is unclear
 If the spec does not settle something that matters, do not guess. Stop, write the report with `STATUS: QUESTION`
 on the first line, and under it the question, the options you see, and your recommendation. Someone will answer and
 your work will continue. Only ask about things that really change the result.
 
 """ + PLAIN_WORDS
+
+# A Claude session idle longer than this is not resumed: its prompt cache (one hour) has gone cold, so resuming would
+# write the whole transcript to the cache again. A fresh session with a short "where you left off" brief is cheaper.
+COLD_RESUME_S = 50 * 60
 
 ANSWERS_JUDGEMENT = """## When something is unclear
 Nobody is available to answer questions. Decide yourself, pick the best-supported option (a clearly stated assumption
@@ -232,7 +272,59 @@ def rules_block(matches):
 def answers_block(mode, decisions_path):
     if mode == "judgement":
         return ANSWERS_JUDGEMENT.format(decisions=decisions_path)
+    if mode == "manager":
+        return ANSWERS_MANAGER
     return ANSWERS_ASK
+
+
+def open_questions_of(body):
+    """(section text, count) of the `## Open questions` section of a report body, or ("", 0) when it has none or it
+    only says there are none. The section runs to the next `#` or `##` heading. Entries are counted by their `###`
+    headings, else by top-level list items, else as one."""
+    lines = (body or "").split("\n")
+    # "## Open questions", also with a count or colon after it ("## Open questions (2)")
+    start = next((i for i, l in enumerate(lines) if re.match(r"^##\s+open questions\b", l.strip(), re.I)), None)
+    if start is None:
+        return "", 0
+    out = []
+    for line in lines[start + 1:]:
+        if re.match(r"^#{1,2}\s", line):
+            break
+        out.append(line)
+    text = "\n".join(out).strip()
+    if not text or re.fullmatch(r"[-*\s]*\(?(none|n/?a|no open questions)\.?\)?", text, re.I):
+        return "", 0
+    n = sum(1 for l in out if l.startswith("### "))
+    if not n:
+        n = sum(1 for l in out if re.match(r"^(?:[-*]|\d+[.)])\s", l))
+    return text, max(n, 1)
+
+
+def session_is_cold(last_active, at=None, limit=COLD_RESUME_S):
+    """True when a session last active at epoch `last_active` has been idle longer than `limit` seconds. An unknown
+    time (an older spec) is never cold: the session is resumed as before."""
+    if not isinstance(last_active, (int, float)) or isinstance(last_active, bool):
+        return False
+    return (time.time() if at is None else at) - last_active > limit
+
+
+def left_off_block(spec, why):
+    """The "Where you left off" part of a fresh prompt that replaces continuing an earlier Claude session."""
+    lines = ["## Where you left off",
+             f"An earlier session already worked on this stage. It is not continued ({why}); you are a fresh session "
+             f"that carries on from where it stopped."]
+    if spec.get("resume_note"):
+        lines.append(f"It was stopped before it finished: {spec['resume_note']}.")
+    for a in spec.get("answers") or []:
+        lines += ["", "It asked this question (its report):", "```", str(a.get("question", "")).strip(), "```",
+                  "The answer:", "```", str(a.get("answer", "")).strip(), "```"]
+    if spec.get("escalation_file") and os.path.isfile(spec["escalation_file"]):
+        lines += ["", "What the earlier attempt left (its report and the end of its output) is in the section "
+                      "\"An earlier attempt did not finish\" above."]
+    lines += ["", "Its work is already committed or still in the working tree. Before anything else run `git status`, "
+                  "`git diff` and `git log -1 --stat` to see what is done, then finish the stage from there. Do not "
+                  "redo finished work."]
+    return "\n".join(lines) + "\n"
 
 
 def status_words(spec):
@@ -247,9 +339,10 @@ def contract_block(report_path, role="worker", planned_ok=False):
                            statuses=", ".join(words[:-1]) + " or " + words[-1])
 
 
-def build_prompt(spec, home, stage_text, tools_note="", escalation_text="", with_answers=False):
+def build_prompt(spec, home, stage_text, tools_note="", escalation_text="", with_answers=False, left_off=""):
     """The whole first prompt of a stage, in the fixed order: preamble, answers mode, skills, context,
-    (escalation note), the stage's own prompt, the completion contract."""
+    (escalation note), (where you left off), the stage's own prompt, the completion contract. `left_off` (from
+    left_off_block) already carries the answers, so they are not repeated."""
     decisions = spec.get("decisions_path") or os.path.join(spec["run_dir"], "artifacts", "decisions.md")
     parts = [PREAMBLE]
     if spec.get("role", "worker") == "worker":
@@ -265,8 +358,10 @@ def build_prompt(spec, home, stage_text, tools_note="", escalation_text="", with
         parts.append(rules)
     if escalation_text:
         parts.append("## An earlier attempt did not finish\n" + escalation_text.rstrip() + "\n")
+    if left_off:
+        parts.append(left_off.rstrip() + "\n")
     parts.append("## Your stage\n" + stage_text.rstrip() + "\n")
-    if with_answers and spec.get("answers"):
+    if with_answers and spec.get("answers") and not left_off:
         qa = "\n\n".join(f"Question: {a['question']}\nAnswer: {a['answer']}" for a in spec["answers"])
         parts.append("## Questions already answered\n" + qa + "\n")
     if tools_note:
@@ -648,16 +743,25 @@ class ClaudeAdapter:
                 esc_text = f.read()
         answered = bool(spec.get("answers"))
         res = None
+        left_off, fresh_why = "", None
         # continue the session: after an answer, or after a stall / usage limit / timeout (`resume_note` says which)
-        if spec.get("resume_session") and (answered or spec.get("resume_note")):
+        continuing = bool(spec.get("resume_session") and (answered or spec.get("resume_note")))
+        if continuing and session_is_cold(spec.get("resume_last_active")):
+            # idle past the prompt cache's life: resuming would re-write the whole transcript to the cache
+            idle = int((time.time() - spec["resume_last_active"]) // 60)
+            fresh_why = f"it has been idle for {idle} minutes, so continuing it would cost more than starting fresh"
+        elif continuing:
             cmd = build_cmd(spec, model, effort, allowed, disallowed, add_dirs, resume=spec["resume_session"],
                             permission_mode=pmode)
             prompt = continue_prompt(spec) if spec.get("resume_note") else resume_prompt(spec)
             res = self.invoke(spec, cmd, prompt, timeout)
             if res["error"] and not res["limit"] and not os.path.exists(staged_report):
                 res = None   # the session could not be resumed: start a fresh one with the question and answer
+                fresh_why = "the earlier session could not be resumed"
         if res is None:
-            prompt = build_prompt(spec, home, stage_text, note, esc_text, with_answers=answered)
+            if fresh_why:
+                left_off = left_off_block(spec, fresh_why)
+            prompt = build_prompt(spec, home, stage_text, note, esc_text, with_answers=answered, left_off=left_off)
             with open(os.path.join(spec["step_dir"], "claude-prompt.md"), "w") as f:
                 f.write(prompt)
             cmd = build_cmd(spec, model, effort, allowed, disallowed, add_dirs, permission_mode=pmode)
@@ -682,6 +786,8 @@ class ClaudeAdapter:
         meta = {"model": res["model"] or model, "cost": res["cost"], "turns": res["turns"], "seconds": secs,
                 "permission_denials": res["denials"], "session_id": res["session_id"], "subtype": res["subtype"],
                 "timed_out": res["timed_out"]}
+        if fresh_why:
+            meta["fresh_instead_of_resume"] = fresh_why
         with open(os.path.join(spec["step_dir"], "meta.json"), "w") as f:
             json.dump(meta, f, indent=2)
         out = {"exit_code": res["exit_code"], "text": res["text"], "cost": res["cost"], "session_id": res["session_id"],

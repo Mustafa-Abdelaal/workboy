@@ -5,7 +5,7 @@ result.json when it ends; the loop (`workboy.py _loop`) polls. Stages hand over 
 
 Run folder: <git common dir>/workboy/runs/<slug>/
     run.json (phase 1 worktree record)   state.json (this engine)   pipeline.toml (copy)   events.log
-    artifacts/{spec,reports,questions,plans}/   artifacts/decisions.md   steps/<stage>-<visit>/{spec.json,prompt.md,log,result.json}
+    artifacts/{spec,reports,questions,plans}/   artifacts/decisions.md   artifacts/open-questions.md   steps/<stage>-<visit>/{spec.json,prompt.md,log,result.json}
     inbox/ (commands for the loop: stop, approve, answer)   loop.lock (held by the live loop)
 
 A stage with `split = true` may be split by its lead into packages (see "split stages" below): each package step has its
@@ -1292,6 +1292,7 @@ def launch(st):
                     break
         spec.update({"tools": stage.get("tools") or claude_adapter.default_tools(sid), "role": "worker",
                      "resume_session": resume, "resume_note": cont["why"] if cont and cont.get("session") else None,
+                     "resume_last_active": session_last_active(st, sdir, resume) if resume else None,
                      "escalation_file": handoff if esc_model or (cont and os.path.isfile(handoff)) else None})
         outputs = [] if pkg else stage["outputs"]   # a package is a piece: the stage's outputs are checked at its end
         spec.update({"prompt_file": pf, "context": ctx, "category": stage_category(st, stage),
@@ -1335,9 +1336,28 @@ def launch(st):
     if prog:
         prog["at"] = t   # time between attempts (parked, paused, waiting) is not time spent without progress
     what = {None: "", INTEGRATE: " (lead check)"}.get(part, f" package {part}")
+    cold = bool(spec.get("resume_session") and (spec.get("resume_note") or spec["answers"])
+                and claude_adapter.session_is_cold(spec.get("resume_last_active")))
     event(st, f"started {sid} visit {visit}{what}" + (f" attempt {attempt + 1}" if attempt else "")
           + (f" on {spec['model']}" if pkg else "")
-          + (f", continuing session {spec['resume_session']}" if spec.get("resume_note") else ""))
+          + (f", continuing session {spec['resume_session']}" if spec.get("resume_note") and not cold else "")
+          + (f", fresh session instead of the idle session {spec['resume_session']} (idle over "
+             f"{claude_adapter.COLD_RESUME_S // 60} minutes)" if cold else ""))
+
+
+def session_last_active(st, sdir, session):
+    """When the Claude session `session` of this step last did anything (epoch), or None when unknown: the earlier of
+    the step log's last write and the end of the newest attempt that used the session (the log is shared by the
+    visit's attempts, so a later attempt without that session must not make it look recent)."""
+    times = []
+    try:
+        times.append(os.path.getmtime(os.path.join(sdir, "log")))
+    except OSError:
+        pass
+    end = next((h.get("end") for h in reversed(st["history"]) if h.get("session_id") == session), None)
+    if isinstance(end, (int, float)):
+        times.append(float(end))
+    return min(times) if times else None
 
 
 def stage_category(st, stage):
@@ -1711,6 +1731,8 @@ def on_result(st, step, res):
         accept_plan(st, stage, step, res, after)
         return
     history_entry(st, step, verdict, res, after)
+    if parsed and parsed[0] == "DONE" and verdict != "INCOMPLETE":
+        collect_open_questions(st, sid, visit, part, parsed[2])
     if not is_package(part) and stage.get("evidence_for") and verdict in ("PASS", "FINDINGS"):
         record_evidence(st, stage, verdict)
     if verdict in ("INCOMPLETE", "BLOCKED") and escalate(st, stage, step, f"{verdict}", res.get("text") or ""):
@@ -1757,6 +1779,53 @@ def pause_for_limit(st, reset, who):
     st["pause_account"] = usagelimit.account_id()
     event(st, f"usage limit hit by {who} ({n} in a row); paused until {stamp(until)}. "
               + usagelimit.waiting_words(until, retry_command(st)))
+
+
+OPEN_QUESTIONS_FILE = "open-questions.md"
+OPEN_QUESTIONS_INTRO = ("# Open questions\n\nQuestions the agents did not stop for: each one picked an option and "
+                        "carried on. Check the pick; to change one, tell the next run or fix the named files.\n")
+
+
+def open_questions_path(st):
+    return os.path.join(rdir(st["common"], st["slug"]), "artifacts", OPEN_QUESTIONS_FILE)
+
+
+def collect_open_questions(st, sid, visit, part, body):
+    """A DONE report's `## Open questions` section goes to artifacts/open-questions.md under a heading for the step
+    (replacing that step's earlier section, so a rerun never doubles it) and its count to the state. Never pauses the
+    run. Returns the count."""
+    text, n = claude_adapter.open_questions_of(body)
+    key = step_key(sid, visit, part)
+    counts = st.setdefault("open_questions", {})
+    if not n and key not in counts:
+        return 0
+    path = open_questions_path(st)
+    head = f"## {sid} visit {visit}" + {None: "", INTEGRATE: " (lead check)"}.get(part, f" package {part}")
+    sections, cur = [], None
+    if os.path.isfile(path):
+        with open(path) as f:
+            for line in f.read().split("\n"):
+                if line.startswith("## "):
+                    cur = [line]
+                    sections.append(cur)
+                elif cur is not None:
+                    cur.append(line)
+    sections = [s for s in sections if s[0].strip() != head]
+    if n:
+        sections.append([head, "", text, ""])
+        counts[key] = n
+    else:
+        counts.pop(key, None)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(OPEN_QUESTIONS_INTRO + "".join("\n" + "\n".join(s).rstrip() + "\n" for s in sections))
+    if n:
+        event(st, f"{n} open question(s) from {part_label(sid, visit, part)}: {path}")
+    return n
+
+
+def open_question_count(st):
+    return sum((st.get("open_questions") or {}).values())
 
 
 def ask(st, stage, visit, part, body):
@@ -2047,7 +2116,9 @@ def summary(st, alive=None):
             "manager_spend_usd": round(sum(h.get("cost") or 0.0 for h in st["history"] if h["stage"] == "manager"), 4),
             "stages": stages, "running": running, "split": split_progress(st),
             "waiting_for": st.get("waiting_for"), "park_reason": st.get("park_reason"), "park_kind": st.get("park_kind"),
-            "pause_until": st.get("pause_until"), "loop_alive": alive}
+            "pause_until": st.get("pause_until"), "loop_alive": alive,
+            "open_questions": open_question_count(st),
+            "open_questions_file": open_questions_path(st) if open_question_count(st) else None}
 
 
 def render(st, alive=None):
@@ -2076,6 +2147,9 @@ def render(st, alive=None):
         out.append(usagelimit.waiting_words(s["pause_until"], retry_command(st)))
     if alive is False and s["status"] in ("running", "paused"):
         out.append(f"the run's background process stopped unexpectedly; start it again with: {retry_command(st)}")
+    if s["open_questions"]:
+        out.append(f"open questions: {s['open_questions']} (the agents picked an option and carried on; check the "
+                   f"picks in {s['open_questions_file']})")
     if s["status"] == "waiting" and s["waiting_for"]:
         out.append(f"waiting for: {s['waiting_for']['text']}")
     if s["status"] == "parked":
@@ -2136,10 +2210,14 @@ def build_report(st):
         outcome = f"PAUSED by a usage limit until {stamp(st['pause_until'])}" if st.get("pause_until") else "PAUSED"
     else:
         outcome = status.upper()
-    lines = [f"# Run report: {slug}", "", f"Outcome: {outcome}", "",
-             f"Pipeline: {st['pipeline']['name']}   answers mode: {st['answers_mode']}   written: {stamp()}", "",
-             "## Stages", "",
-             "| stage | visits | last verdict | model | time | cost |", "|---|---|---|---|---|---|"]
+    n_open = open_question_count(st)
+    lines = [f"# Run report: {slug}", "", f"Outcome: {outcome}", ""]
+    if n_open:
+        lines += [f"Open questions: {n_open}, settled by the agents themselves; check their picks in \"Open questions\" "
+                  f"below.", ""]
+    lines += [f"Pipeline: {st['pipeline']['name']}   answers mode: {st['answers_mode']}   written: {stamp()}", "",
+              "## Stages", "",
+              "| stage | visits | last verdict | model | time | cost |", "|---|---|---|---|---|---|"]
     ids = [s_["id"] for s_ in st["pipeline"]["stages"]]
     if any(h["stage"] == "manager" for h in st["history"]):
         ids.append("manager")
@@ -2162,7 +2240,18 @@ def build_report(st):
     lines += [mark_manager_entries(dtext) if dtext else "(no decisions were recorded)", ""]
     lines += ["## Open questions", ""]
     qs = open_questions(st)
-    lines += [f"### {n}\n{t}\n" for n, t in qs] if qs else ["(none)", ""]
+    if qs:
+        lines += ["Waiting for your answer:", ""] + [f"### {n}\n{t}\n" for n, t in qs]
+    op = open_questions_path(st)
+    if n_open and os.path.isfile(op):
+        with open(op) as f:
+            body = f.read()
+        body = body[body.find("\n## ") + 1:] if "\n## " in body else body   # the step sections, without the intro
+        body = "\n".join("#" + line if re.match(r"^#{2,5}\s", line) else line for line in body.split("\n")).strip()
+        lines += [f"{n_open} open question(s) the agents settled themselves and carried on past (kept in {op}). "
+                  f"Check each pick:", "", body, ""]
+    if not qs and not n_open:
+        lines += ["(none)", ""]
     branch = rec.get("branch", "?")
     pushed = any(stage_kind(st, h["stage"]) == "publish" for h in st["history"] if h["verdict"] == "PASS")
     if pushed:

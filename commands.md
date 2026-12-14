@@ -50,7 +50,7 @@ A pipeline is the list of stages a run goes through (write, check, review, publi
 - **`run start <slug> --spec <file> [<file> ...] [options]`** starts a run from one or more spec files (the description of the work).
   - `--spec <file> [<file> ...]`: the spec files. Required.
   - `--pipeline <file>`: the pipeline file to use. Default: the one in the repo's settings.
-  - `--answers owner|judgement|manager`: who answers when the run has a question. Default `owner`.
+  - `--answers owner|judgement|manager`: who answers when the run has a question. Default `owner`. In `owner` mode an agent does not stop to ask: it picks its recommended option, carries on, and lists the question under `## Open questions` in its report; the run collects those in `artifacts/open-questions.md`. It stops with a question only when it cannot build anything sensible without the answer.
   - `--no-push`: do everything but do not push, and keep the worktree.
   - `--no-evidence`: record no model cost data. Use it for trial runs.
   - `--set STAGE.KEY=VALUE` (repeatable): change one stage setting for this run only. Keys: `category`, `model`, `budget_usd`, `max_visits`, `timeout_s`, `escalate`, `tools`, `split`.
@@ -61,7 +61,7 @@ A pipeline is the list of stages a run goes through (write, check, review, publi
   - `--profile <name>`: which profile to use for this run (`pms` for the pharmacy system).
   - `--repo <path>`: the repo's main checkout.
   - Example (all options): `workboy run start eta-stmt --spec ~/specs/eta-statement.md ~/specs/eta-notes.md --pipeline ~/Projects/workboy/pipelines/pms-feature.toml --answers judgement --no-push --no-evidence --set implement.budget_usd=5 --var year=2026 --env APP_DEBUG=false --base origin/main --branch feature/eta-statement --profile pms --repo ~/Projects/pharmacy-management-system`
-- **`run status [<slug>] [--json] [--repo <path>]`** shows one run's stage, cost and how long its log has been quiet. Without a slug it lists every run. `--json` prints the same as JSON.
+- **`run status [<slug>] [--json] [--repo <path>]`** shows one run's stage, cost, how long its log has been quiet and how many open questions the agents settled themselves (with the file that lists them). Without a slug it lists every run. `--json` prints the same as JSON.
   - Example (all options): `workboy run status eta-stmt --json --repo ~/Projects/pharmacy-management-system`
 - **`run list [--repo <path>]`** lists the runs.
   - Example: `workboy run list --repo ~/Projects/pharmacy-management-system`
@@ -79,7 +79,7 @@ A pipeline is the list of stages a run goes through (write, check, review, publi
 - **`run answer <slug> <text> [--repo <path>]`** answers the question the run is waiting on. Start the text with `@` to read the answer from a file.
   - Example (text): `workboy run answer eta-stmt "Use the statement date, not the posting date." --repo ~/Projects/pharmacy-management-system`
   - Example (file): `workboy run answer eta-stmt @~/answers/eta-answer.md --repo ~/Projects/pharmacy-management-system`
-- **`run report <slug> [--repo <path>]`** writes and prints the run's `REPORT.md`.
+- **`run report <slug> [--repo <path>]`** writes and prints the run's `REPORT.md`, including the number of open questions near the top and each one, with the option the agent picked, under "Open questions".
   - Example: `workboy run report eta-stmt --repo ~/Projects/pharmacy-management-system`
 - **`run reap [--dry-run] [--repo <path>]`** stops the containers of runs that nothing drives any more (left running after a hard kill). It looks only at compose projects workboy recorded for a run, and skips any run that is still running and any worktree made by hand. It runs only when you type it.
   - `--dry-run`: list what it would stop; stop nothing.

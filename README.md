@@ -119,12 +119,13 @@ A **pipeline** is a TOML file listing a run's stages in order (`pipelines/`). Tw
 **`pms-feature.toml`: a whole feature with an approved feature doc and test ledger.** The **test ledger** is the list of behaviours, one ID per test, that the feature doc's tests must cover. Start it by hand with `run start --spec <feature doc> <ledger>`; it reads the suite folder and group from the ledger's header. Stages in order:
 
 1. `harvest`: asks, once and up front, what the builder would otherwise ask.
-2. `write-tests`: writes the failing test suite, one test per ledger ID.
-3. `implement`: builds until the suite passes.
-4. `checks`: Pint, the feature's suite, PHPStan on the changed files (no model). On failure `fix-checks` fixes and the checks run again.
-5. `review-sweep` and `review-map`: a cheap model lists rule candidates and maps the change.
-6. `review`: the review on the real diff. Findings go to `fix-review`, then `checks-2` (with `fix-checks-2`), then review again; two fix rounds at most.
-7. `publish`: pushes the branch.
+2. `ledger-check`: a cheap read-only check of every ledger row against the code; rows the code forbids on purpose are marked UNREACHABLE and are not written as tests.
+3. `write-tests`: writes the failing test suite, one test per ledger ID, and runs each new file once so its setup does not crash.
+4. `implement`: builds until the suite passes; it fixes tests that crash in their own setup.
+5. `checks`: Pint, the feature's suite, PHPStan on the changed files (no model). On failure `fix-checks` fixes and the checks run again.
+6. `review-sweep` and `review-map`: a cheap model lists rule candidates and maps the change.
+7. `review`: the review on the real diff. Findings go to `fix-review`, then `checks-2` (with `fix-checks-2`), then review again; two fix rounds at most.
+8. `publish`: pushes the branch.
 
 **`pms-ticket.toml`: one ticket written by `/plan`, no feature doc or ledger.** This is the pipeline `workboy queue` uses for PMS (set in `data/repos/pharmacy-management-system.toml`). The ticket is the whole spec, and its "Done when" lines are what the review judges. Stages in order:
 
@@ -175,7 +176,7 @@ A **run** builds one piece of work: it makes a worktree, then walks the pipeline
 
 - `--spec <file> ...` (required): the spec files the agents work from, copied into the run.
 - `--pipeline <file>`: the pipeline. Default: `pipeline` in the repo's settings file; without either, it stops.
-- `--answers owner|judgement|manager`: who answers an agent's question. `owner` (default) waits for you; `judgement` tells the agent once to decide itself and note it in `decisions.md`; `manager` asks an Opus manager agent, which falls back to you (or to judgement) when it has no basis.
+- `--answers owner|judgement|manager`: who answers an agent's question. `owner` (default): an agent picks its recommended option, carries on and lists the question in `artifacts/open-questions.md` (counted in `run status` and shown in the run report); it stops and waits for you only when it cannot build anything sensible without the answer. `judgement` tells the agent once to decide itself and note it in `decisions.md`; `manager` asks an Opus manager agent, which falls back to you (or to judgement) when it has no basis. After an answer, a stall or a usage limit, a Claude session idle for more than 50 minutes is not continued (its prompt cache has expired, so continuing re-pays the whole conversation): a fresh session starts with a short "where you left off" note instead.
 - `--no-push`: drop the publish stage; nothing is pushed and the worktree stays.
 - `--no-evidence`: record no model evidence for this run (for trial runs).
 - `--set STAGE.KEY=VALUE` (repeatable): override a stage setting for this run: `category`, `model`, `budget_usd`, `max_visits`, `timeout_s`, `escalate`, `tools` or `split`.

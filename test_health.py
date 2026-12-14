@@ -227,6 +227,28 @@ class Timeouts(HealthCase):
         self.assertNotIn("--resume", cmd)
         self.assertNotIn("--resume", self.run_adapter(resume_session="S0")[0][0])   # a session alone is not continued
 
+    def test_a_session_idle_past_fifty_minutes_is_not_resumed(self):
+        old = time.time() - ca.COLD_RESUME_S - 60
+        ans = [{"question": "Which fee?", "answer": "the flat one"}]
+        cmd, prompt, _ = self.run_adapter(resume_session="S0", answers=ans, resume_last_active=old)[0]
+        self.assertNotIn("--resume", cmd)
+        self.assertIn("## Where you left off", prompt)
+        self.assertIn("Which fee?", prompt)
+        self.assertIn("the flat one", prompt)
+        self.assertIn("`git status`", prompt)
+        self.assertIn("do it", prompt)                                     # the stage's own prompt, as on a first start
+        self.assertNotIn("## Questions already answered", prompt)         # the answer is not given twice
+        cmd, prompt, _ = self.run_adapter(resume_session="S0", resume_note="it stalled", resume_last_active=old)[0]
+        self.assertNotIn("--resume", cmd)
+        self.assertIn("It was stopped before it finished: it stalled.", prompt)
+
+    def test_a_recent_session_is_still_resumed(self):
+        recent = time.time() - ca.COLD_RESUME_S + 120
+        cmd, prompt, _ = self.run_adapter(resume_session="S0", answers=[{"question": "Q", "answer": "A"}],
+                                          resume_last_active=recent)[0]
+        self.assertEqual(cmd[cmd.index("--resume") + 1], "S0")
+        self.assertIn("Your question was answered", prompt)
+
     def test_explicit_timeout_parks_and_resume_continues_the_session(self):
         p = self.pipeline(self.agent("a", timeout=1))
         self.script({"a": [[{"stream": stream("sess-t"), "sleep": 30}, {}]]})

@@ -10,7 +10,7 @@
 # Money, auth, migration or sync work: move the building stages to Opus for that run with
 #   --set implement.category=money-logic --set fix-checks.model=opus --set fix-review.model=opus
 #
-# Flow: harvest -> write-tests -> implement -> checks (<-> fix-checks) -> review-sweep -> review-map -> review
+# Flow: harvest -> ledger-check -> write-tests -> implement -> checks (<-> fix-checks) -> review-sweep -> review-map -> review
 #       review FINDINGS -> fix-review -> checks-2 (<-> fix-checks-2) -> review again (at most 2 fix rounds) -> publish
 
 name = "pms-feature"
@@ -33,7 +33,18 @@ prompt = "prompts/pms/harvest.md"
 context = ["{feature_doc}", "{ledger}", "docs/rules/index.md"]
 budget_usd = 3
 
-# 2. The failing spec suite: one ledger ID, one test method.
+# 2. Can each ledger row happen at all? Rows the code forbids on purpose are not written as tests.
+[[stage]]
+id = "ledger-check"
+kind = "agent"
+adapter = "claude"
+model = "sonnet"
+tools = "readonly"
+prompt = "prompts/pms/ledger-check.md"
+context = ["{feature_doc}", "{ledger}", "{latest:harvest}", "docs/rules/index.md"]
+budget_usd = 3
+
+# 3. The failing spec suite: one ledger ID, one test method.
 [[stage]]
 id = "write-tests"
 kind = "agent"
@@ -43,11 +54,11 @@ escalate = "opus"
 split = true              # the lead may split a big stage into packages of fresh agents (README: Split stages)
 prompt = "prompts/pms/write-tests.md"
 skills = ["spec-tests", "test-writing"]
-context = ["{feature_doc}", "{ledger}", "{latest:harvest}", "docs/rules/tests.md", "docs/rules/general.md"]
+context = ["{feature_doc}", "{ledger}", "{latest:harvest}", "{latest:ledger-check}", "docs/rules/tests.md", "docs/rules/general.md"]
 outputs = ["{suite_dir}"]
 budget_usd = 8
 
-# 3. Build until the suite passes.
+# 4. Build until the suite passes.
 [[stage]]
 id = "implement"
 kind = "agent"
@@ -60,7 +71,7 @@ skills = ["feature-development"]
 context = ["{feature_doc}", "{ledger}", "{latest:harvest}", "{latest:write-tests}", "docs/rules/index.md", "docs/rules/general.md"]
 budget_usd = 20
 
-# 4. Pint, the feature's suite, PHPStan on the changed files. No model.
+# 5. Pint, the feature's suite, PHPStan on the changed files. No model.
 [[stage]]
 id = "checks"
 kind = "shell"
@@ -84,7 +95,7 @@ budget_usd = 8
 max_visits = 3
 on = { DONE = "checks" }
 
-# 5. Review preparation by a cheap model, then the Opus review on the real diff.
+# 6. Review preparation by a cheap model, then the Opus review on the real diff.
 [[stage]]
 id = "review-sweep"
 kind = "agent"
@@ -119,7 +130,7 @@ budget_usd = 12
 max_visits = 3
 on = { PASS = "publish", FINDINGS = "fix-review" }
 
-# 6. Fix the findings, check again, review again. Two fix rounds at most, then the run parks.
+# 7. Fix the findings, check again, review again. Two fix rounds at most, then the run parks.
 [[stage]]
 id = "fix-review"
 kind = "agent"
@@ -156,7 +167,7 @@ budget_usd = 8
 max_visits = 3
 on = { DONE = "checks-2" }
 
-# 7. Push the branch and remove the worktree. Skipped with --no-push.
+# 8. Push the branch and remove the worktree. Skipped with --no-push.
 [[stage]]
 id = "publish"
 kind = "publish"
