@@ -334,8 +334,34 @@ def run(cmd, check=True, cwd=None, env=None, capture=True, input=None):
                        stderr=subprocess.PIPE if capture else None)
     activity.log_cmd(None, cmd, cwd, p.returncode, time.time() - t0, out=p.stdout or "", err=p.stderr or "")
     if check and p.returncode != 0:
-        raise WorkboyError(f"command failed ({p.returncode}): {' '.join(shlex.quote(c) for c in cmd[:6])}\n{(p.stderr or '').strip()[-800:]}")
+        raise WorkboyError(failure_text(cmd, p.returncode, p.stdout, p.stderr))
     return p
+
+
+# a line of a failed command's output that says why it failed (PHP prints its errors to stdout, docker to stderr)
+ERROR_LINE = re.compile(r"(?i)\b(error|\w*exception|fatal|not found|failed|denied|refused|sqlstate\S*|no such|"
+                        r"cannot|could not|unable to)\b|^FAIL")
+
+
+def failure_text(cmd, rc, out, err, tail_lines=15, limit=1500):
+    """The message of a failed command, the reason first so a cut-off message or console still shows it: the first
+    lines of its output that look like an error, then the whole command (long arguments shortened), then the last
+    lines it printed on stderr and stdout."""
+    lines = [l.rstrip() for l in "\n".join(x for x in (err or "", out or "") if x).splitlines() if l.strip()]
+    hits = []
+    for l in lines:
+        s = l.strip()[:300]
+        if ERROR_LINE.search(s) and s not in hits:
+            hits.append(s)
+            if len(hits) == 3:
+                break
+    reason = " | ".join(hits) or (lines[-1].strip()[:300] if lines else "it printed nothing")
+    shown = " ".join(shlex.quote(c if len(c) <= 120 else c[:100] + "...") for c in map(str, cmd))
+    tail = "\n".join("    " + l for l in lines[-tail_lines:])
+    if len(tail) > limit:
+        tail = "    ..." + tail[-limit:]
+    return (f"command failed ({rc}): {reason}\n  the command: {shown}"
+            + (f"\n  its last output lines (stderr, then stdout):\n{tail}" if tail else ""))
 
 
 def git(repo, *args, check=True):

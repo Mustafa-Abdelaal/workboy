@@ -1554,9 +1554,27 @@ def environment(profile, rec):
                           + "\n  - ".join(problems))
     ok, text = profile.check(fm, rec)
     if not ok:
-        raise ReviewError(f"the worktree's database check failed; stopping:\n{text}")
+        saved = save_check_output(rec, text)
+        raise ReviewError(f"the worktree's database check failed; stopping:\n{text[:3000]}"
+                          + (f"\n(the whole check output is kept in {saved})" if saved else ""))
     return {"status": "ready", "container": rec.get("container"), "compose_file": rec.get("compose_file"),
             "databases": rec.get("databases"), "test_database": rec["databases"]["test"], "check": text[-1500:]}
+
+
+def save_check_output(rec, text):
+    """Keep a failed database check's whole output in the run folder (next to its compose file), where a cut-off
+    console line or the short park reason can not lose it. Returns the path, or None when it could not be written."""
+    folder = os.path.dirname(rec.get("compose_file") or "")
+    if not folder:
+        return None
+    path = os.path.join(folder, "database-check.txt")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(f"{now_iso()}: the worktree's database check failed\n\n{text}\n")
+    except OSError:
+        return None
+    return path
 
 
 def refresh_graph(wt, main_dir):
@@ -1945,6 +1963,8 @@ def continue_from_merge(setup, profile, on_conflict, reset_to=None):
     say(f"merge: {result}")
 
     set_phase(setup, "environment")
+    import heal   # the merged code may need another PHP or other packages than the feature branch it was set up from
+    heal.after_merge(profile, rec)
     setup["environment"] = environment(profile, rec)
     say(f"environment: {setup['environment']['status']}")
 

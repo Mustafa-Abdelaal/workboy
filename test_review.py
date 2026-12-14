@@ -302,6 +302,24 @@ class Setup(ReviewRepo):
             st = json.load(f)
         self.assertEqual((st["kind"], st["state"], st["resume_command"], st["worktree"]), ("review", "done", None, wt))
 
+    def test_the_environment_is_repaired_right_after_the_merge_on_a_first_start(self):
+        # the worktree was set up from the feature branch; the merged code may need another PHP or other packages
+        import heal
+        self.advance_main()
+        order = []
+        real_env = review.environment
+
+        def env(profile, rec):
+            order.append("database check")
+            return real_env(profile, rec)
+        with mock.patch.object(heal, "after_merge",
+                               side_effect=lambda p, rec: order.append(
+                                   ("repair", os.path.isfile(os.path.join(rec["path"], "other.txt"))))), \
+                mock.patch.object(review, "environment", side_effect=env):
+            rc, out = self.start()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(order, [("repair", True), "database check"])   # after the merge brought other.txt in
+
     def test_up_to_date_branch_merges_nothing(self):
         rc, out = self.start()
         self.assertEqual(rc, 0, out)
@@ -939,6 +957,24 @@ class ContainerHealing(unittest.TestCase):
             out = review.environment(profile, rec)
         self.assertEqual(order, ["heal", "safety"])
         self.assertEqual(out["status"], "ready")
+
+    def test_a_failed_database_check_says_why_and_keeps_the_whole_output(self):
+        profile = mock.Mock(PROTECTED_DATABASES=(), DB_PREFIX="rx_run_")
+        why = ('command failed (1): Error | Class "Acme\\Mail\\MailServiceProvider" not found\n'
+               "  the command: docker compose -p rx-run-rv-1 -f /x/compose.yml exec -T laravel.test php artisan tinker")
+        profile.check.return_value = (False, why + "\n" + "more output\n" * 400)
+        rec = dict(self.rec, repo=self.tmp, git_common_dir=self.tmp, path=self.tmp)
+        with mock.patch.object(review.fm, "heal_environment", return_value=[]), \
+                mock.patch.object(review, "env_safety_problems", return_value=[]):
+            with self.assertRaises(review.ReviewError) as cm:
+                review.environment(profile, rec)
+        msg = str(cm.exception)
+        self.assertIn('Class "Acme\\Mail\\MailServiceProvider" not found', msg.splitlines()[1])
+        self.assertIn('not found', msg[:500])   # what a parked review keeps as its reason
+        saved = os.path.join(self.tmp, "database-check.txt")
+        self.assertIn(saved, msg)
+        with open(saved) as f:
+            self.assertEqual(f.read().count("more output"), 400)
 
     def test_unsafe_database_still_stops_after_healing(self):
         profile = mock.Mock(PROTECTED_DATABASES=(), DB_PREFIX="rx_run_")

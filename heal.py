@@ -547,6 +547,80 @@ def stale_vendor(wt):
     return out
 
 
+# Laravel's lists of package service providers, written from vendor/ the first time the app starts. They are not
+# written again when vendor/ changes under them, so a replaced vendor/ leaves them naming packages that are gone
+# ('Class "...ServiceProvider" not found' on every artisan command). Laravel writes them again when they are missing.
+BOOT_CACHE_FILES = ("packages.php", "services.php")
+
+
+def _php_strings(pattern, text):
+    """The single-quoted PHP strings (var_export form) that `pattern`'s first group matches, unescaped."""
+    return [re.sub(r"\\(.)", r"\1", m) for m in re.findall(pattern, text, re.M)]
+
+
+def _autoload_prefixes(doc):
+    auto = [doc.get(k) for k in ("autoload", "autoload-dev") if isinstance(doc.get(k), dict)]
+    return [p for a in auto for kind in ("psr-4", "psr-0") if isinstance(a.get(kind), dict) for p in a[kind]]
+
+
+def stale_boot_cache(wt):
+    """Why the worktree's bootstrap/cache/packages.php or services.php no longer fit its vendor/ ("" when they fit, or
+    when vendor/ or composer.json can not be read to tell): packages.php names a package vendor/ does not have, or
+    services.php names a provider whose namespace no installed package (and not the app itself) loads."""
+    cache = os.path.join(wt, "bootstrap", "cache")
+    inst, _ = read_json(os.path.join(wt, "vendor", "composer", "installed.json"))
+    if inst is None or not isinstance(inst.get("packages"), list):
+        return ""
+    pkgs = [p for p in inst["packages"] if isinstance(p, dict)]
+    names = {p.get("name") for p in pkgs}
+    packages = _read_text(os.path.join(cache, "packages.php"))
+    for name in _php_strings(r"^  '((?:[^'\\]|\\.)*)'\s*=>", packages):   # the top-level keys: package names
+        if name not in names:
+            return f"bootstrap/cache/packages.php names the package {name}, which is not in vendor/"
+    app, _ = read_json(os.path.join(wt, "composer.json"))
+    services = _read_text(os.path.join(cache, "services.php"))
+    m = re.search(r"^  'providers'\s*=>(.*?)(?=^  '|\Z)", services, re.M | re.S)
+    if app is None or not m:
+        return ""
+    prefixes = _autoload_prefixes(app) + [x for p in pkgs for x in _autoload_prefixes(p)]
+    for cls in _php_strings(r"^\s+\d+\s*=>\s*'((?:[^'\\]|\\.)*)'", m.group(1)):
+        if not any(cls.startswith(p) for p in prefixes):
+            return f"bootstrap/cache/services.php names the provider {cls}, whose package is not in vendor/"
+    return ""
+
+
+def _read_text(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def clear_boot_cache(wt, why, rep):
+    """Set bootstrap/cache/packages.php and services.php aside (as .bak copies), so Laravel writes them again from the
+    vendor/ the worktree has now. Only inside the run's own worktree."""
+    cache = os.path.join(wt, "bootstrap", "cache")
+    found = [n for n in BOOT_CACHE_FILES if os.path.isfile(os.path.join(cache, n))]
+    if not found:
+        return
+    names = " and ".join(f"bootstrap/cache/{n}" for n in found)
+    if os.path.dirname(os.path.dirname(os.path.realpath(cache))) != os.path.realpath(wt):
+        rep.problem(f"{why}, but {cache} is not inside the worktree {wt}; not touching it. Delete {names} by hand")
+        return
+    if rep.dry:
+        rep.fix(f"{why}; would set aside {names} (Laravel writes them again from vendor/)")
+        return
+    for n in found:
+        try:
+            backup(os.path.join(cache, n), move=True)
+        except OSError as e:
+            rep.problem(f"{why}, but bootstrap/cache/{n} could not be set aside ({e.strerror}); delete it by hand")
+            return
+    rep.fix(f"{why}; set aside {names}, the package provider lists written from the old vendor/ (kept as .bak "
+            "copies; Laravel writes them again from the current vendor/ on its next start)")
+
+
 def complete_run(profile, common, rec, rep, readd_worktree=True):
     """Finish a PMS run step by step, skipping what is done: worktree, Docker and MySQL, databases (created, never
     dropped), .env files, compose file, vendor/, container, bin wrappers, tenant test patch. Saves the record."""
@@ -586,6 +660,7 @@ def complete_run(profile, common, rec, rep, readd_worktree=True):
     if not fix_php(profile, common, rec, rep):
         return
     need_composer = False
+    vendor_changed = False
     lock = os.path.join(wt, "composer.lock")
     vendor = os.path.join(wt, "vendor")
     if os.path.isfile(lock):
@@ -597,6 +672,7 @@ def complete_run(profile, common, rec, rep, readd_worktree=True):
             why = (f"vendor/ was out of date ({name} {have} installed, composer.lock wants {want}"
                    + (f"; {len(stale) - 1} more packages differ" if len(stale) > 1 else "") + ")")
         if not has_vendor or stale:
+            vendor_changed = True
             donor = fm.find_vendor_donor(rec["repo"], lock, wt)
             if rep.dry:
                 rep.fix(("would replace the out-of-date vendor/ " if stale else "would copy vendor/ ")
@@ -614,6 +690,10 @@ def complete_run(profile, common, rec, rep, readd_worktree=True):
                             else f"{why}; copied it from {donor} (same composer.lock)")
                 else:
                     need_composer = why
+    # before composer install: its package:discover step boots the app, which a stale provider list crashes
+    cache_why = "vendor/ was replaced" if vendor_changed else stale_boot_cache(wt)
+    if cache_why:
+        clear_boot_cache(wt, cache_why, rep)
     if rep.dry:
         if fm.container_state(rec) != "running":
             rep.fix(f"would start the container {rec['container']}")
@@ -789,6 +869,23 @@ def review_before(key, ai=False, repo=None, common=None, slug=None, dry=False):
             rv.fail(setup, e)
         raise
     finish(rep, ai, "review", key, common, slug, setup)
+    return rep
+
+
+def after_merge(profile, rec):
+    """The same environment repair as `review_before`, run by a review right after it merged the target branch and
+    before its database check, on a first `review start` too: the worktree, container and vendor/ were made from the
+    feature branch, and the merged code may need another PHP version, other packages and so new provider lists.
+    PMS runs only. Returns the Report; raises ReviewError when something could not be repaired, so the review stops
+    with the reason instead of at a database check that can not say it."""
+    import review as rv
+    rep = Report()
+    if not rec or not is_pms(profile):
+        return rep
+    complete_run(profile, rec["git_common_dir"], rec, rep, readd_worktree=False)
+    if rep.problems:
+        raise rv.ReviewError("the review's environment does not fit the merged code and could not be repaired:\n  - "
+                             + "\n  - ".join(rep.problems))
     return rep
 
 

@@ -786,6 +786,223 @@ class SetupFiles(unittest.TestCase):
         self.assertIsNone(rv.record_feature(record, "feature/wallet"))
 
 
+PSR4 = lambda *prefixes: {"psr-4": {p: "src/" for p in prefixes}}  # noqa: E731
+OLD_PACKAGE = "alex-pavliukov/email-smtp-validation"
+# bootstrap/cache/packages.php and services.php as Laravel writes them (var_export), from a vendor/ that had OLD_PACKAGE
+PACKAGES_PHP = r"""<?php return array (
+  'alex-pavliukov/email-smtp-validation' =>
+  array (
+    'providers' =>
+    array (
+      0 => 'AlexPavliukov\\EmailSmtpValidation\\Providers\\EmailSmtpValidationServiceProvider',
+    ),
+  ),
+  'laravel/sail' =>
+  array (
+    'providers' =>
+    array (
+      0 => 'Laravel\\Sail\\SailServiceProvider',
+    ),
+  ),
+);"""
+SERVICES_PHP = r"""<?php return array (
+  'providers' =>
+  array (
+    0 => 'Illuminate\\Auth\\AuthServiceProvider',
+    1 => 'AlexPavliukov\\EmailSmtpValidation\\Providers\\EmailSmtpValidationServiceProvider',
+    2 => 'Laravel\\Sail\\SailServiceProvider',
+    3 => 'App\\Providers\\AppServiceProvider',
+  ),
+  'eager' =>
+  array (
+    0 => 'Illuminate\\Auth\\AuthServiceProvider',
+  ),
+  'deferred' =>
+  array (
+  ),
+);"""
+TENANT_HELPER = """<?php
+
+trait PreparesTestTenantDatabase
+{
+    protected function testTenantDatabaseName(): string
+    {
+        return 'rx-test-database';
+    }
+}
+"""
+
+
+def lay_vendor(wt, laravel, extra=()):
+    """vendor/ as installed: laravel/framework at `laravel`, laravel/sail, and the packages in `extra`."""
+    pkgs = [{"name": "laravel/framework", "version": laravel, "autoload": PSR4("Illuminate\\")},
+            {"name": "laravel/sail", "version": "v1.0.0", "autoload": PSR4("Laravel\\Sail\\")}]
+    pkgs += [{"name": n, "version": "v1.0.0", "autoload": PSR4("AlexPavliukov\\EmailSmtpValidation\\")} for n in extra]
+    write(os.path.join(wt, "vendor", "autoload.php"), "<?php\n")
+    write(os.path.join(wt, "vendor", "composer", "installed.json"), json.dumps({"packages": pkgs}))
+
+
+def lay_boot_cache(wt, packages=PACKAGES_PHP, services=SERVICES_PHP):
+    write(os.path.join(wt, "bootstrap", "cache", "packages.php"), packages)
+    write(os.path.join(wt, "bootstrap", "cache", "services.php"), services)
+
+
+def cache_files(wt):
+    return [n for n in ("packages.php", "services.php") if os.path.isfile(os.path.join(wt, "bootstrap", "cache", n))]
+
+
+class BootCache(Repo):
+    """bootstrap/cache/packages.php and services.php (Laravel's provider lists, written from vendor/) that name packages
+    vendor/ no longer has are set aside, also when vendor/ was ALREADY replaced by an earlier heal."""
+
+    def lay(self, rec, installed_extra=()):
+        wt = rec["path"]
+        write(os.path.join(wt, "composer.json"), json.dumps({"autoload": PSR4("App\\")}))
+        write(os.path.join(wt, "composer.lock"), json.dumps(
+            {"packages": [{"name": "laravel/framework", "version": "v13.46.0"}], "packages-dev": []}))
+        lay_vendor(wt, "v13.46.0", installed_extra)
+        return wt
+
+    def test_lists_naming_a_package_vendor_no_longer_has_are_set_aside(self):
+        # the state the existing review is in: vendor/ already replaced, the lists still from the old vendor/
+        wt = self.lay(self.make_run())
+        lay_boot_cache(wt)
+        self.assertIn(OLD_PACKAGE, heal.stale_boot_cache(wt))
+        rep = heal.Report()
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertEqual(cache_files(wt), [])
+        self.assertEqual([read(b) for b in baks(os.path.join(wt, "bootstrap", "cache", "packages.php"))], [PACKAGES_PHP])
+        self.assertEqual(len(baks(os.path.join(wt, "bootstrap", "cache", "services.php"))), 1)
+        self.assertTrue(any(OLD_PACKAGE in f and "set aside" in f for f in rep.fixed))
+        self.assertEqual(read(os.path.join(wt, "vendor", "autoload.php")), "<?php\n")   # vendor/ itself fits: kept
+        again = heal.Report()
+        quiet(heal.complete_run, PMS, self.common, self.load(), again)
+        self.assertEqual(again.fixed, [])
+
+    def test_a_provider_in_services_php_whose_package_is_gone_is_caught_too(self):
+        wt = self.lay(self.make_run())
+        packages = PACKAGES_PHP.split("  'laravel/sail'")[0].split("  'alex-pavliukov")[0] + "  'laravel/sail' => \n  array (\n  ),\n);"
+        lay_boot_cache(wt, packages=packages)
+        why = heal.stale_boot_cache(wt)
+        self.assertIn("services.php", why)
+        self.assertIn("AlexPavliukov\\EmailSmtpValidation\\Providers\\EmailSmtpValidationServiceProvider", why)
+
+    def test_lists_that_fit_vendor_are_left_alone(self):
+        wt = self.lay(self.make_run(), installed_extra=(OLD_PACKAGE,))
+        lay_boot_cache(wt)
+        self.assertEqual(heal.stale_boot_cache(wt), "")
+        rep = heal.Report()
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertEqual(cache_files(wt), ["packages.php", "services.php"])
+        self.assertEqual(rep.fixed, [])
+
+    def test_replaced_vendor_sets_the_lists_aside_before_composer_install(self):
+        wt = self.lay(self.make_run(), installed_extra=(OLD_PACKAGE,))
+        lay_vendor(wt, "v10.50.5", (OLD_PACKAGE,))   # vendor/ older than composer.lock: it is replaced
+        lay_boot_cache(wt)
+        seen = []
+        fm.exec_in.side_effect = lambda *a, **k: seen.append(cache_files(wt))
+        self.addCleanup(setattr, fm.exec_in, "side_effect", None)
+        rep = heal.Report()
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertEqual(seen, [[]])   # composer install (its package:discover boots the app) ran without them
+        self.assertTrue(any(f.startswith("vendor/ was replaced; set aside") for f in rep.fixed))
+
+    def test_dry_run_only_reports(self):
+        wt = self.lay(self.make_run())
+        lay_boot_cache(wt)
+        rep = heal.Report(dry=True)
+        quiet(heal.complete_run, PMS, self.common, self.load(), rep)
+        self.assertEqual(cache_files(wt), ["packages.php", "services.php"])
+        self.assertTrue(any("would set aside" in f for f in rep.fixed))
+
+
+class FirstReviewStart(Repo):
+    """An old feature branch (Laravel 10, PHP 8.2) merged into a newer target (Laravel 13, PHP 8.5) on a FIRST
+    `review start`: there is no earlier run to carry on, so the repair at the start of the command found nothing to do.
+    The repair right after the merge (heal.after_merge) must fit PHP, vendor/, the provider lists and the tenant test
+    helper to the merged code before the database check runs."""
+    slug = rv.run_slug("k1")
+    COMPOSE = BASE_COMPOSE.replace("image: 'sail-8.3/app'", "build:\n            context: ./docker/php/8.2\n"
+                                   "        image: 'isupply/rx'")
+
+    def commit_env(self, cwd, php, laravel, helper, msg):
+        write(os.path.join(cwd, "compose.yml"), self.COMPOSE.replace("8.2", php))
+        write(os.path.join(cwd, "docker", "php", php, "Dockerfile"), "FROM scratch\n")
+        write(os.path.join(cwd, "composer.json"), json.dumps({"require": {"php": f"^{php}"}, "autoload": PSR4("App\\")}))
+        write(os.path.join(cwd, "composer.lock"), json.dumps(
+            {"packages": [{"name": "laravel/framework", "version": laravel}], "packages-dev": []}))
+        write(os.path.join(cwd, PMS.TENANT_TEST_SUPPORT_FILE), helper)
+        git("add", "-A", cwd=cwd)
+        git("commit", "-q", "-m", msg, cwd=cwd)
+
+    def setUp(self):
+        super().setUp()
+        self.commit_env(self.repo, "8.2", "v10.50.5", TENANT_HELPER, "the Laravel 10 era")
+        rec = self.make_run(self.slug, "review/feature-x")
+        self.wt = wt = rec["path"]
+        write(os.path.join(wt, "feat.txt"), "feature\n")
+        git("add", "-A", cwd=wt)
+        git("commit", "-q", "-m", "the feature", cwd=wt)
+        # what `review start` set up from the feature branch: its compose file, vendor/, provider lists, tenant patch
+        write(rec["compose_file"], fm.run_compose_text(PMS, wt, self.common, rec, "HEAD", read(os.path.join(wt, "compose.yml")),
+                                                       read(os.path.join(wt, ".env")), None))
+        lay_vendor(wt, "v10.50.5", (OLD_PACKAGE,))
+        lay_boot_cache(wt)
+        self.assertTrue(PMS.ensure_tenant_test_db_support(fm, wt))
+        self.assertEqual(heal.php_problem(self.load(self.slug)), "")
+        # the target moved on: Laravel 13 on PHP 8.5, and the helper gives each parallel test process its own database
+        git("checkout", "-q", "-b", "development", cwd=self.repo)
+        self.commit_env(self.repo, "8.5", "v13.46.0",
+                        TENANT_HELPER.replace("return 'rx-test-database';",
+                                              "return static::parallelDatabaseName('rx-test-database');"),
+                        "upgrade to Laravel 13")
+        git("checkout", "-q", "main", cwd=self.repo)
+        # the review's merge, as continue_from_merge does it
+        before = git("rev-parse", "HEAD", cwd=wt)
+        held = rv.hold_skip_worktree(wt)
+        git("merge", "-q", "--no-ff", "--no-edit", "development", cwd=wt)
+        self.warnings = []
+        quiet(rv.restore_skip_worktree, wt, held, PMS, self.warnings, before)
+
+    def test_old_feature_branch_merged_into_a_newer_target(self):
+        seen = []
+        fm.exec_in.side_effect = lambda *a, **k: seen.append((a[1:3], cache_files(self.wt)))
+        self.addCleanup(setattr, fm.exec_in, "side_effect", None)
+        rep, out = quiet(heal.after_merge, PMS, self.load(self.slug))
+        rec = self.load(self.slug)
+        # PHP: the compose file follows the merged branch's PHP 8.5 and the container was recreated
+        self.assertIn("docker/php/8.5", read(rec["compose_file"]))
+        self.assertEqual(heal.php_problem(rec), "")
+        self.assertIn("--force-recreate", read(self.docker_log))
+        # vendor/: the Laravel 10 one is gone and composer install ran, without the old provider lists in the way
+        self.assertFalse(os.path.exists(os.path.join(self.wt, "vendor")))
+        self.assertEqual(seen, [(("composer", "install"), [])])
+        self.assertEqual(len(baks(os.path.join(self.wt, "bootstrap", "cache", "packages.php"))), 1)
+        # the tenant test helper in its new shape still reads the run's own database, per parallel process
+        helper = read(os.path.join(self.wt, PMS.TENANT_TEST_SUPPORT_FILE))
+        self.assertIn("return static::parallelDatabaseName($database);", helper)
+        self.assertNotIn("parallelDatabaseName('rx-test-database')", helper)
+        self.assertEqual(self.warnings, [])
+        self.assertTrue(git("ls-files", "-v", "--", PMS.TENANT_TEST_SUPPORT_FILE, cwd=self.wt).startswith("S "))
+        self.assertEqual(rep.problems, [])
+        self.assertTrue(all(v.startswith("rx_run_") for v in rec["databases"].values()))
+        fm.drop_database.assert_not_called()
+
+    def test_what_can_not_be_repaired_stops_the_review_with_the_reason(self):
+        def broken(profile, common, rec, rep, **kw):
+            rep.problem("no prebuilt image for a PHP that fits ^8.5 exists")
+        with mock.patch.object(heal, "complete_run", broken):
+            with self.assertRaises(rv.ReviewError) as c:
+                quiet(heal.after_merge, PMS, self.load(self.slug))
+        self.assertIn("no prebuilt image", str(c.exception))
+
+    def test_other_profiles_are_left_alone(self):
+        with mock.patch.object(heal, "complete_run", side_effect=AssertionError("not for this profile")):
+            rep = heal.after_merge(fm.load_profile("scratch"), self.load(self.slug))
+        self.assertEqual((rep.fixed, rep.problems), ([], []))
+
+
 class Branches(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="workboy-heal-br-")

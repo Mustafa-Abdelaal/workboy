@@ -118,20 +118,42 @@ def text_supports_tenant_test_db(text):
 
 # The PMS test helper names the shared test tenant's database with a fixed string. A run patches that one line in its
 # own worktree so the name comes from TEST_TENANT_DB_DATABASE (which workboy writes into the run's .env.testing), and
-# marks the file skip-worktree so the patch never lands in the run's commits or its pushed branch.
-TENANT_TEST_FIXED_RETURN = "return 'rx-test-database';"
-TENANT_TEST_PATCHED_RETURN = (
-    "$database = $_SERVER['" + TENANT_TEST_ENV + "'] ?? $_ENV['" + TENANT_TEST_ENV + "'] ?? null;\n\n"
-    "        return is_string($database) && $database !== '' ? $database : 'rx-test-database';"
-)
+# marks the file skip-worktree so the patch never lands in the run's commits or its pushed branch. The line has had two
+# shapes; the second gives each `artisan test --parallel` process its own copy (<name>_test_<token>), and the patch
+# keeps that call around the run's own name:
+#   return 'rx-test-database';
+#   return static::parallelDatabaseName('rx-test-database');
+# A patched helper only ever uses a name that starts with DB_PREFIX (the run's own, from .env.testing); without one it
+# stops the test instead of falling back to the shared database, which other runs' tests may be using at that moment.
+TENANT_TEST_SHARED_NAME = "rx-test-database"
+TENANT_TEST_FIXED_LINE = re.compile(
+    r"^(?P<indent>[ \t]*)return[ \t]+(?:(?P<wrap>(?:static|self)::parallelDatabaseName)\([ \t]*)?"
+    r"(?P<q>['\"])" + re.escape(TENANT_TEST_SHARED_NAME) + r"(?P=q)(?(wrap)[ \t]*\))[ \t]*;[ \t]*$", re.M)
+
+
+def tenant_test_patched_lines(indent, wrap):
+    """The PHP that replaces the fixed line: the run's own name from the environment, refused unless it starts with
+    DB_PREFIX, wrapped in parallelDatabaseName when the original line was."""
+    env = TENANT_TEST_ENV
+    name = f"{wrap}($database)" if wrap else "$database"
+    return (f"{indent}$database = $_SERVER['{env}'] ?? $_ENV['{env}'] ?? null;\n\n"
+            f"{indent}if (! is_string($database) || $database === '' || ! str_starts_with($database, '{DB_PREFIX}')) {{\n"
+            f"{indent}    throw new \\RuntimeException('{env} must name this workboy run\\'s own tenant test database "
+            f"(it starts with {DB_PREFIX}); refusing to use the shared {TENANT_TEST_SHARED_NAME}');\n"
+            f"{indent}}}\n\n"
+            f"{indent}return {name};")
 
 
 def patch_tenant_test_db_text(text):
-    """(new text, changed) with the fixed tenant test database name replaced by the environment lookup. Unchanged when
-    the text already reads the variable or the fixed line is not there exactly once. Pure."""
-    if not text or text_supports_tenant_test_db(text) or text.count(TENANT_TEST_FIXED_RETURN) != 1:
+    """(new text, changed) with the fixed tenant test database line (either shape) replaced by the guarded environment
+    lookup. Unchanged when the text already reads the variable or the fixed line is not there exactly once. Pure."""
+    if not text or text_supports_tenant_test_db(text):
         return text, False
-    return text.replace(TENANT_TEST_FIXED_RETURN, TENANT_TEST_PATCHED_RETURN), True
+    found = list(TENANT_TEST_FIXED_LINE.finditer(text))
+    if len(found) != 1:
+        return text, False
+    m = found[0]
+    return text[:m.start()] + tenant_test_patched_lines(m.group("indent"), m.group("wrap")) + text[m.end():], True
 
 
 def ensure_tenant_test_db_support(fm, checkout):
@@ -230,7 +252,8 @@ def check(fm, rec):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = fm.cmd_check(argparse.Namespace(slug=rec["slug"], repo=rec["repo"]), None)
     except fm.WorkboyError as e:
-        return False, str(e)
+        # the error first (it says why), then what the check printed before it
+        return False, "\n".join(x for x in (str(e).strip(), (out.getvalue() + err.getvalue()).strip()) if x)
     return rc == 0, (out.getvalue() + err.getvalue()).strip()
 
 

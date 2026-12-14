@@ -245,5 +245,41 @@ class PhpunitPatchTests(unittest.TestCase):
         self.assertEqual(PROFILE.patch_phpunit_xml(xml, "x"), (xml, False))
 
 
+class FailedCommandTests(unittest.TestCase):
+    """A failed command says why first; the reason may be on stdout (PHP) and must survive a cut-off message."""
+
+    def test_reason_first_then_the_whole_command_then_the_last_lines(self):
+        cmd = ["docker", "compose", "-p", "rx-run-rv-1", "-f", "/x/compose.yml", "exec", "-T", "-u", "sail",
+               "laravel.test", "php", "artisan", "tinker", "--execute=" + "x" * 300]
+        out = ("\n   Error \n\n  Class \"Acme\\Mail\\MailServiceProvider\" not found\n\n  at vendor/x.php:206\n"
+               + "".join(f"  frame {i}\n" for i in range(30)))
+        text = workboy.failure_text(cmd, 1, out, "")
+        self.assertIn('Class "Acme\\Mail\\MailServiceProvider" not found', text.splitlines()[0])
+        self.assertIn("-u sail laravel.test php artisan tinker", text)   # past the first six words
+        self.assertNotIn("x" * 101, text)
+        self.assertIn("frame 29", text)
+        self.assertNotIn("frame 5\n", text)
+
+    def test_run_raises_with_stdout_when_stderr_is_empty(self):
+        script = "print('booting'); print('Class \"X\" not found'); raise SystemExit(1)"
+        with self.assertRaises(workboy.WorkboyError) as cm:
+            workboy.run([sys.executable, "-c", script])
+        self.assertIn('Class "X" not found', str(cm.exception).splitlines()[0])
+        self.assertIn("booting", str(cm.exception))
+
+    def test_silent_command_says_so(self):
+        self.assertIn("it printed nothing", workboy.failure_text(["false"], 1, "", "").splitlines()[0])
+
+    def test_profile_check_puts_the_error_before_what_the_check_printed(self):
+        def cmd_check(args, profile):
+            print("default environment (local): database = rx_run_a")
+            raise workboy.WorkboyError('command failed (1): Class "X" not found')
+        fake = type("Fm", (), {"WorkboyError": workboy.WorkboyError, "cmd_check": staticmethod(cmd_check)})
+        ok, text = PROFILE.check(fake, {"slug": "a", "repo": "/r"})
+        self.assertFalse(ok)
+        self.assertTrue(text.startswith('command failed (1): Class "X" not found'))
+        self.assertIn("database = rx_run_a", text)
+
+
 if __name__ == "__main__":
     unittest.main()
