@@ -23,6 +23,7 @@ import signal
 import sys
 import time
 import tempfile
+import textwrap
 import tomllib
 import traceback
 
@@ -36,6 +37,7 @@ import runstatus
 import workboy as fm
 import tooling
 import landing
+import logview
 import usagelimit
 
 HERE = fm.HERE
@@ -2121,6 +2123,32 @@ def summary(st, alive=None):
             "open_questions_file": open_questions_path(st) if open_question_count(st) else None}
 
 
+def live_block(st, width=None):
+    """Under the "running:" line: the package's goal and what the agent is doing right now (logview.live_lines), each
+    line cut to the terminal's width. A log that cannot be read never breaks the status view."""
+    step = st["step"]
+    width = width or shutil.get_terminal_size((120, 24)).columns
+    try:
+        lines = []
+        plan = (st.get("plans") or {}).get(f"{step['stage']}-{step['visit']}") or {}
+        goal = next((p.get("goal") for p in plan.get("packages") or [] if p.get("id") == step.get("package")), None)
+        if goal:
+            lines += textwrap.wrap("goal: " + " ".join(goal.split()), width, max_lines=2, placeholder=" …",
+                                   subsequent_indent="      ")
+        if step.get("log") and os.path.isfile(step["log"]):
+            base = None
+            try:
+                with open(step["spec"]) as f:
+                    base = json.load(f).get("worktree")
+            except (KeyError, OSError, ValueError):
+                pass
+            lines += logview.live_lines(step["log"], now(), base)
+    except Exception as e:
+        lines = [f"(could not read what the agent is doing: {e})"]
+    lines = [activity.redact(x) for x in lines]
+    return [""] + [x if len(x) <= width else x[:width - 1] + "…" for x in lines] if lines else []
+
+
 def render(st, alive=None):
     s = summary(st, alive)
     out = [f"run {s['slug']}   status: {s['status'].upper()}   pipeline: {s['pipeline']}   answers: {s['answers_mode']}"
@@ -2142,6 +2170,7 @@ def render(st, alive=None):
         out.append(f"running: {r['stage']} (visit {r['visit']}{pk}, attempt {r['attempt']}, stalled {r['stalls']} of "
                    f"{r['max_stalls']}) for {fmt_dur(r['seconds'])}; log quiet for {fmt_dur(r['log_quiet_seconds'])}"
                    + (f"; about {money(r['estimated_cost_usd'])} so far (estimate)" if r["estimated_cost_usd"] else ""))
+        out += live_block(st)
     if s["status"] == "paused" and s["pause_until"]:
         out.append(f"paused by a usage limit until {stamp(s['pause_until'])} (in {fmt_dur(s['pause_until'] - now())})")
         out.append(usagelimit.waiting_words(s["pause_until"], retry_command(st)))

@@ -13,6 +13,7 @@ Each event is a dict: {"t": ISO time or None, "kind", "text": one short line, "d
 belongs to, "exit": a command's exit code when known}. The page pairs a result with its tool row by `ref`.
 """
 
+import datetime
 import json
 import os
 import re
@@ -136,10 +137,14 @@ def parse_json_event(o, base):
         if sub in SKIP_SYSTEM:
             return []
         if sub == "task_started":
-            return [event(o, "task", f"Background task started: {one_line(o.get('description'), 160)}")]
+            return [event(o, "task", f"Background task started: {one_line(o.get('description'), 160)}",
+                          task_id=o.get("task_id"), call=o.get("tool_use_id"), task_type=o.get("task_type"),
+                          background=bool(o.get("is_backgrounded")) or o.get("task_type") == "local_agent",
+                          what=one_line(o.get("description"), 160))]
         if sub == "task_notification":
             bad = o.get("status") not in ("completed", "success", None)
-            return [event(o, "task", one_line(o.get("summary") or f"Background task {o.get('status')}"), error=bad)]
+            return [event(o, "task", one_line(o.get("summary") or f"Background task {o.get('status')}"), error=bad,
+                          task_id=o.get("task_id"), ended=True)]
         if sub == "permission_denied":
             return [event(o, "denied", f"Permission denied for {o.get('tool_name') or 'a tool'}",
                           detail=clip(o.get("message") or o.get("decision_reason")), error=True)]
@@ -257,3 +262,111 @@ def read_events(path, offset=None, base=None):
     dropped = max(0, len(events) - MAX_EVENTS)
     return {"size": start + len(whole), "offset": start, "reset": reset, "events": events[dropped:],
             "dropped": dropped}
+
+
+# ---------------------------------------------------------------- the live block of `run status` and `run watch`
+
+LIVE_ACTIONS = 8
+ACTION_KINDS = {"read", "edit", "bash", "search", "agent", "tool", "web", "say", "denied", "error", "done", "note", "out"}
+TEST_CMD_RE = re.compile(r"(?:\bbin/test\b|\btool\s+test\b|\bartisan\s+test\b|\bbin/phpunit\b|-m\s+(?:pytest|unittest)\b)")
+TEST_ARG_RE = re.compile(r"--(?:filter|group)(?:=|\s+)[^\s'\"`|;&>]+|\btests?[/_][\w./-]+")
+PATH_RE = re.compile(r"`([^`]*/[^`]*)`")
+
+
+def squeeze_path(p):
+    """A long path keeps its end: the file name is what tells the reader something."""
+    parts = p.split("/")
+    return p if len(p) <= 60 or len(parts) <= 3 else "…/" + "/".join(parts[-3:])
+
+
+def plain_action(ev):
+    """One event in plain words, never the raw command."""
+    kind, text = ev["kind"], ev.get("text") or ""
+    if kind == "bash":
+        cmd = text[len("Ran `"):].rsplit("`", 1)[0]
+        bg = " (in the background)" if text.endswith(" in the background") else ""
+        desc = one_line(ev.get("detail"), 120)
+        m = TEST_CMD_RE.search(cmd)
+        if m:
+            what = " ".join(TEST_ARG_RE.findall(cmd[m.end():]))
+            words = "running tests" + (f": {what}" if what else "") + (f" ({desc})" if desc else "")
+        elif desc:
+            words = desc
+        else:
+            program = next((w for w in cmd.split() if "=" not in w and w not in ("cd", "&&")), "?")
+            words = f"a shell command ({program.rsplit('/', 1)[-1]})"
+        return words + bg
+    if kind == "say":
+        first = re.sub(r"[*_`#]+", "", (ev.get("detail") or text).strip().split("\n")[0]).strip()
+        return "said: " + re.split(r"(?<=[.!?])\s", first)[0]
+    text = PATH_RE.sub(lambda m: squeeze_path(m.group(1)), text).replace("`", "")
+    return text[:1].lower() + text[1:]
+
+
+def age_words(ev, now):
+    try:
+        t = datetime.datetime.fromisoformat(str(ev.get("t"))).timestamp()
+    except ValueError:
+        return None
+    return seconds_words(max(0, now - t) * 1000)
+
+
+def live_lines(path, now, base=None, limit=LIVE_ACTIONS):
+    """What the agent of this step is doing, from the tail of its log: the last `limit` actions (oldest first), the
+    background work still going, and what is in progress now. Plain lines; the caller cuts them to the screen."""
+    events = read_events(path, base=base)["events"]
+    open_calls, background, failed = {}, {}, set()
+    for ev in events:
+        kind = ev["kind"]
+        if kind == "header":   # a new attempt in the same log: nothing from before is still running
+            open_calls, background = {}, {}
+        elif kind == "done":
+            open_calls = {}
+        elif kind == "result":
+            open_calls.pop(ev.get("ref"), None)
+            if ev.get("error") or ev.get("exit") not in (None, 0):
+                failed.add(ev.get("ref"))
+        elif kind == "task":
+            if ev.get("ended"):
+                background.pop(ev.get("task_id"), None)
+                if ev.get("error"):
+                    failed.update(e.get("id") for e in events if e.get("task") == ev.get("task_id"))
+            elif ev.get("background"):
+                background[ev.get("task_id")] = ev
+                for e in events:
+                    if e.get("id") and e.get("id") == ev.get("call"):
+                        e["task"] = ev.get("task_id")
+        elif ev.get("id"):
+            open_calls[ev["id"]] = ev
+    out = []
+    acts = [e for e in events if e["kind"] in ACTION_KINDS][-limit:]
+    for e in acts:
+        age = age_words(e, now)
+        who = "subagent: " if e.get("sub") else ""
+        mark = " - still running" if e.get("id") in open_calls or e.get("task") in background else (
+            " - failed" if e.get("id") in failed else "")
+        out.append(f"  {age + ' ago' if age else '':>11}  {who}{plain_action(e)}{mark}")
+    if out:
+        out.insert(0, "recent actions (newest last):")
+    running = []
+    for e in list(open_calls.values()) + [background[k] for k in background]:
+        since = e
+        if e["kind"] == "task":
+            call = next((x for x in events if x.get("id") and x.get("id") == e.get("call")), None)
+            if call and call["id"] in open_calls:
+                continue
+            what = plain_action(call) if call else (
+                ("subagent: " if e.get("task_type") == "local_agent" else "background task: ") + (e.get("what") or "?"))
+            since = call or e
+        else:
+            what = ("subagent: " if e.get("sub") else "") + plain_action(e)
+        age = age_words(since, now)
+        running.append(f"  {what}" + (f", for {age}" if age else ""))
+    last = next((a for a in (age_words(e, now) for e in reversed(events)) if a), None)
+    if running:
+        out += ["still running now:"] + running
+    elif events and events[-1]["kind"] == "done":
+        out.append("now: the agent has finished; waiting for the engine to take the result")
+    elif last:
+        out.append(f"now: no command is running; the model is thinking or writing its next step (last entry {last} ago)")
+    return out or ["no actions in the log yet"]

@@ -65,7 +65,7 @@ A pipeline is the list of stages a run goes through (write, check, review, publi
   - Example (all options): `workboy run status eta-stmt --json --repo ~/Projects/pharmacy-management-system`
 - **`run list [--repo <path>]`** lists the runs.
   - Example: `workboy run list --repo ~/Projects/pharmacy-management-system`
-- **`run watch <slug> [--repo <path>]`** follows one run live.
+- **`run watch <slug> [--repo <path>]`** follows one run live. The screen redraws every second. While a step is running, it shows under the "running" line what the agent is doing (`run status` shows the same once): the current package's goal, the last 8 actions with how long ago each happened, and what is still running and for how long (for example a test run, or a subagent). Test output itself is not shown: it goes only to the agent until the command ends.
   - Example: `workboy run watch eta-stmt --repo ~/Projects/pharmacy-management-system`
 - **`run stop <slug> [--repo <path>]`** stops a run.
   - Example: `workboy run stop eta-stmt --repo ~/Projects/pharmacy-management-system`
