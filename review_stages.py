@@ -65,6 +65,32 @@ MAP_DIFF_CHARS = 180_000        # all diffs given to the change map together
 SLICE_DIFF_CHARS = 60_000       # diffs embedded in one reviewer's prompt (it reads the rest with git)
 SWEEP_DIFF_CHARS = 150_000
 OFFLOAD_DECLINED = 12
+# Size guard: a finished prompt is estimated in tokens (characters / CHARS_PER_TOKEN) and must stay under its stage's
+# ceiling, well below the 1,000,000-token window. Over it, the prompt is rebuilt shorter (levels 1 to 3, see SHRINK_WORDS).
+CHARS_PER_TOKEN = 3.2
+TOKEN_CEILING = {"planner": 150_000, "reviewer": 400_000, "sweep": 200_000, "deep-check": 400_000,
+                 "change-map": 300_000, "settle": 200_000}
+MAX_LEVEL = 3
+LEVEL_FILE_LINES = (FILE_DIFF_LINES, 100, 0, 0)                    # per-file diff cap by level (0: hunk headers only)
+LEVEL_TOTAL_SHARE = (1.0, 0.5, 0.25, 0.0)                            # share of the stage's diff budget by level
+LEVEL_SPEC_CHARS = (10**9, 40_000, 20_000, 8_000)
+LEVEL_CHANGES_CHARS = (10**9, 150_000, 60_000, 20_000)
+STATS_ROWS_AT_MAX = 200         # at the last shrink step the file table lists only this many files, highest risk first
+SHRINK_WORDS = ("", "each file's diff was cut shorter and long texts were trimmed",
+                "diffs were replaced by hunk headers and long texts were trimmed",
+                "no diffs are included, the file table lists only the highest-risk files and long texts were cut hard")
+# Money: a call that runs out of budget is retried once with the budget doubled up to BUDGET_CEILING; every stage has a
+# total spend ceiling over all its calls, retries and splits (BUDGET * SPEND_FACTOR, per planned call for the reviewers).
+BUDGET_CEILING = 12.0
+SPEND_FACTOR = {"deep-check": 1.5}
+DEFAULT_SPEND_FACTOR = 3.0
+# The code split (no model) used when the planner fails or a slice is too big for one reviewer.
+MAX_FALLBACK_SLICES = MAX_SLICES * 2
+SLICE_MAX_FILES = 150           # a reviewer gets more than this many files or lines: its slice is split in code
+SLICE_MAX_LINES = 12_000
+CHUNK_FILES = 60                # the split aims at chunks up to this size, larger only to stay within MAX_FALLBACK_SLICES
+CHUNK_LINES = 2_500
+NOT_REVIEWED_LISTED = 30        # files listed by name in the summary; the rest as "and N more"
 DEEP_KINDS = ("money", "auth", "migration", "sync")
 # Changed lines matching one of these (case-insensitive regex) send their hunk to the deep check whatever the file's path.
 # .workboy.toml [review].deep_words or a profile's REVIEW_DEEP_WORDS replaces this table.
@@ -188,7 +214,7 @@ def call_agent(prompt, model, effort, step_dir, cwd, budget, timeout):
         res = claude_adapter.ClaudeAdapter().invoke(spec, cmd, prompt, timeout)
         out = {"text": res.get("text") or "", "cost": float(res.get("cost") or 0.0), "error": bool(res.get("error")),
                "model": res.get("model") or model, "seconds": round(time.time() - t0, 1), "limit": bool(res.get("limit")),
-               "reset": None}
+               "reset": None, "subtype": res.get("subtype")}
         activity.step_end(None, step_id, title, "waiting for usage limit" if out["limit"] else (
             "failed" if out["error"] else "done"), seconds=out["seconds"], cost=out["cost"], model=out["model"],
             result_text=out["text"])
@@ -244,6 +270,31 @@ def replay_agent(step_dir, model):
             "model": r.get("model") or model, "seconds": 0, "replayed": True}
 
 
+def est_tokens(text):
+    return int(len(text) / CHARS_PER_TOKEN)
+
+
+def failure_kind(res):
+    """Why an agent call failed, when the retry logic knows a cure: "budget" (the call hit its dollar cap), "too long"
+    (the prompt was over the model's window), else None."""
+    sub = str(res.get("subtype") or "").lower()
+    text = str(res.get("text") or "").lower()
+    if "max_budget" in sub or "max budget" in text:
+        return "budget"
+    if "prompt is too long" in text or ("invalid_request" in (sub + text) and ("too long" in text or "too large" in text)):
+        return "too long"
+    return None
+
+
+def why_words(res):
+    """What to say in a failure about a call that was stopped, too big or retried: '' or 'reason; '."""
+    if res.get("stopped"):
+        return res["stopped"] + f" (${res.get('cost') or 0:.2f} spent by this call); "
+    if res.get("too_big"):
+        return res["too_big"] + "; "
+    return ""
+
+
 class Run:
     """One pass of the stages over a setup: keeps cost per stage and the status line up to date."""
 
@@ -267,6 +318,9 @@ class Run:
         self.limit_lock = threading.Lock()
         self.limit_hits = {}               # step folder -> usage-limit hits in a row (reset by a call that got through)
         self.limit_stuck = None            # (step folder, hits) once a stage hit the limit usagelimit.MAX_HITS times
+        self.spent = {}                    # stage -> dollars spent on it this pass, over every call, retry and split
+        self.ceilings = {}                 # stage -> total spend ceiling, when a stage sets its own (see spend_ceiling)
+        self.spend_lock = threading.Lock()
         rv.bind_activity(setup)            # model calls, commands and notes of this pass go to the run's activity.jsonl
         activity.log(None, "event", f"review pass started ({'reparse of saved answers' if replay else 'live'}) for review "
                      f"{setup.get('key')}", replay=replay, worktree=self.wt, base=self.base, head=self.head)
@@ -290,14 +344,118 @@ class Run:
             rv.say(f"note: could not start the review's container ({str(e)[:200]}); carrying on without it")
 
     def ask(self, stage, label, prompt, model=None, effort=None):
-        """Call one agent for `stage`; records its cost under `label`. Returns the call result."""
+        """Call one agent for `stage`; records its cost under `label`. Returns the call result.
+        `prompt` is the finished text, or a function level -> text that can build it shorter (see run_fit)."""
         if model is None:
             model, effort = model_for(stage)
         step_dir = os.path.join(self.steps, rv.slugify(label))
-        res = self.call_agent(prompt, model, effort, step_dir, self.wt, BUDGET[stage], TIMEOUT[stage])
+        build = prompt if callable(prompt) else (lambda level, text=prompt: text)
+        res = self.run_fit(stage, label, build, model, effort, step_dir)
         self.add_cost(label, res.get("model") or model, res.get("cost") or 0.0, "failed" if res.get("error") else "done",
-                      self.missing_note(label, res, step_dir))
+                      self.missing_note(label, res, step_dir) or res.get("note"))
+        if res.get("error") and (res.get("stopped") or res.get("too_big")):
+            self.warn(f"the {label} did not run to the end: {res.get('stopped') or res.get('too_big')}")
         return res
+
+    # ---- the size guard, retries and the spend ceiling
+
+    def spend_ceiling(self, stage):
+        return self.ceilings.get(stage) or BUDGET[stage] * SPEND_FACTOR.get(stage, DEFAULT_SPEND_FACTOR)
+
+    def charge(self, stage, cost):
+        with self.spend_lock:
+            self.spent[stage] = self.spent.get(stage, 0.0) + float(cost or 0.0)
+
+    def headroom(self, stage):
+        with self.spend_lock:
+            return self.spend_ceiling(stage) - self.spent.get(stage, 0.0)
+
+    def note(self, msg, step_dir=None):
+        """Said on screen and put in the run's activity log; with `step_dir`, also in that step's own retries.log."""
+        rv.say(msg)
+        activity.log(None, "event", msg)
+        if step_dir:
+            try:
+                os.makedirs(step_dir, exist_ok=True)
+                with open(os.path.join(step_dir, "retries.log"), "a") as f:
+                    f.write(msg + "\n")
+            except OSError:
+                pass
+
+    def fit(self, stage, build, start=0, max_level=MAX_LEVEL, label=None, step_dir=None):
+        """(prompt, level) for the first shrink level from `start` whose prompt stays under the stage's token ceiling, or
+        None when even the last allowed level is too big (the caller then splits the work). A shortened prompt ends
+        with a note saying what was cut, and the cut is written to the run log."""
+        ceiling = TOKEN_CEILING[stage]
+        for level in range(start, max_level + 1):
+            text = build(level)
+            tokens = est_tokens(text)
+            if tokens <= ceiling:
+                if level:
+                    text += (f"\n\n---\nNOTE: this prompt was shortened to fit the size limit (step {level} of {MAX_LEVEL}): "
+                             f"{SHRINK_WORDS[level]}. Read what is missing with read-only git in the worktree.\n")
+                    self.note(f"size guard: the {label or stage} prompt was shortened to step {level} ({SHRINK_WORDS[level]}); "
+                              f"about {tokens:,} tokens", step_dir)
+                return text, level
+            self.note(f"size guard: the {label or stage} prompt is about {tokens:,} tokens, over the {ceiling:,} limit "
+                      f"(shrink step {level})", step_dir)
+        return None
+
+    def run_fit(self, stage, label, build, model, effort, step_dir, first=None, timeout=None):
+        """One agent call with the guards around it. `build(level)` makes the prompt; `first` is (prompt, level) when the
+        caller already fitted it. Over the size limit at every step: no call, result has `too_big`. Out of budget
+        (error_max_budget_usd): once more with the budget doubled (at most BUDGET_CEILING, and what the stage's spend
+        ceiling still allows) and a shorter prompt. Prompt too long: once more one step shorter. A stage over its spend
+        ceiling is stopped: result has `stopped`. The result's cost is the sum over every attempt; `note` says what
+        was retried. Safe in the reviewers' thread pool."""
+        budget, level, total, notes, res = BUDGET[stage], 0, 0.0, [], None
+        timeout = timeout or TIMEOUT[stage]
+        for attempt in range(2):
+            if attempt == 0 and first:
+                got = first
+            else:
+                got = self.fit(stage, build, level, label=label, step_dir=step_dir)
+            if got is None:
+                res = dict(res or {"text": "", "model": model}, text="", error=True, limit=False,
+                           too_big=f"the prompt is over the {TOKEN_CEILING[stage]:,}-token limit even when shortened")
+                break
+            prompt, level = got
+            if self.headroom(stage) <= 0:
+                res = dict(res or {"text": "", "model": model}, text="", error=True, limit=False, stopped=(
+                    f"stopped: the {stage} stage already spent ${self.spent.get(stage, 0):.2f}, its ceiling is "
+                    f"${self.spend_ceiling(stage):.2f}"))
+                break
+            res = self.call_agent(prompt, model, effort, step_dir, self.wt, budget, timeout)
+            cost = float(res.get("cost") or 0.0)
+            total += cost
+            self.charge(stage, cost)
+            kind = failure_kind(res)
+            failed = res.get("error") or (kind == "budget" and not res.get("text"))
+            if not failed or res.get("limit") or attempt == 1:
+                break
+            if kind == "budget":
+                room = self.headroom(stage)
+                bigger = min(budget * 2, BUDGET_CEILING, room)
+                if bigger <= budget:
+                    res = dict(res, stopped=(f"stopped: ran out of its ${budget:.2f} budget and the {stage} stage has "
+                                             f"${max(room, 0):.2f} left of its ${self.spend_ceiling(stage):.2f} ceiling "
+                                             f"(${self.spent.get(stage, 0):.2f} spent)"))
+                    break
+                notes.append(f"out of budget at ${cost:.2f}: tried again with ${bigger:.2f} and a shorter prompt")
+                budget, level = bigger, min(level + 1, MAX_LEVEL)
+            elif kind == "too long":
+                if level >= MAX_LEVEL:
+                    break
+                notes.append("prompt too long for the model: tried again one step shorter")
+                level += 1
+            else:
+                break
+            self.note(f"{label}: {notes[-1]}", step_dir)
+        out = dict(res, cost=round(total, 4))
+        if notes:
+            out["note"] = "; ".join(notes)
+            out["retried"] = len(notes)
+        return out
 
     def call_agent(self, prompt, model, effort, step_dir, cwd, budget, timeout):
         """The model call, or on a reparse its saved answer. Safe to run in the reviewers' thread pool.
@@ -444,23 +602,28 @@ def hunks(wt, base, head, path, old_path=None):
 
 
 def file_diff(wt, base, head, path, cap=FILE_DIFF_LINES, old_path=None):
-    """(text, cut): the file's diff, or its stats and hunk headers when longer than `cap` lines."""
+    """(text, cut): the file's diff, or its stats and hunk headers when longer than `cap` lines (cap 0: always)."""
     text = git_out(wt, "diff", "--no-color", *diff_args(base, head, path, old_path))
     lines = text.splitlines()
-    if len(lines) <= cap:
+    if cap and len(lines) <= cap:
         return text, False
     heads = [l for l in lines if l.startswith("@@")]
     return (f"(diff of {len(lines)} lines cut: {len(heads)} changed places; the first {cap // 3} lines, then the "
             "hunk headers)\n" + "\n".join(lines[:cap // 3]) + "\n...\n" + "\n".join(heads[:200]) + "\n"), True
 
 
-def diffs_block(run, files, total_cap):
+def diffs_block(run, files, total_cap, level=0):
+    """The files' diffs, shorter at each shrink level: a lower per-file cap and total, then hunk headers only, then
+    none at all (the reviewer reads them with git)."""
+    if level >= MAX_LEVEL:
+        return f"(the diffs of these {len(files)} file(s) are not included: read them with git)\n", [f["path"] for f in files]
+    total_cap = int(total_cap * LEVEL_TOTAL_SHARE[level])
     parts, used, cut = [], 0, []
     for f in files:
         if f.get("status") == "D":
             parts.append(f"### {f['path']} (deleted)\n")
             continue
-        text, was_cut = file_diff(run.wt, run.base, run.head, f["path"], old_path=f.get("old_path"))
+        text, was_cut = file_diff(run.wt, run.base, run.head, f["path"], LEVEL_FILE_LINES[level], f.get("old_path"))
         if used + len(text) > total_cap:
             heads = [l for l in text.splitlines() if l.startswith("@@")]
             text, was_cut = "(not shown: the total size limit was reached; hunk headers only)\n" + "\n".join(heads[:80]) + "\n", True
@@ -471,12 +634,57 @@ def diffs_block(run, files, total_cap):
     return "\n".join(parts), cut
 
 
-def stats_block(files):
+def risk_order(f):
+    return (-len(set(f.get("kinds") or []) & set(DEEP_KINDS)), -((f.get("added") or 0) + (f.get("deleted") or 0)), f["path"])
+
+
+def stats_block(files, level=0):
+    """The file table. At the last shrink level only the highest-risk files are listed, and it says how many are not."""
+    shown = files
+    if level >= MAX_LEVEL and len(files) > STATS_ROWS_AT_MAX:
+        shown = sorted(files, key=risk_order)[:STATS_ROWS_AT_MAX]
     rows = ["| File | Status | + | - | Kinds | Rule files |", "|---|---|---|---|---|---|"]
-    for f in files:
+    for f in shown:
         rows.append(f"| {f['path']} | {status_word(f['status'])} | {f.get('added')} | {f.get('deleted')} | "
                     f"{', '.join(f.get('kinds') or []) or '-'} | {', '.join(f.get('rule_files') or []) or '-'} |")
+    if len(shown) < len(files):
+        rows.append(f"\n{len(files) - len(shown)} more files not listed (the {len(shown)} with the highest risk and the most "
+                    "changed lines are shown). Read the others with git.")
     return "\n".join(rows)
+
+
+def trim_text(text, limit, what):
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n\n[cut: {len(text) - limit:,} more characters of {what} are not shown]"
+
+
+def spec_at(setup, level=0):
+    """The PR and spec text, cut at the shrink levels, with the merge-noise notes (see noise_block) after it."""
+    return trim_text(spec_block(setup), LEVEL_SPEC_CHARS[level], "the spec") + noise_block(setup)
+
+
+def changes_at(changes_md, level=0):
+    return trim_text(changes_md, LEVEL_CHANGES_CHARS[level], "the change map")
+
+
+def noise_block(setup):
+    """Text for the prompts when part 1 dropped merge noise from the changed files or a script merged conflicts."""
+    out = []
+    n = setup.get("noise") or {}
+    if n:
+        ex = ", ".join(f"`{x}`" for x in (n.get("dropped_examples") or [])[:5])
+        out.append(f"The file list is already cleaned. Git showed {n.get('diff_files', '?')} files against the target, but only "
+                   f"{n.get('kept', '?')} are this PR's: the rest were dropped as merge noise"
+                   + (f" ({n['why']})" if n.get("why") else "") + (f", for example {ex}" if ex else "")
+                   + ". Do not go looking for the dropped files with git, and do not review or mention them.")
+    both = [a.get("file") for a in setup.get("auto_resolved") or [] if a.get("method") == "both sides (script)"]
+    if both:
+        out.append("A script merged these files by keeping both sides of a conflict: " + ", ".join(f"`{x}`" for x in both[:30])
+                   + (f" and {len(both) - 30} more" if len(both) > 30 else "")
+                   + ". Odd duplicated lines or leftover conflict-style lines in them are merge residue: ignore them, "
+                   "they are not findings.")
+    return ("\n\n" + "\n\n".join(out)) if out else ""
 
 
 def status_word(st):
@@ -567,15 +775,20 @@ def change_map(run):
     s = run.setup
     files = s["changed_files"] or []
     run.phase("writing the change map")
-    diffs, cut = diffs_block(run, files, MAP_DIFF_CHARS)
-    prompt = prompt_text("change-map", pr=spec_block(s), stats=stats_block(files), entry_points=entry_block(s), diffs=diffs)
-    res = run.ask("change-map", "change map", prompt)
+    cuts = {}
+
+    def build(level):
+        diffs, cuts["cut"] = diffs_block(run, files, MAP_DIFF_CHARS, level)
+        return prompt_text("change-map", pr=spec_at(s, level), stats=stats_block(files, level),
+                           entry_points=trim_text(entry_block(s), 20_000, "the entry points"), diffs=diffs)
+    res = run.ask("change-map", "change map", build)
+    cut = cuts.get("cut", [])
     data = extract_json(res["text"]) if not res.get("error") else None
     cmap = normalise_map(data if isinstance(data, dict) else {}, files)
     if not isinstance(data, dict):
         run.unusable("change map")
         run.warn("the change map model gave no usable answer; CHANGES.md lists the files from git only")
-        run.fail("the change map failed (CHANGES.md lists the files from git only)")
+        run.fail(f"the change map failed ({why_words(res)}CHANGES.md lists the files from git only)")
         cmap["drafted_by"] = None
     else:
         cmap["drafted_by"] = res.get("model")
@@ -1219,18 +1432,134 @@ def cell(text):
 # ---------------------------------------------------------------- stage 2: the planner
 
 def plan_slices(run, changes_md):
+    """The reviewers' slices: the planner's, held to the rules; when the planner fails or gives nothing usable, or a
+    slice is too big for one reviewer, the files are split in code (split_files) without a model. Every changed file
+    ends in exactly one slice, so a failed planner is a warning, not an INCOMPLETE review."""
     s = run.setup
     files = s["changed_files"] or []
     run.phase("planning who reviews what")
-    prompt = prompt_text("planner", spec=spec_block(s), changes=changes_md, stats=stats_block(files))
-    res = run.ask("planner", "planner", prompt)
+    res = run.ask("planner", "planner", lambda level: prompt_text(
+        "planner", spec=spec_at(s, level), changes=changes_at(changes_md, level), stats=stats_block(files, level)))
     data = extract_json(res["text"]) if not res.get("error") else None
-    if not isinstance(data, dict):
+    raw = data.get("slices") if isinstance(data, dict) else None
+    known = {f["path"] for f in files}
+    usable = isinstance(raw, list) and any(isinstance(r, dict) and known & set(r.get("files") or []) for r in raw)
+    slices = bound_slices(raw, files) if usable else []
+    if not usable:
         run.unusable("planner")
-        run.warn("the planner gave no usable answer; one reviewer reads the whole PR")
-        run.fail("the planner failed (one reviewer read the whole PR)")
-        data = {}
-    return bound_slices(data.get("slices") or [], files)
+        run.warn("the planner gave no usable answer; the files were split in code instead (no model)" if files else
+                 "the planner gave no usable answer")
+        slices = s["slices"] if run.replay and s.get("slices") else fallback_slices(files)   # a reparse: the earlier pass's slices
+    return enforce_size(files, slices)
+
+
+def line_count(f):
+    return (f.get("added") or 0) + (f.get("deleted") or 0)
+
+
+def test_stem(path):
+    """The class a test file is about (OrderServiceTest.php -> orderservice), or None for a non-test path."""
+    base = os.path.splitext(os.path.basename(path))[0]
+    low = path.lower()
+    if base.endswith("Test") or base.endswith("Spec") or "/tests/" in "/" + low or "/test/" in "/" + low or ".test." in low or ".spec." in low:
+        return re.sub(r"(?i)(\.test|\.spec|test|spec)$", "", base).lower() or None
+    return None
+
+
+def group_key(path):
+    parts = path.split("/")
+    return "/".join(parts[:2]) if len(parts) > 2 else (parts[0] if len(parts) > 1 else "(root)")
+
+
+def split_files(files, k):
+    """`files` (dicts with path, added, deleted) split without a model into at most `k` chunks: ordered by top-level
+    folder, a test next to the code of the same name, each chunk filled up to CHUNK_FILES and CHUNK_LINES (more only
+    as needed to stay within `k`). Every file lands in exactly one chunk; the chunks are lists of file dicts."""
+    k = max(1, k)
+    code_group = {}
+    for f in files:
+        if not test_stem(f["path"]):
+            code_group.setdefault(os.path.splitext(os.path.basename(f["path"]))[0].lower(), group_key(f["path"]))
+
+    def key(f):
+        stem = test_stem(f["path"])
+        g = code_group.get(stem) if stem else None
+        return (g or group_key(f["path"]), stem or os.path.splitext(os.path.basename(f["path"]))[0].lower(), f["path"])
+    ordered = sorted(files, key=key)
+    cap_files = max(CHUNK_FILES, -(-len(ordered) * 115 // (100 * k)) + 1)
+    cap_lines = max(CHUNK_LINES, int(sum(line_count(f) for f in ordered) / k * 1.15) + 1)
+    chunks, cur, lines = [], [], 0
+    for f in ordered:
+        if cur and (len(cur) >= cap_files or lines + line_count(f) > cap_lines):
+            chunks.append(cur)
+            cur, lines = [], 0
+        cur.append(f)
+        lines += line_count(f)
+    if cur:
+        chunks.append(cur)
+    while len(chunks) > k:
+        chunks[-2] += chunks.pop()
+    return chunks
+
+
+def chunk_slices(files, k, why):
+    """Slices (the planner's shape) from split_files; named by their dominant folder, numbered when there are several."""
+    rules_of = {f["path"]: f.get("rule_files") or [] for f in files}
+    chunks = split_files(files, k)
+    out = []
+    for i, chunk in enumerate(chunks, 1):
+        tops = {}
+        for f in chunk:
+            tops[group_key(f["path"])] = tops.get(group_key(f["path"]), 0) + 1
+        top = max(tops, key=lambda t: tops[t])
+        name = (f"{top} and more" if len(tops) > 1 else top) + (f" (part {i} of {len(chunks)})" if len(chunks) > 1 else "")
+        paths = [f["path"] for f in chunk]
+        out.append({"name": name, "files": paths, "why": why, "model": "sonnet",
+                    "rule_files": sorted({r for p in paths for r in rules_of.get(p, [])})})
+    return out
+
+
+def fallback_slices(files):
+    """No planner: one slice for a small PR, else chunks of CHUNK_FILES / CHUNK_LINES, at most MAX_FALLBACK_SLICES."""
+    if not files:
+        return []
+    lines = sum(line_count(f) for f in files)
+    if len(files) <= CHUNK_FILES and lines <= CHUNK_LINES:
+        sl = chunk_slices(files, 1, "the planner gave no answer: one reviewer")[0]
+        sl["name"] = "the whole PR"
+        return [sl]
+    k = min(MAX_FALLBACK_SLICES, max(2, -(-len(files) // CHUNK_FILES), -(-lines // CHUNK_LINES)))
+    return chunk_slices(files, k, "the planner gave no answer: the files were split in code by folder")
+
+
+def enforce_size(files, slices):
+    """A slice over SLICE_MAX_FILES files or SLICE_MAX_LINES changed lines is split in code; in all there are at most
+    MAX_FALLBACK_SLICES slices when something was split (MAX_SLICES when nothing was)."""
+    by = {f["path"]: f for f in files}
+
+    def big(sl):
+        fl = [by[p] for p in sl["files"] if p in by]
+        return len(fl) > SLICE_MAX_FILES or sum(line_count(f) for f in fl) > SLICE_MAX_LINES
+    heavy = [sl for sl in slices if big(sl)]
+    if not heavy:
+        return slices
+    want = {id(sl): max(2, -(-len(sl["files"]) // CHUNK_FILES),
+                        -(-sum(line_count(by[p]) for p in sl["files"] if p in by) // CHUNK_LINES)) for sl in heavy}
+    room = MAX_FALLBACK_SLICES - (len(slices) - len(heavy))
+    if sum(want.values()) > room:
+        total = sum(want.values())
+        want = {i: max(1, room * w // total) for i, w in want.items()}
+    out = []
+    for sl in slices:
+        if id(sl) not in want:
+            out.append(sl)
+            continue
+        parts = chunk_slices([by[p] for p in sl["files"] if p in by], want[id(sl)], f"{sl['name']}: too big for one reviewer, split in code")
+        for part in parts:
+            part["name"] = f"{sl['name']}: {part['name']}" if len(parts) > 1 else sl["name"]
+            part["model"] = sl.get("model") or "sonnet"
+        out.extend(parts)
+    return out
 
 
 def bound_slices(raw, files):
@@ -1279,12 +1608,24 @@ def sweep(run):
     if not files or not rule_files:
         return [], "skipped: no rule files picked for the changed files"
     run.phase("mechanical rule sweep")
-    diff, _ = diffs_block(run, files, SWEEP_DIFF_CHARS)
     brief = _raw("sweep")
-    raw, how = saved_offload_sweep(run) if run.replay else offload_sweep(run, brief, rule_files, diff)
+    diffs = {}
+
+    def diff_at(level):
+        if level not in diffs:
+            diffs[level] = diffs_block(run, files, SWEEP_DIFF_CHARS, level)[0]
+        return diffs[level]
+
+    def build(level):
+        return (brief + "\n\nRule files (read them): " + ", ".join(rule_files) + "\n\nThe diff:\n\n" + diff_at(level))
+    fitted = None if run.replay else run.fit("sweep", build, 0, MAX_LEVEL - 1, "sweep")   # level 3 has no diff to sweep
+    if fitted is None and not run.replay:
+        run.warn("the mechanical sweep prompt is too big even with hunk headers only; no sweep this round")
+        return [], "no usable answer"
+    level = fitted[1] if fitted else 0
+    raw, how = saved_offload_sweep(run) if run.replay else offload_sweep(run, brief, rule_files, diff_at(level))
     if raw is None:
-        prompt = (brief + "\n\nRule files (read them): " + ", ".join(rule_files) + "\n\nThe diff:\n\n" + diff)
-        res = run.ask("sweep", "sweep (haiku)", prompt)
+        res = run.ask("sweep", "sweep (haiku)", lambda lv: build(max(lv, level) if lv < MAX_LEVEL else MAX_LEVEL - 1))
         raw = extract_json(res["text"]) if not res.get("error") else None
         how = "Haiku (offload declined or failed)"
         if not isinstance(raw, list):
@@ -1533,54 +1874,92 @@ def files_block(run, sl):
                      f"kinds: {', '.join(by[p].get('kinds') or []) or '-'})" for p in sl["files"])
 
 
-def review_slices(run, slices, changes_md, record, candidates):
+def slice_builder(run, sl, changes_md, record, candidates):
+    """level -> the prompt of one reviewer: the same text, shorter at each shrink level."""
     s = run.setup
     by = {f["path"]: f for f in s["changed_files"] or []}
-    jobs = []
-    for sl in slices:
-        sweep_here = [c for c in candidates if c["file"] in sl["files"]]
-        diffs, _ = diffs_block(run, [by[p] for p in sl["files"]], SLICE_DIFF_CHARS)
-        prompt = prompt_text(
-            "reviewer", agreement=agreement_block(s), slice_name=sl["name"], base=run.base, head=run.head, method=method_block(s), spec=spec_block(s),
-            changes=changes_md, files=files_block(run, sl),
+    sweep_here = [c for c in candidates if c["file"] in sl["files"]]
+    files = [by[p] for p in sl["files"]]
+
+    def build(level):
+        diffs, _ = diffs_block(run, files, SLICE_DIFF_CHARS, level)
+        return prompt_text(
+            "reviewer", agreement=agreement_block(s), slice_name=sl["name"], base=run.base, head=run.head, method=method_block(s), spec=spec_at(s, level),
+            changes=changes_at(changes_md, level), files=files_block(run, sl),
             rules="\n".join(f"- `{r}`" for r in sl["rule_files"]) or "None picked.",
-            earlier=earlier_on(record, set(sl["files"])),
+            earlier=trim_text(earlier_on(record, set(sl["files"])), 20_000, "the earlier findings"),
             sweep="\n".join(f"- {c['id']}: `{c['file']}:{c['line']}` rule {c['rule'] or '?'}: {c['problem']} (line: `{c['quote']}`)"
                             for c in sweep_here) or "None.", diffs=diffs)
+    return build
+
+
+def fit_slices(run, slices, changes_md, record, candidates):
+    """[(slice, build, (prompt, level))] with each prompt under the reviewer ceiling. A slice that does not fit even
+    shortened is split in two in code (a few times at most) and its halves fitted instead."""
+    out, todo = [], [(sl, 0) for sl in slices]
+    while todo:
+        sl, depth = todo.pop(0)
+        build = slice_builder(run, sl, changes_md, record, candidates)
+        got = run.fit("reviewer", build, 0, label=f"reviewer: {sl['name']}")
+        if got is None and len(sl["files"]) > 1 and depth < 4:
+            by = {f["path"]: f for f in run.setup["changed_files"] or []}
+            halves = chunk_slices([by[p] for p in sl["files"]], 2, f"{sl['name']}: too big for one prompt, split in code")
+            if len(halves) < 2:
+                half = len(sl["files"]) // 2
+                halves = [dict(sl, files=sl["files"][:half]), dict(sl, files=sl["files"][half:])]
+            for h in halves:
+                h["name"] = f"{sl['name']}: {h['name']}"
+                h["model"] = sl.get("model") or "sonnet"
+            run.warn(f"the reviewer prompt for {sl['name']} was too big even shortened; its {len(sl['files'])} files were split in two")
+            todo = [(h, depth + 1) for h in halves] + todo
+            continue
+        out.append((sl, build, got))
+    return out
+
+
+def review_slices(run, slices, changes_md, record, candidates):
+    s = run.setup
+    fitted = fit_slices(run, slices, changes_md, record, candidates)
+    slices = [sl for sl, _, _ in fitted]
+    run.ceilings["reviewer"] = BUDGET["reviewer"] * DEFAULT_SPEND_FACTOR * max(1, len(slices))
+    jobs = []
+    for sl, build, got in fitted:
         model, effort = model_for("reviewer", sl["model"])
-        jobs.append((sl, prompt, model, effort))
+        jobs.append((sl, build, got, model, effort))
     names = [sl["name"] for sl in slices]
 
     def step_dir(sl):
         return os.path.join(run.steps, rv.slugify("reviewer " + sl["name"]))
+
+    def one(sl, build, got, model, effort):
+        return run.run_fit("reviewer", f"reviewer: {sl['name']}", build, model, effort, step_dir(sl), first=got)
     run.phase("reviewing: " + ", ".join(names))
     results = {}
     pending = jobs
     while pending:
         limited = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=parallel()) as pool:
-            futs = {pool.submit(run.call_agent, prompt, model, effort, step_dir(sl), run.wt, BUDGET["reviewer"],
-                                TIMEOUT["reviewer"]): (sl, prompt, model, effort)
-                    for sl, prompt, model, effort in pending}
+            futs = {pool.submit(one, *job): job for job in pending}
             for fut in concurrent.futures.as_completed(futs):
-                sl, prompt, model, effort = futs[fut]
+                job = futs[fut]
+                sl, build, got, model, effort = job
                 try:
                     res = fut.result()
                 except Exception as e:   # one reviewer's crash must not lose the others' work
                     res = {"text": "", "cost": 0.0, "error": True, "model": model, "note": str(e)}
                 if res.get("limit"):     # Claude's usage limit: this reviewer runs again after the wait
-                    limited.append((sl, prompt, model, effort))
+                    limited.append(job)
                     continue
                 label = f"reviewer: {sl['name']}"
                 run.add_cost(label, res.get("model") or model, res.get("cost"), "failed" if res.get("error") else "done",
-                             run.missing_note(label, res, step_dir(sl)))
+                             run.missing_note(label, res, step_dir(sl)) or res.get("note"))
                 results[sl["name"]] = (sl, res, model, effort)
                 left = [n for n in names if n not in results]
                 if left:
                     run.phase("reviewing: " + ", ".join(left))
         if limited:
             run.wait_for_limit()
-            run.phase("reviewing: " + ", ".join(sl["name"] for sl, _, _, _ in limited))
+            run.phase("reviewing: " + ", ".join(job[0]["name"] for job in limited))
         pending = limited
     out = []
     for name in names:
@@ -1590,7 +1969,7 @@ def review_slices(run, slices, changes_md, record, candidates):
             files = list(dict.fromkeys(sl["files"]))
             run.unusable(f"reviewer: {name}")
             run.warn(f"the reviewer of {name} gave no usable answer; its {len(files)} file(s) were not reviewed")
-            run.fail(f"the reviewer of {name} failed ({len(files)} file(s) not reviewed, listed in the summary)",
+            run.fail(f"the reviewer of {name} failed ({why_words(res)}{len(files)} file(s) not reviewed, listed in the summary)",
                      f"Not reviewed, because the reviewer of {name} failed", files)
             out.append({"slice": sl, "ok": False, "findings": [], "corrections": [], "sweep": [], "flags": [], "not_verified": []})
             continue
@@ -1695,26 +2074,50 @@ def deep_check(run, changes_md, findings, flags, high_risk=()):
     rules = sorted({r for p in places for r in by_path[p["file"]].get("rule_files") or []} |
                    {r for _, f in to_rule for r in rule_files_of(run, f)})
     out = dict(empty, ran=True, unchecked=[])
-    for gi, (pl, tr, fl) in enumerate(groups):
-        label = "deep check" + (f" ({gi + 1} of {len(groups)})" if len(groups) > 1 else "")
+
+    def builder(pl, tr, fl):
+        def build(level):
+            def finding_text(f):
+                keep = {k: v for k, v in f.items() if k != "found_by"}
+                if level >= 2:   # the ruling needs the claim and its place, not the walk-through
+                    keep = {k: v for k, v in keep.items() if k not in ("steps", "fix", "path_traced", "why_it_matters")}
+                return json.dumps(keep, indent=None if level >= 2 else 2)
+            return prompt_text(
+                "deep-check", agreement=agreement_block(run.setup), base=run.base, head=run.head, method=method_block(run.setup, deep=True),
+                spec=spec_at(run.setup, level), changes=changes_at(changes_md, level),
+                rules="\n".join(f"- `{r}`" for r in rules) or "None picked.",
+                hunks="\n".join(f"- `{p['file']}:{p['start']}-{p['end']}` ({', '.join(p['kinds'])})" for p in pl) or "None.",
+                flags="\n".join(f"- `{x.get('file')}:{x.get('line')}`: {x.get('why')}" for x in fl) or "None.",
+                findings="\n\n".join(f"ref {i + 1}:\n```json\n{finding_text(f)}\n```" for i, f in tr) or "None.")
+        return build
+    queue = [(g, 0) for g in groups]
+    total_groups, gi = len(groups), 0
+    while queue:
+        (pl, tr, fl), depth = queue.pop(0)
+        gi += 1
+        label = "deep check" + (f" ({gi} of {total_groups})" if total_groups > 1 else "")
         what = sorted({k for p in pl for k in p["kinds"]})
         run.phase("deep check on " + (", ".join(KIND_WORDS.get(k, k) for k in what) + " changes" if what else "the serious findings"))
-        prompt = prompt_text(
-            "deep-check", agreement=agreement_block(run.setup), base=run.base, head=run.head, method=method_block(run.setup, deep=True),
-            spec=spec_block(run.setup), changes=changes_md,
-            rules="\n".join(f"- `{r}`" for r in rules) or "None picked.",
-            hunks="\n".join(f"- `{p['file']}:{p['start']}-{p['end']}` ({', '.join(p['kinds'])})" for p in pl) or "None.",
-            flags="\n".join(f"- `{x.get('file')}:{x.get('line')}`: {x.get('why')}" for x in fl) or "None.",
-            findings="\n\n".join(f"ref {i + 1}:\n```json\n{json.dumps({k: v for k, v in f.items() if k != 'found_by'}, indent=2)}\n```"
-                                 for i, f in tr) or "None.")
         model, effort = model_for("deep-check")
-        res = run.ask("deep-check", label, prompt, model, effort)
+        build = builder(pl, tr, fl)
+        step_dir = os.path.join(run.steps, rv.slugify(label))
+        got = run.fit("deep-check", build, 0, label=label, step_dir=step_dir)
+        if got is None and depth < 3:   # too big even shortened: split by file in code and run the halves
+            halves = split_deep(pl, tr, fl, at=0)
+            if len(halves) > 1:
+                run.warn(f"the {label} prompt was too big even shortened; its changed places were split in two")
+                total_groups += len(halves) - 1
+                queue = [(h, depth + 1) for h in halves] + queue
+                gi -= 1
+                continue
+        res = run.ask("deep-check", label, build, model, effort)
         data = extract_json(res["text"]) if not res.get("error") else None
         if not isinstance(data, dict):
             run.unusable(label)
             run.warn(f"the {label} gave no usable answer; its Critical and Major findings are not confirmed and its "
                      "money, permission, sync and migration changes were not checked")
             out["failed"] = True
+            out["why"] = out.get("why") or why_words(res)
             out["unchecked"] = list(dict.fromkeys(out["unchecked"] + [p["file"] for p in pl]))   # a file per hunk: once each
             continue
         for r in data.get("rulings") or []:
@@ -1735,7 +2138,7 @@ def deep_check(run, changes_md, findings, flags, high_risk=()):
     out["unruled"] = [i for i, _ in to_rule if i not in out["rulings"]]
     if out.get("failed"):
         n = len(out["unchecked"])
-        run.fail("the deep check failed (" + (f"{n} file(s) not checked, listed in the summary; " if n else "")
+        run.fail("the deep check failed (" + out.get("why", "") + (f"{n} file(s) not checked, listed in the summary; " if n else "")
                  + "its Critical and Major findings are not confirmed)",
                  "Not checked, because the deep check failed", out["unchecked"])
     return out
@@ -1753,9 +2156,9 @@ def rule_files_of(run, finding):
     return []
 
 
-def split_deep(places, to_rule, flags):
-    """One group, or two split by file when the input is large. A finding or flag goes with its file's group."""
-    if len(places) + len(to_rule) + len(flags) <= DEEP_SPLIT_AT:
+def split_deep(places, to_rule, flags, at=DEEP_SPLIT_AT):
+    """One group, or two split by file when the input is large (more than `at`). A finding or flag goes with its file's group."""
+    if len(places) + len(to_rule) + len(flags) <= at:
         return [(places, to_rule, flags)]
     files = []
     for p in places:
@@ -1952,11 +2355,14 @@ def settle_threads(run, record):
     now = run.head
     model, effort = model_for("settle")
     batches = [entries[i:i + SETTLE_BATCH] for i in range(0, len(entries), SETTLE_BATCH)]
+    run.ceilings["settle"] = BUDGET["settle"] * DEFAULT_SPEND_FACTOR * max(1, len(batches))
     for bi, batch in enumerate(batches):
         label = "settle threads" + (f" ({bi + 1} of {len(batches)})" if len(batches) > 1 else "")
-        prompt = prompt_text("settle", sha=now, spec=spec_block(run.setup),
-                             threads="\n\n".join(thread_block(run, i + 1, e, now) for i, e in enumerate(batch)))
-        res = run.ask("settle", label, prompt, model, effort)
+        blocks = "\n\n".join(thread_block(run, i + 1, e, now) for i, e in enumerate(batch))
+
+        def build(level, blocks=blocks):
+            return prompt_text("settle", sha=now, spec=spec_at(run.setup, level), threads=blocks)
+        res = run.ask("settle", label, build, model, effort)
         data = extract_json(res["text"]) if not res.get("error") else None
         answers = {}
         if isinstance(data, dict) and isinstance(data.get("settlements"), list):
@@ -2529,8 +2935,16 @@ def render_review(run, name, findings, ctx):
         out.append("No findings from the stages that ran, but the review is incomplete: " + "; ".join(failures) + ".")
     else:
         out.append("No findings: the reviewers found nothing that would go wrong for users.")
-    for heading, files in ctx.get("unread") or []:
-        out += ["", f"**{heading}:**", ""] + [f"- `{p}`" for p in files]
+    unread = ctx.get("unread") or []
+    lost = {p for h, fl in unread if h.startswith("Not reviewed") for p in fl}
+    if failures and lost:
+        total = len(s.get("changed_files") or [])
+        out += ["", f"**Coverage:** {max(total - len(lost), 0)} of {total} changed files were reviewed; {len(lost)} were not "
+                "(listed below). The findings of the parts that worked are kept."]
+    for heading, files in unread:
+        out += ["", f"**{heading}:**", ""] + [f"- `{p}`" for p in files[:NOT_REVIEWED_LISTED]]
+        if len(files) > NOT_REVIEWED_LISTED:
+            out.append(f"- and {len(files) - NOT_REVIEWED_LISTED} more")
     out += ["", "## Findings", ""]
     out += [render_finding(f) for f in findings] or ["None.", ""]
     if ctx["mechanical"]:
@@ -2636,6 +3050,9 @@ def _run(run):
                                              "status": "failed" if sweep_note == "no usable answer" else "done"})["note"] = sweep_note
 
     results = review_slices(run, slices, changes_md, record, candidates)
+    slices = [r["slice"] for r in results]     # a reviewer's slice may have been split again to fit its prompt
+    s["slices"] = slices
+    rv.save_setup(s)
     rate_offload(run, results)
     findings = [f for r in results for f in r["findings"]]
     flags = [x for r in results for x in r["flags"]]
@@ -2696,7 +3113,8 @@ def _run(run):
                    "settlements": settlements}, f, indent=2)
     write_record(run, record, merged, result_words(merged, run.failures), name, settlements, date)
     s["review"] = {"file": name, "findings": len(merged), "date": date, "failures": list(run.failures),
-                   "unread": [{"heading": h, "files": f} for h, f in run.unread]}
+                   "unread": [{"heading": h, "files": f[:NOT_REVIEWED_LISTED], "more": max(len(f) - NOT_REVIEWED_LISTED, 0)}
+                          for h, f in run.unread]}
     s["park_reason"] = incomplete_words(run.failures)
     if not run.replay:
         # an incomplete pass stays unfinished, so the next `review run` or `workboy retry` calls only the failed steps again

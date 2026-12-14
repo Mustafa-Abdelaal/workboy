@@ -136,10 +136,12 @@ def markdown(flags):
 
 # ---------------------------------------------------------------- the checks
 
-def check(repo, feature, main, target=None, pivot=None, dev=(), missing=(), dev_names=None):
+def check(repo, feature, main, target=None, pivot=None, dev=(), missing=(), dev_names=None, noise_guard=True):
     """The list of flags. `target`, `pivot`: None when there is none; `dev`: the development/staging branches origin has;
     `missing`: [role, branch] pairs that are not on origin; `dev_names`: every development and staging name the repo
-    uses, for telling a pivot from them (default DEV_BRANCHES)."""
+    uses, for telling a pivot from them (default DEV_BRANCHES). `noise_guard`: the review leaves out files that only came
+    in through merges of development or staging (review.py), so carrying them is not a problem for the review: those
+    flags are then info. Without it they are a warning unless the merged branch is the PR's target."""
     flags = []
 
     def attempt(what, fn, *args):
@@ -161,7 +163,7 @@ def check(repo, feature, main, target=None, pivot=None, dev=(), missing=(), dev_
     if target:
         attempt("conflicts with the target", _target_conflicts, feature, target, pivot)
     attempt("work from development or staging in the feature branch", _carried, feature, main,
-            [b for b in dict.fromkeys([target, *dev]) if b and b != main and b != feature])
+            [b for b in dict.fromkeys([target, *dev]) if b and b != main and b != feature], target, noise_guard)
     if target == main:
         attempt("what goes to production", _production, feature, main)
     if pivot:
@@ -186,8 +188,10 @@ def _looks_like_pivot(repo, feature, main, target, dev, dev_names=DEV_BRANCHES):
             found += [n for n in tips.get(p, []) if n not in found]
     hint = (f"The likely feature branch is `{found[0]}`: review that one with `workboy review start {found[0]} <PR>`."
             if found else "Review the branch it was made from instead.")
-    return [_flag("looks-like-pivot", "warn", f"`{feature}` looks like a pivot (a throwaway merge branch), not the "
-                                              f"feature branch. {hint}", found[1:])]
+    return [_flag("looks-like-pivot", "info", f"`{feature}` looks like a pivot (a throwaway merge branch made to settle "
+                                              "a conflict), not the feature branch. That is fine when the PR is opened "
+                                              "from it: the review uses the PR's own changes (the branch's own commits "
+                                              f"and conflict fixes, not what was merged in). {hint}", found[1:])]
 
 
 def _behind(repo, feature, main):
@@ -205,7 +209,7 @@ def _target_conflicts(repo, feature, target, pivot):
                   sorted(files))]
 
 
-def _carried(repo, feature, main, branches):
+def _carried(repo, feature, main, branches, target=None, noise_guard=True):
     """Work from a development or staging branch that is in the feature branch but not in main."""
     if not branches:
         return []
@@ -225,14 +229,22 @@ def _carried(repo, feature, main, branches):
 
     def words(names):
         return " / ".join(f"`{n}`" for n in names)
+    def level(names):
+        return "info" if noise_guard or target in names else "warn"
+
+    def fine(names):
+        return (" The review only looks at the branch's own changes, not at what came in from there, so this is fine."
+                if level(names) == "info" else "")
     out = []
     for names, commits in merged.items():
-        out.append(_flag("merged-dev", "warn", f"Someone merged {words(names)} into the feature branch, so it carries work "
-                                               f"that is not in `{main}`. That work reaches `{main}` with this branch.",
+        out.append(_flag("merged-dev", level(names), f"Someone merged {words(names)} into the feature branch, so it carries "
+                                                     f"work that is not in `{main}`. That work reaches `{main}` with this "
+                                                     f"branch.{fine(names)}",
                          [_subject(repo, c) for c in commits]))
     for names, commits in shared.items():
-        out.append(_flag("from-dev", "warn", f"`{feature}` was branched from {words(names)} or fast-forwarded into it: "
-                                             f"{len(commits)} commit(s) are shared and not in `{main}`.",
+        out.append(_flag("from-dev", level(names), f"`{feature}` was branched from {words(names)} or fast-forwarded into "
+                                                   f"it: {len(commits)} commit(s) are shared and not in `{main}`."
+                                                   f"{fine(names)}",
                          [_subject(repo, c) for c in commits]))
     return out
 

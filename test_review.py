@@ -431,7 +431,7 @@ class Conflicts(ReviewRepo):
         wt = s["worktree"]["path"]
         self.assertEqual(s["merge"]["result"], "auto-resolved")
         self.assertEqual(s["auto_resolved"], [{"file": "shared.txt", "lines": [[2, 3]], "model": "haiku",
-                                                  "method": "haiku, whole file"}])
+                                                  "method": "haiku, whole file", "own": True}])
         self.assertEqual(len(git("rev-list", "--parents", "-n", "1", "HEAD", cwd=wt).split()), 3)   # a merge commit
         with open(os.path.join(wt, "shared.txt")) as f:
             self.assertNotIn("<<<<<<<", f.read())
@@ -597,10 +597,132 @@ class Conflicts(ReviewRepo):
         self.assertEqual(text, "feature v2\n")
         self.assertTrue(any("no longer applies" in w for w in warnings))
 
+    def test_default_is_a_script_that_keeps_both_sides_and_never_parks(self):
+        rc, out = self.start()
+        self.assertEqual(rc, 0, out)
+        s = self.setup()
+        wt = s["worktree"]["path"]
+        self.assertEqual((s["status"], s["merge"]["result"]), ("ready", "auto-resolved"))
+        self.assertEqual([(a["file"], a["method"], a["own"]) for a in s["auto_resolved"]],
+                         [("shared.txt", "both sides (script)", True)])
+        with open(os.path.join(wt, "shared.txt")) as f:
+            text = f.read()
+        self.assertIn("feature two", text)
+        self.assertIn("main two", text)
+        self.assertNotIn("<<<<<<<", text)
+        self.assertEqual(len(git("rev-list", "--parents", "-n", "1", "HEAD", cwd=wt).split()), 3)   # merge committed
+        self.assertEqual(git("status", "--porcelain", "--untracked-files=no", cwd=wt), "")
+        self.assertTrue(any("settled by a script" in w and "shared.txt" in w for w in s["warnings"]))
+        self.assertIsNone(s["park_note"])
+
+    def test_delete_modify_conflict_takes_the_review_branchs_side(self):
+        self.g("checkout", "-q", "main")
+        write(os.path.join(self.repo, "gone.txt"), "one\n")
+        self.g("add", "-A")
+        self.g("commit", "-q", "-m", "add gone")
+        self.g("push", "-q", "origin", "main")
+        self.g("checkout", "-q", "-B", "feature/x", "origin/feature/x")
+        self.g("merge", "-q", "origin/main", "-X", "ours")   # the branch has gone.txt, then deletes it
+        self.g("rm", "-q", "gone.txt")
+        self.g("commit", "-q", "-m", "delete gone")
+        self.g("push", "-q", "origin", "feature/x")
+        self.g("checkout", "-q", "main")
+        write(os.path.join(self.repo, "gone.txt"), "one\ntwo\n")
+        self.g("commit", "-q", "-am", "main edits gone")
+        self.g("push", "-q", "origin", "main")
+        rc, out = self.start()
+        self.assertEqual(rc, 0, out)
+        s = self.setup()
+        self.assertIn(("gone.txt", "ours (delete/modify conflict)"), [(a["file"], a["method"]) for a in s["auto_resolved"]])
+        self.assertFalse(os.path.exists(os.path.join(s["worktree"]["path"], "gone.txt")))
+
     def test_ask_without_a_terminal_parks(self):
-        rc, out = self.start()   # default --on-conflict ask; the test has no terminal
+        rc, out = self.start("--on-conflict", "ask")   # the test has no terminal
         self.assertEqual(rc, 3, out)
         self.assertIn("no terminal to ask", out)
+
+
+class MergeNoise(ReviewRepo):
+    """The PR goes into development; the branch once merged staging (200 files development lacks) and has 3 own commits
+    touching 5 files. The review must look at the 5, not the 205."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_fixtures(azure_fixtures(source="pivot/x", target="development"))
+        self.g("checkout", "-q", "-b", "development", "main")
+        write(os.path.join(self.repo, "dev.txt"), "development\n")
+        self.g("add", "-A")
+        self.g("commit", "-q", "-m", "development work")
+        self.g("push", "-q", "origin", "development")
+        self.g("checkout", "-q", "-b", "staging", "main")
+        for i in range(200):
+            write(os.path.join(self.repo, "stg", f"f{i}.txt"), f"staging {i}\n")
+        self.g("add", "-A")
+        self.g("commit", "-q", "-m", "staging work")
+        self.g("push", "-q", "origin", "staging")
+        self.g("checkout", "-q", "-b", "pivot/x", "main")
+        for n, names in enumerate((("a.txt", "b.txt"), ("c.txt",), ("d.txt", "e.txt"))):
+            for name in names:
+                write(os.path.join(self.repo, "own", name), f"own {name}\n")
+            self.g("add", "-A")
+            self.g("commit", "-q", "-m", f"own {n}")
+        self.g("merge", "-q", "--no-ff", "-m", "Merge staging", "staging")
+        self.g("push", "-q", "origin", "pivot/x")
+        self.g("checkout", "-q", "main")
+
+    def start_pivot(self, *extra):
+        return self.wb("review", "start", "pivot/x", AZ_LINK, "--repo", self.repo, *extra)
+
+    def test_the_review_is_the_five_own_files_not_the_whole_diff(self):
+        rc, out = self.start_pivot()
+        self.assertEqual(rc, 0, out)
+        s = self.setup()
+        self.assertEqual(sorted(f["path"] for f in s["changed_files"]), [f"own/{x}.txt" for x in "abcde"])
+        self.assertEqual(s["noise"]["diff_files"], 205)
+        self.assertEqual(s["noise"]["kept"], 5)
+        self.assertEqual(len(s["noise"]["dropped_examples"]), 10)
+        self.assertTrue(all(x.startswith("stg/") for x in s["noise"]["dropped_examples"]))
+        self.assertTrue(any("200 of the 205 files" in w for w in s["warnings"]))
+        self.assertIn("diff against origin/development: 205 files", out)
+        self.assertIn("own files", out)
+        # the base is the PR's target, development, and it was merged in
+        self.assertEqual(s["shas"]["base"], self.g("rev-parse", "origin/development"))
+        self.assertEqual(s["shas"]["main"], self.g("rev-parse", "origin/main"))
+        self.assertTrue(os.path.isfile(os.path.join(s["worktree"]["path"], "dev.txt")))
+        with open(os.path.join(review.review_dir("777"), "SETUP.md")) as f:
+            self.assertIn("## Merge noise left out", f.read())
+
+    def test_the_branch_checks_say_info_not_warning(self):
+        rc, out = self.start_pivot()
+        self.assertEqual(rc, 0, out)
+        flags = {f["kind"]: f for f in self.setup()["branch_checks"]["flags"]}
+        self.assertEqual(flags["looks-like-pivot"]["level"], "info")
+        self.assertEqual(flags["merged-dev"]["level"], "info")
+
+    def test_a_small_diff_is_left_alone(self):
+        self.assertEqual(self.start("--setup-only")[0], 0)   # feature/x: a plain branch from main
+        self.assertIsNone(self.setup()["noise"])
+
+    def test_old_setup_without_a_base_means_main(self):
+        self.assertEqual(review.base_name({"branches": {"main": "main", "target": "development"}}), "main")
+
+    def test_ceiling_cuts_to_the_riskiest_kinds(self):
+        files = [{"path": f"tests/t{i}.php", "old_path": None} for i in range(500)] + \
+                [{"path": f"app/Services/WalletService{i}.php", "old_path": None} for i in range(30)]
+        own = {f["path"] for f in files}   # everything is the branch's own: only the ceiling can cut
+        with mock.patch.object(review, "MAX_REVIEW_FILES", 100):
+            kept, noise = review.apply_noise_filter(files, own, [], review.DEFAULT_KINDS)
+        self.assertEqual(len(kept), 100)
+        self.assertEqual(sum(1 for f in kept if "Wallet" in f["path"]), 30)
+        self.assertTrue(noise["cut"])
+        self.assertIn("NOT complete", noise["why"])
+
+    def test_a_renamed_own_file_survives_the_filter(self):
+        files = [{"path": f"stg/f{i}.txt", "old_path": None} for i in range(200)] + \
+                [{"path": "new/name.txt", "old_path": "old/name.txt"}]
+        kept, noise = review.apply_noise_filter(files, {"new/name.txt"}, [], review.DEFAULT_KINDS)
+        self.assertEqual([f["path"] for f in kept], ["new/name.txt"])
+        self.assertEqual(noise["diff_files"], 201)
 
 
 RECORD_TEXT = textwrap.dedent("""\

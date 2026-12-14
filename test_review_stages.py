@@ -1243,7 +1243,8 @@ class Reparse(Repo):
         review = self.read(setup["review"]["file"])
         self.assertIn("no saved answer for the planner", review)
         self.assertIn("| planner | sonnet | 0.00 | failed: no saved answer |", review)
-        self.assertIn("INCOMPLETE: the planner failed", review)
+        self.assertNotIn("INCOMPLETE", review)   # the planner failing is a warning: the earlier slices (or a code split) cover every file
+        self.assertIn("the planner gave no usable answer", review)
 
     def test_an_older_pass_without_a_record_copy(self):
         self.first_pass()
@@ -1420,3 +1421,164 @@ class LimitAndReuse(Repo):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- the size guard, retries, spend ceiling and code split
+
+def many_files(n, lines=20):
+    tops = ["app/Services", "app/Http/Controllers", "app/Livewire", "tests/Feature", "database/migrations"]
+    return [{"path": f"{tops[i % len(tops)]}/Thing{i}.php" if "tests" not in tops[i % len(tops)] else f"tests/Feature/Thing{i - 3}Test.php",
+             "status": "M", "added": lines, "deleted": 0, "kinds": [], "rule_files": []} for i in range(n)]
+
+
+def ok(text="{}", cost=0.1, **over):
+    return dict({"text": text, "cost": cost, "error": False, "model": "sonnet", "seconds": 1}, **over)
+
+
+class SizeGuard(Repo):
+    def agent(self, *answers):
+        calls = []
+
+        def call(prompt, model, effort, step_dir, cwd, budget, timeout):
+            calls.append({"prompt": prompt, "budget": budget})
+            return answers[min(len(calls), len(answers)) - 1]
+        call.calls = calls
+        return call
+
+    def test_planner_failure_splits_5000_files_in_code(self):
+        run = self.run_obj()
+        files = many_files(5000)
+        run.setup["changed_files"] = files
+        with mock.patch.object(rs, "call_agent", self.agent({"text": "", "cost": 0.0, "error": True, "model": "sonnet"})) as call:
+            slices = rs.plan_slices(run, "")
+        got = [p for sl in slices for p in sl["files"]]
+        self.assertEqual(sorted(got), sorted(f["path"] for f in files))        # every file once
+        self.assertGreater(len(slices), 1)
+        self.assertLessEqual(len(slices), rs.MAX_FALLBACK_SLICES)
+        self.assertEqual(run.failures, [])                                      # a warning, not INCOMPLETE
+        self.assertTrue(any("split in code" in w for w in run.warnings))
+        self.assertLessEqual(rs.est_tokens(call.calls[0]["prompt"]), rs.TOKEN_CEILING["planner"])   # the planner prompt was shrunk
+        table = rs.stats_block(files, rs.MAX_LEVEL)
+        self.assertIn(f"{5000 - rs.STATS_ROWS_AT_MAX} more files not listed", table)   # the last shrink step trims the table
+
+    def test_code_split_keeps_tests_with_their_code_and_small_prs_stay_whole(self):
+        files = [{"path": "app/Services/OrderService.php", "added": 5, "deleted": 0},
+                 {"path": "app/Http/Controllers/PayController.php", "added": 5, "deleted": 0},
+                 {"path": "tests/Feature/OrderServiceTest.php", "added": 5, "deleted": 0}]
+        self.assertEqual(len(rs.fallback_slices(files)), 1)
+        chunks = rs.split_files(files * 1, 2)
+        together = [c for c in chunks if any("OrderService.php" in f["path"] for f in c)][0]
+        self.assertTrue(any("OrderServiceTest" in f["path"] for f in together))
+
+    def test_a_planner_slice_with_thousands_of_files_is_split(self):
+        files = many_files(3000)
+        raw = [{"name": "everything", "files": [f["path"] for f in files], "model": "sonnet"}]
+        out = rs.enforce_size(files, rs.bound_slices(raw, files))
+        self.assertTrue(1 < len(out) <= rs.MAX_FALLBACK_SLICES)
+        self.assertEqual(sorted(p for sl in out for p in sl["files"]), sorted(f["path"] for f in files))
+
+    def test_over_size_prompt_is_shrunk_and_then_sent(self):
+        run = self.run_obj()
+        sizes = []
+
+        def build(level):
+            sizes.append(level)
+            return "x" * (int(rs.TOKEN_CEILING["planner"] * rs.CHARS_PER_TOKEN) + 10 if level < 2 else 1000)
+        with mock.patch.object(rs, "call_agent", self.agent(ok())) as call:
+            res = run.ask("planner", "planner", build)
+        self.assertEqual(sizes, [0, 1, 2])
+        self.assertEqual(len(call.calls), 1)
+        self.assertIn("shortened to fit the size limit (step 2 of 3)", call.calls[0]["prompt"])
+        self.assertFalse(res["error"])
+
+    def test_a_prompt_too_big_at_every_step_is_not_sent(self):
+        run = self.run_obj()
+        with mock.patch.object(rs, "call_agent", self.agent(ok())) as call:
+            res = run.ask("planner", "planner", lambda level: "x" * 3_000_000)
+        self.assertEqual(call.calls, [])
+        self.assertTrue(res["error"] and res["too_big"])
+
+    def test_budget_exhausted_is_retried_once_with_double_the_budget(self):
+        run = self.run_obj()
+        spent = {"text": "", "cost": 1.0, "error": True, "model": "sonnet", "subtype": "error_max_budget_usd"}
+        with mock.patch.object(rs, "call_agent", self.agent(spent, ok("{}", 0.4))) as call:
+            res = run.ask("planner", "planner", lambda level: f"prompt at step {level}")
+        self.assertEqual([c["budget"] for c in call.calls], [1.0, 2.0])
+        self.assertIn("step 1", call.calls[1]["prompt"])
+        self.assertEqual(res["cost"], 1.4)
+        self.assertFalse(res["error"])
+        self.assertIn("out of budget", run.setup["stages"]["planner"]["note"])
+        self.assertEqual(run.setup["stages"]["planner"]["cost_usd"], 1.4)
+
+    def test_a_second_budget_failure_is_not_retried_again(self):
+        run = self.run_obj()
+        spent = {"text": "", "cost": 1.0, "error": True, "model": "sonnet", "subtype": "error_max_budget_usd"}
+        with mock.patch.object(rs, "call_agent", self.agent(spent)) as call:
+            res = run.ask("planner", "planner", lambda level: "p")
+        self.assertEqual(len(call.calls), 2)
+        self.assertTrue(res["error"])
+
+    def test_prompt_too_long_is_retried_once_one_step_shorter(self):
+        run = self.run_obj()
+        long = {"text": "API Error: 400 Prompt is too long: 1076803 tokens > 1000000", "cost": 0.0, "error": True, "model": "sonnet"}
+        with mock.patch.object(rs, "call_agent", self.agent(long, ok())) as call:
+            res = run.ask("reviewer", "reviewer: x", lambda level: "short" if level else "long")
+        self.assertEqual(len(call.calls), 2)
+        self.assertTrue(call.calls[1]["prompt"].startswith("short"))
+        self.assertFalse(res["error"])
+        self.assertEqual(res["retried"], 1)
+
+    def test_spend_ceiling_stops_a_stage_with_a_named_failure(self):
+        run = self.run_obj()
+        spent = {"text": "", "cost": 12.0, "error": True, "model": "opus", "subtype": "error_max_budget_usd"}
+        with mock.patch.object(rs, "call_agent", self.agent(spent)) as call:
+            res = run.ask("deep-check", "deep check", lambda level: "p")
+            self.assertEqual(len(call.calls), 1)                              # 12 spent of 18: no bigger retry fits
+            self.assertIn("ran out of its $12.00 budget", res["stopped"])
+            self.assertIn("$12.00 spent", res["stopped"])
+            again = run.ask("deep-check", "deep check (2)", lambda level: "p")
+            self.assertEqual(len(call.calls), 2)                              # the second call still has some room
+        run.spent["deep-check"] = 18.5
+        with mock.patch.object(rs, "call_agent", self.agent(ok())) as call:
+            res = run.ask("deep-check", "deep check (3)", lambda level: "p")
+        self.assertEqual(call.calls, [])                                      # over the ceiling: nothing is called
+        self.assertTrue(res["stopped"])
+        self.assertTrue(any("did not run to the end" in w for w in run.warnings))
+        self.assertTrue(again["error"])
+
+    def test_a_failed_chunk_keeps_the_findings_of_the_others(self):
+        run = self.run_obj()
+        a = {"name": "wallet", "files": ["app/Services/WalletService.php"], "model": "sonnet", "rule_files": [], "why": ""}
+        b = {"name": "newthing", "files": ["app/Services/NewThing.php"], "model": "sonnet", "rule_files": [], "why": ""}
+
+        def call(prompt, model, effort, step_dir, cwd, budget, timeout):
+            if "You are reviewing part of a pull request: newthing" in prompt:
+                return {"text": "", "cost": 0.1, "error": True, "model": model}
+            return ok(json.dumps({"findings": [finding()]}))
+        with mock.patch.object(rs, "call_agent", call):
+            out = rs.review_slices(run, [a, b], "", {"findings": []}, [])
+        self.assertEqual([r["ok"] for r in out], [True, False])
+        self.assertEqual(len(out[0]["findings"]), 1)
+        self.assertEqual(len(run.failures), 1)
+        self.assertEqual(run.unread[0][1], ["app/Services/NewThing.php"])
+
+    def test_not_reviewed_list_is_capped_and_coverage_said(self):
+        run = self.run_obj()
+        run.setup["changed_files"] = many_files(100)
+        lost = [f["path"] for f in run.setup["changed_files"][:70]]
+        run.fail("the reviewer of X failed (70 file(s) not reviewed, listed in the summary)", "Not reviewed, because X failed", lost)
+        ctx = {"warnings": [], "who": [], "failures": run.failures, "unread": run.unread, "mechanical": [], "rejected": [],
+               "dropped": [], "not_verified": [], "not_raised": [], "settlements": [], "settle_ran": False}
+        text = rs.render_review(run, "REVIEW-x.md", [], ctx)
+        self.assertEqual(text.count("- `app/") + text.count("- `tests/") + text.count("- `database/"), rs.NOT_REVIEWED_LISTED)
+        self.assertIn(f"- and {70 - rs.NOT_REVIEWED_LISTED} more", text)
+        self.assertIn("30 of 100 changed files were reviewed; 70 were not", text)
+
+    def test_noise_and_script_merge_notes_reach_the_prompts(self):
+        setup = dict(self.setup, noise={"diff_files": 5653, "kept": 40, "dropped_examples": ["a/b.php"], "why": "merge noise"},
+                     auto_resolved=[{"file": "app/X.php", "method": "both sides (script)", "lines": []}])
+        text = rs.spec_at(setup)
+        self.assertIn("5653", text)
+        self.assertIn("Do not go looking for the dropped files with git", text)
+        self.assertIn("merge residue", text)
+        self.assertNotIn("merge residue", rs.spec_at(self.setup))                     # old setups: no keys, no note

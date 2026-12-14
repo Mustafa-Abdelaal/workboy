@@ -1,14 +1,16 @@
 """`workboy review`, part 1: everything the script does before any agent reads code.
 
     workboy review start <feature branch> <PR id or link> [--spec <file or text>] [--checks]
-                         [--target B] [--pivot B] [--main B] [--on-conflict ask|park|haiku] [--repo <path>] [--dry-run]
+                         [--target B] [--pivot B] [--main B] [--on-conflict auto|ask|park|haiku] [--repo <path>] [--dry-run]
     workboy review resume <key>
 
 Steps (the plan's "What the script does"): read the PR and its work items and comment threads (Azure DevOps through
 the `az` CLI, GitHub through `gh`); pick the review key (work item id, else the branch slug); create a worktree of the
-feature branch on a local branch `review/<slug>` with no upstream; merge the latest `origin/<main>` into it (a
-conflict parks, asks or goes to Haiku; the diff is against main too, while the target and an optional pivot branch are
-only checked by branchcheck.py); confirm the per-worktree environment and its own test database; refresh the
+feature branch on a local branch `review/<slug>` with no upstream; merge the latest `origin/<target>` (the branch the PR
+goes into; `origin/<main>` when the PR has no target on origin) into it, as the PR itself would (a conflict is resolved
+by a script keeping both sides, or parks, asks or goes to Haiku); the diff is against that same branch, and merge noise
+(files that only came in through merges of development or staging) is filtered out, see own_files and
+apply_noise_filter; an optional pivot branch is only checked by branchcheck.py; confirm the per-worktree environment and its own test database; refresh the
 code graph; sort the changed files into kinds and pick rule files; list the entry points the change reaches; run the
 checks only with --checks. Everything lands in `<data dir>/reviews/<key>/setup.json` (for the agent stages built later)
 and a plain `SETUP.md` for the owner. Status goes to `<data dir>/runs/` with kind "review".
@@ -19,6 +21,7 @@ The review worktree never pushes: its branch has no upstream and nothing here ru
 import argparse
 import datetime
 import difflib
+import fnmatch
 import hashlib
 import html
 import json
@@ -27,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import urlparse
 
@@ -40,7 +44,15 @@ import workboy as fm
 SETUP_VERSION = 1
 RUN_PREFIX = "rv-"                 # run slug of a review: rv-<key>, inside workboy's 24-character slug limit
 BRANCH_PREFIX = "review/"
-ON_CONFLICT = ("ask", "park", "haiku")
+ON_CONFLICT = ("auto", "ask", "park", "haiku")
+DEFAULT_ON_CONFLICT = "auto"
+MAX_REVIEW_FILES = 400             # a review never goes on with more files than this, whatever the diff says
+NOISE_RATIO = 3                    # the diff is merge noise when it holds more than this many times the branch's own files...
+NOISE_MIN_FILES = 150              # ...and more than this many files
+# kinds in the order they are kept when a review still has too many files (most risky first)
+RISK_ORDER = ("money", "auth", "migration", "api", "livewire", "job", "model", "service", "config", "view", "other", "test")
+GENERATED_GLOBS = ("*.min.js", "*.min.css", "*.map", "public/vendor/*", "public/build/*", "graphify-out/*",
+                   "storage/*", "bootstrap/cache/*", "*.snap")   # generated files: the review branch's version is taken
 MERGE_CONFLICT_CATEGORY = "merge-conflict"
 CONFLICT_MODEL = "haiku"           # overrides the category's own model for this job
 CONFLICT_BUDGET_USD = 0.5
@@ -440,10 +452,10 @@ def save_setup(setup):
 
 # keys an older workboy may not have written; a setup.json without them gets these values when it is read
 SETUP_DEFAULTS = {"version": SETUP_VERSION, "status": "parked", "phase": None, "created": None, "created_epoch": None,
-                  "updated": None, "on_conflict": "ask", "checks_requested": False, "target_override": None,
+                  "updated": None, "on_conflict": DEFAULT_ON_CONFLICT, "checks_requested": False, "target_override": None,
                   "pivot_override": None, "main_override": None, "branches": None, "branch_checks": None, "spec": None,
                   "focus": None,
-                  "work_items": [], "threads": [], "shas": {}, "merge": None, "auto_resolved": [], "environment": None,
+                  "work_items": [], "threads": [], "shas": {}, "merge": None, "auto_resolved": [], "noise": None, "environment": None,
                   "graph": None, "changed_files": None, "rules": None, "entry_points": None, "checks": None,
                   "warnings": [], "park_reason": None, "park_note": None, "cost_usd": 0.0, "pr": {}}
 # what a setup.json must hold to be carried on; without one of them it is rebuilt from RECORD.md and the PR
@@ -617,6 +629,8 @@ def fetch_branches(setup):
     b["dev"] = branchcheck.dev_branches(heads, b["main"], cfg.get("development_branch"), cfg.get("staging_branch"))
     b["dev_names"] = dev_names
     b["missing"] = [[role, b[role]] for role in ("target", "pivot") if b[role] and b[role] not in heads]
+    # the branch the review merges in and diffs against: the PR's target when origin has it, else main
+    b["base"] = b["target"] if b["target"] and b["target"] in heads else b["main"]
     wanted = [b["feature"], b["main"], b["target"], b["pivot"], *b["dev"]]
     if b["feature"].startswith("pivot/"):
         wanted += sorted(heads)   # to find the branch this pivot was made from
@@ -625,6 +639,13 @@ def fetch_branches(setup):
     fetch(main_dir, wanted)
     setup["branches"] = b
     return b
+
+
+def base_name(setup):
+    """The branch the review merges in and diffs against: the PR's target; main when the PR has none on origin. A
+    setup.json from before this existed has no "base" and meant main."""
+    b = setup["branches"]
+    return b.get("base") or b["main"]
 
 
 def check_branches(setup, show=True):
@@ -665,8 +686,9 @@ def create_worktree(profile, setup, reuse=False):
     rec = profile.provision(fm, slug, f"origin/{setup['feature_branch']}", wt["branch"], rp["path"], **extra)
     # a branch made from a remote-tracking branch tracks it by default: a review branch must have no upstream
     git(rp["path"], "branch", "--unset-upstream", wt["branch"])
-    # the run's base is main, so the profile's "changed files" (PHPStan, pint) mean what this branch changes
-    rec["base"] = f"origin/{setup['branches']['main']}"
+    # the run's base is the diff base (the PR's target), so the profile's "changed files" (PHPStan, pint) mean what this
+    # branch changes
+    rec["base"] = f"origin/{base_name(setup)}"
     rec["review"] = setup["key"]
     fm.save_run(common, rec)
     wt["path"] = rec["path"]
@@ -798,7 +820,7 @@ def conflicted_files(wt):
 
 
 def merge_target(wt, target, label):
-    """Merge origin/<target> (the main branch) into the worktree. Returns ("up-to-date"|"clean", []) or ("conflict", files)."""
+    """Merge origin/<target> (the branch the review is based on) into the worktree. Returns ("up-to-date"|"clean", []) or ("conflict", files)."""
     if git(wt, "merge-base", "--is-ancestor", f"origin/{target}", "HEAD").returncode == 0:
         return "up-to-date", []
     p = git(wt, "merge", "--no-ff", "--no-edit", "-m", f"Merge origin/{target} into {label} (workboy review, local only)",
@@ -1043,6 +1065,67 @@ def resolve_with_model(wt, files, steps_dir):
     return done, cost, None
 
 
+# ---- the script resolves conflicts (the default: nothing is ever pushed or kept, it only has to be good enough to read)
+
+SCRIPT_METHOD = "both sides (script)"
+
+
+def stage_blob(wt, stage, rel):
+    """The bytes of a conflicted file at a merge stage (1 base, 2 review branch, 3 the merged-in branch); None when that
+    side has no such file."""
+    p = subprocess.run(["git", "-C", wt, "show", f":{stage}:{rel}"], capture_output=True)
+    return p.stdout if p.returncode == 0 else None
+
+
+def take_ours(wt, rel):
+    """Keep the review branch's version of a path (or its absence). True when done."""
+    if stage_blob(wt, 2, rel) is None:
+        return git(wt, "rm", "--quiet", "--force", "--", rel).returncode == 0
+    return git(wt, "checkout", "--ours", "--", rel).returncode == 0 and git(wt, "add", "--", rel).returncode == 0
+
+
+def resolve_with_script(wt, files):
+    """Resolve every conflicted file without a model and commit the merge locally. Text files keep both sides
+    (`git merge-file --union`); lock files, generated files and binaries take the review branch's version; a file deleted
+    on one side and changed on the other takes the review branch's side too. Returns (auto_resolved, problem): problem
+    is None on success, else why the merge could not be completed (the caller aborts it and parks)."""
+    done = []
+    for rel in files:
+        base = os.path.basename(rel)
+        why = ("lock file" if base in LOCK_FILES else
+               "generated file" if any(fnmatch.fnmatch(rel, g) for g in GENERATED_GLOBS) else None)
+        ours, theirs = stage_blob(wt, 2, rel), stage_blob(wt, 3, rel)
+        if why is None and (ours is None or theirs is None):
+            why = "delete/modify conflict"
+        elif why is None and (b"\0" in ours or b"\0" in theirs):
+            why = "binary file"
+        if why is None:
+            base_blob = stage_blob(wt, 1, rel) or b""
+            with tempfile.TemporaryDirectory() as d:
+                paths = []
+                for name, blob in (("ours", ours), ("base", base_blob), ("theirs", theirs)):
+                    paths.append(os.path.join(d, name))
+                    with open(paths[-1], "wb") as f:
+                        f.write(blob)
+                p = subprocess.run(["git", "-C", wt, "merge-file", "-p", "--union", *paths], capture_output=True)
+            if p.returncode < 0 or p.returncode > 127:
+                why = "script merge failed"
+            else:
+                with open(os.path.join(wt, rel), "wb") as f:
+                    f.write(p.stdout)
+                if git(wt, "add", "--", rel).returncode != 0:
+                    return done, f"{rel}: could not stage the merged file"
+                done.append({"file": rel, "lines": [], "model": "none", "method": SCRIPT_METHOD})
+                continue
+        if not take_ours(wt, rel):
+            return done, f"{rel}: could not take the review branch's version ({why})"
+        done.append({"file": rel, "lines": [], "model": "none", "method": f"ours ({why})"})
+    p = git(wt, "commit", "--no-edit", "--no-verify")
+    if p.returncode != 0:
+        return done, f"the merge commit failed: {(p.stderr or p.stdout).strip()[-300:]}"
+    return done, None
+
+
 # ---- parking
 
 def park_why(setup, files, reason=None):
@@ -1058,7 +1141,7 @@ def write_park_note(setup, files, reason=None, resume=None):
         f.write(f"# Parked: review {setup['key']} ({os.path.basename(setup['repo']['path'])})\n\n"
                 f"- PR: {pr.get('id')} {pr.get('title')} ({pr.get('url')})\n"
                 f"- Feature branch: {setup['feature_branch']}, target: {pr.get('target_branch')}, "
-                f"main (merged into the review): {(setup.get('branches') or {}).get('main')}\n"
+                f"merged into the review: {(setup.get('branches') or {}).get('base') or (setup.get('branches') or {}).get('main')}\n"
                 f"- Why: {park_why(setup, files, reason)}\n"
                 f"- Worktree (kept): {setup['worktree']['path']}\n"
                 f"- {'Resume' if reason else 'Resume once the author has pushed'}: {resume or resume_cmd(setup)}\n")
@@ -1130,6 +1213,63 @@ def changed_files(wt, target_ref):
             files[path]["added"] = int(a) if a.isdigit() else None
             files[path]["deleted"] = int(d) if d.isdigit() else None
     return [files[p] for p in order]
+
+
+def own_files(wt, feature_ref, not_refs):
+    """The files the branch's authors touched themselves: files of non-merge commits reachable from `feature_ref` but
+    from none of `not_refs` (main, the target, development, staging), plus files of merge commits whose result differs
+    from every parent (a conflict somebody resolved by hand). Files that only came in by merging those branches are not
+    in it. A set of paths (the new path for a rename)."""
+    refs = [r for r in dict.fromkeys(not_refs) if rev(wt, r)]
+    cmd = ("log", "--format=", "--name-only", "-z", feature_ref, "--not", *refs)
+    out = set()
+    for extra in (("--no-merges",), ("--merges", "--cc")):
+        p = git(wt, cmd[0], *extra, *cmd[1:])
+        if p.returncode != 0:
+            raise ReviewError(f"git log failed while finding the branch's own files: {(p.stderr or '').strip()[-300:]}")
+        out |= {x for x in p.stdout.split("\0") if x.strip("\n")}
+    return {x.strip("\n") for x in out}
+
+
+def risk_rank(f, table):
+    ks = kinds_of(f["path"], table)
+    return min((RISK_ORDER.index(k) if k in RISK_ORDER else RISK_ORDER.index("other") for k in ks), default=len(RISK_ORDER))
+
+
+def apply_noise_filter(files, own, auto_resolved, table):
+    """(files kept, noise or None). `files` is the diff against the base branch, `own` the branch's own files.
+    1. a diff more than NOISE_RATIO times the own files and over NOISE_MIN_FILES is merge noise: only the own files stay;
+    2. a file a script merged for a conflict that is not the branch's own is noise too;
+    3. whatever is still over MAX_REVIEW_FILES is cut to the own files, then to the riskiest kinds. Nothing goes on with
+    thousands of files. `noise` is {"diff_files", "kept", "dropped_examples", "why", "cut"} for the setup file."""
+    n = len(files)
+    in_own = lambda f: f["path"] in own or (f.get("old_path") or "") in own   # noqa: E731
+    kept, reasons, cut = list(files), [], False
+    if n > NOISE_MIN_FILES and n > NOISE_RATIO * len(own):
+        kept = [f for f in kept if in_own(f)]
+        reasons.append(f"The diff against the target has {n} files, but the branch's own commits touch only {len(own)}. "
+                       "The rest came in by merging development or staging into the branch, so they are left out")
+    noisy = {a["file"] for a in auto_resolved if not a.get("own")}
+    if noisy & {f["path"] for f in kept}:
+        kept = [f for f in kept if f["path"] not in noisy]
+        reasons.append(f"{len(noisy)} file(s) had a merge conflict that a script settled and are not the branch's own work, "
+                       "so they are left out")
+    if len(kept) > MAX_REVIEW_FILES:
+        if len(kept) == n:
+            kept = [f for f in kept if in_own(f)]
+        if len(kept) > MAX_REVIEW_FILES:
+            kept = sorted(kept, key=lambda f: risk_rank(f, table))[:MAX_REVIEW_FILES]
+            cut = True
+            reasons.append(f"STILL MORE THAN {MAX_REVIEW_FILES} FILES: only the {MAX_REVIEW_FILES} riskiest kinds (money, "
+                           "auth, migrations, API...) are reviewed; the review is NOT complete")
+        else:
+            reasons.append(f"more than {MAX_REVIEW_FILES} files is too many to review, so only the branch's own files stay")
+    if len(kept) == n:
+        return files, None
+    keep = {f["path"] for f in kept}
+    dropped = [f["path"] for f in files if f["path"] not in keep]
+    return [f for f in files if f["path"] in keep], {"diff_files": n, "kept": len(kept), "dropped_examples": dropped[:10],
+                                                      "why": ". ".join(reasons) + ".", "cut": cut}
 
 
 def parse_rules_index(text):
@@ -1491,8 +1631,9 @@ def write_setup_md(setup):
          + (f" ({setup.get('park_reason')})" if setup.get("park_reason") else "") + ".", ""]
     b = setup.get("branches") or {}
     if b:
-        L += [f"Reviewed: `{b['feature']}` with the latest `{b['main']}` merged in; changes are counted against "
-              f"`{b['main']}`." + (f" Pivot (the throwaway merge branch): `{b['pivot']}`." if b.get("pivot") else ""), ""]
+        bn = b.get("base") or b["main"]
+        L += [f"Reviewed: `{b['feature']}` with the latest `{bn}` merged in; changes are counted against "
+              f"`{bn}`." + (f" Pivot (the throwaway merge branch): `{b['pivot']}`." if b.get("pivot") else ""), ""]
     if setup.get("branch_checks") is not None:
         L += ["## Branch checks"] + branchcheck.markdown(setup["branch_checks"]["flags"]) + [""]
     wis = setup.get("work_items") or []
@@ -1504,15 +1645,19 @@ def write_setup_md(setup):
     L += ["", "## Worktree", f"- Path: {(setup.get('worktree') or {}).get('path')}",
           f"- Local branch `{(setup.get('worktree') or {}).get('branch')}`, no upstream (it never pushes)."]
     if m:
-        what = {"up-to-date": "already had the latest main branch; nothing merged",
-                "clean": "the latest main branch merged in without conflicts",
-                "auto-resolved": "the latest main branch merged in; Haiku resolved conflicts (listed below)",
+        what = {"up-to-date": "already had the latest base branch; nothing merged",
+                "clean": "the latest base branch merged in without conflicts",
+                "auto-resolved": "the latest base branch merged in; conflicts were resolved automatically (listed below)",
                 "conflict-parked": "merge conflicts; parked until the author fixes them"}.get(m.get("result"), m.get("result"))
         L.append(f"- Merge: {what}.")
     for a in setup.get("auto_resolved") or []:
-        if a.get("method") == "ours (lock file)":
-            L.append(f"  - {a['file']}: taken from the review branch ({a['method']}), not merged; it may not match the merged "
-                     "dependency file")
+        if str(a.get("method", "")).startswith("ours"):
+            L.append(f"  - {a['file']}: taken from the review branch ({a['method']}), not merged; it may not match the "
+                     "merged result")
+            continue
+        if a.get("method") == SCRIPT_METHOD:
+            L.append(f"  - {a['file']}: both sides kept by a script" + (" (a file this branch changed itself: read it with "
+                     "care)" if a.get("own") else " (merge noise, not part of this review)"))
             continue
         L.append(f"  - {a['file']} lines {', '.join(f'{x}-{y}' for x, y in a['lines']) or '(none)'}: a finding here may "
                  "come from the automatic conflict fix, not the author")
@@ -1523,6 +1668,10 @@ def write_setup_md(setup):
     g = setup.get("graph") or {}
     if g:
         L.append(f"- Code graph: {g.get('status')}" + (f" ({g.get('note')})" if g.get("note") else ""))
+    nz = setup.get("noise")
+    if nz:
+        L += ["", "## Merge noise left out", nz.get("why") or "", f"{nz.get('diff_files')} files differ from the target, "
+              f"{nz.get('kept')} are reviewed. Left out, for example: " + ", ".join(f"`{x}`" for x in nz.get("dropped_examples") or []) + "."]
     files = setup.get("changed_files")
     if files is not None:
         added = sum(f.get("added") or 0 for f in files)
@@ -1687,13 +1836,16 @@ def print_dry_run(main_dir, profile, loc, pr, work, threads, key, args):
         heads = set()
     b = plan_branches(main_dir, pr, args.branch, args.pivot, args.main, heads)
     say("would:")
+    base = b["target"] if b["target"] and b["target"] in heads else b["main"]
     say("  1. git fetch origin " + " ".join(dict.fromkeys(x for x in (args.branch, b["main"], b["target"], b["pivot"]) if x))
         + (f" (pivot: {b['pivot']})" if b["pivot"] else ""))
     say(f"  2. create the worktree of run {slug} on local branch {branch} from origin/{args.branch}, no upstream"
         + ("; for PMS also its own php container and databases (test database rx_run_" + slug.replace('-', '_') + "_test)"
            if profile.NAME == "pms" else ""))
-    say(f"  3. merge origin/{b['main']} into it; on conflict: {args.on_conflict}; then check the branches")
-    say("  4. confirm the environment, refresh the code graph, sort the changed files, pick rule files, list entry points")
+    say(f"  3. merge origin/{base} (the PR's target, as the PR itself would; main when there is none) into it; on conflict: "
+        f"{args.on_conflict}; then check the branches")
+    say(f"  4. confirm the environment, refresh the code graph, list the changed files against origin/{base} (files that only "
+        "came in through merges of development or staging are dropped), sort them, pick rule files, list entry points")
     say(f"  5. checks: {'run' if args.checks else CHECKS_SKIPPED}")
     say(f"  6. write {setup_path(key)} and SETUP.md")
     say("dry run: nothing was created")
@@ -1716,11 +1868,16 @@ def new_setup(main_dir, common, profile, loc, pr, work, threads, key, args):
             "cost_usd": 0.0}
 
 
+def add_warning(setup, text):
+    if text not in setup["warnings"]:
+        setup["warnings"].append(text)
+
+
 def continue_from_merge(setup, profile, on_conflict, reset_to=None):
     """Steps 4 to 10 on an existing worktree. Returns 0 when ready, 3 when parked. `reset_to` (resume): the review
     branch first moves to that ref, the feature branch as the author has pushed it now (local only)."""
     rp, wt = setup["repo"], setup["worktree"]
-    main_dir, path, base = rp["path"], wt["path"], setup["branches"]["main"]
+    main_dir, path, base = rp["path"], wt["path"], base_name(setup)
     rec = fm.load_run(rp["common"], wt["run_slug"])
     set_phase(setup, "merge")
     check_branches(setup)
@@ -1734,7 +1891,21 @@ def continue_from_merge(setup, profile, on_conflict, reset_to=None):
         result, files = merge_target(path, base, wt["branch"])
         if result == "conflict":
             choice = ask_on_conflict(files) if on_conflict == "ask" else on_conflict
-            if choice == "haiku":
+            if choice == "auto":
+                say(f"merge conflicts in {len(files)} file(s); resolving them with a script that keeps both sides")
+                done, problem = resolve_with_script(path, files)
+                if problem:
+                    git(path, "merge", "--abort")
+                    setup["warnings"].append(f"the script could not complete the merge ({problem}); parked instead")
+                    park(setup, files, f"the merge of origin/{base} could not be completed by the script ({problem}); "
+                         "the merge was dropped. Fix it by hand or ask the author, then resume with the command below",
+                         f"{resume_cmd(setup)} --on-conflict haiku")
+                    return 3
+                setup["auto_resolved"] = done
+                for a in done:
+                    say(f"  conflict resolved: {a['file']}: {a['method']}")
+                result = "auto-resolved"
+            elif choice == "haiku":
                 say(f"merge conflicts in {len(files)} file(s); asking Haiku to resolve them")
                 done, cost, problem = resolve_with_model(path, files, os.path.join(review_dir(setup["key"]), "conflicts"))
                 setup["cost_usd"] = round(setup.get("cost_usd", 0.0) + cost, 4)
@@ -1763,7 +1934,7 @@ def continue_from_merge(setup, profile, on_conflict, reset_to=None):
     base_ref = f"origin/{base}"
     target = setup["branches"]["target"]
     setup["merge"] = {"result": result, "conflicted_files": files, "base_ref": base_ref}
-    setup["shas"] = {"base": rev(path, base_ref), "target": rev(path, f"origin/{target}") if target else None,
+    setup["shas"] = {"base": rev(path, base_ref), "main": rev(path, f"origin/{setup['branches']['main']}"), "target": rev(path, f"origin/{target}") if target else None,
                      "feature": rev(path, f"origin/{setup['feature_branch']}"), "head": rev(path, "HEAD"),
                      "merge_base": git(path, "merge-base", base_ref, "HEAD").stdout.strip()}
     setup["park_reason"] = None
@@ -1784,13 +1955,32 @@ def continue_from_merge(setup, profile, on_conflict, reset_to=None):
     set_phase(setup, "changed-files")
     files = changed_files(path, base_ref)
     conf = review_config(main_dir, profile)
+    say(f"diff against origin/{base}: {len(files)} files")
+    br = setup["branches"]
+    own = own_files(path, f"origin/{setup['feature_branch']}",
+                    [f"origin/{x}" for x in (br["main"], base, br.get("target"), *(br.get("dev") or ())) if x])
+    say(f"the branch's own files (its authors' commits, not merges of other branches): {len(own)}")
+    for a in setup.get("auto_resolved") or []:
+        a["own"] = a["file"] in own
+    mine = [a["file"] for a in setup.get("auto_resolved") or [] if a.get("method") == SCRIPT_METHOD and a["own"]]
+    if mine:
+        add_warning(setup, "A merge conflict in " + ", ".join(mine) + " was settled by a script that keeps both sides, so "
+                    "these files may hold doubled lines or code that does not belong together. A finding there may come "
+                    "from the script, not the author")
+    files, noise = apply_noise_filter(files, own, setup.get("auto_resolved") or [], conf["kinds"])
+    setup["noise"] = noise
+    if noise:
+        say(f"merge noise: kept {noise['kept']} of {noise['diff_files']} files; dropped e.g. "
+            + ", ".join(noise["dropped_examples"][:3]))
+        add_warning(setup, f"{noise['diff_files'] - noise['kept']} of the {noise['diff_files']} files in the diff were left "
+                    f"out as merge noise. {noise['why']}")
     setup["rules"] = pick_rule_files(path, files, conf)
     setup["rules"]["kinds_from"] = conf["source"]
     setup["changed_files"] = files
     if setup["rules"]["warning"]:
         setup["warnings"].append(setup["rules"]["warning"])
         say(f"warning: {setup['rules']['warning']}")
-    say(f"changed files: {len(files)}")
+    say(f"changed files to review: {len(files)}")
 
     set_phase(setup, "entry-points")
     setup["entry_points"] = entry_points(path, base_ref, files)
@@ -1856,7 +2046,7 @@ def cmd_start(args, profile):
         say(f"review {key} already exists; carrying it on (spec, rounds, cost and comments kept). "
             "Use --fresh to start it over")
         return cmd_resume(argparse.Namespace(
-            key=key, spec=args.spec, on_conflict=None if args.on_conflict == "ask" else args.on_conflict,
+            key=key, spec=args.spec, on_conflict=None if args.on_conflict == DEFAULT_ON_CONFLICT else args.on_conflict,
             target=args.target, pivot=args.pivot, main=args.main, repo=args.repo, setup_only=args.setup_only,
             heal_ai=False, feature=None, pr=None, healed=True, force=getattr(args, "force", False),
             focus=getattr(args, "focus", None)), profile)
@@ -1952,7 +2142,7 @@ def resume_from_record(args, profile):
         + (os.path.basename(record) if os.path.isfile(record) else "--feature and --pr")
         + f": PR {pr_number}, branch {feature}" + (f" ({note})" if note else ""))
     sargs = argparse.Namespace(branch=feature, pr=pr_number, repo=getattr(args, "repo", None), spec=getattr(args, "spec", None),
-                               checks=False, on_conflict=getattr(args, "on_conflict", None) or "ask", dry_run=False,
+                               checks=False, on_conflict=getattr(args, "on_conflict", None) or DEFAULT_ON_CONFLICT, dry_run=False,
                                target=getattr(args, "target", None), pivot=pivot,
                                main=getattr(args, "main", None),
                                setup_only=getattr(args, "setup_only", False))
@@ -2017,7 +2207,7 @@ def cmd_resume(args, profile):
                 raise ReviewError(f"{wt['branch']} still tracks {wt['upstream']}; stopping")
             save_setup(setup)
             say(f"worktree: {wt['path']} on {wt['branch']} (no upstream)")
-        on_conflict = getattr(args, "on_conflict", None) or setup.get("on_conflict") or "ask"
+        on_conflict = getattr(args, "on_conflict", None) or setup.get("on_conflict") or DEFAULT_ON_CONFLICT
         rc = update_review(setup, profile, rec, on_conflict)
     except fm.WorkboyError as e:
         fail(setup, e)
@@ -2128,7 +2318,7 @@ def update_review(setup, profile, rec, on_conflict):
     if git(path, "status", "--porcelain", "--untracked-files=no").stdout.strip():
         raise ReviewError(f"the review worktree {path} has uncommitted changes; clean it before resuming")
     setup["agent_stages"] = False   # back in the setup until it finishes again
-    rec["base"] = f"origin/{setup['branches']['main']}"
+    rec["base"] = f"origin/{base_name(setup)}"
     fm.save_run(setup["repo"]["common"], rec)
     # the author's new commits: the review branch moves to the feature branch again (local only, nothing pushed)
     return continue_from_merge(setup, profile, on_conflict, reset_to=f"origin/{setup['feature_branch']}")
@@ -2140,8 +2330,9 @@ def refresh_for_run(setup):
     that fails or a dirty worktree stops the run and leaves the setup as it was."""
     rp, wt, shas = setup["repo"], setup["worktree"], setup.get("shas") or {}
     branches = fetch_branches(setup)
-    moved = [branches[k] for k, s in (("feature", "feature"), ("main", "base"))
-             if rev(rp["path"], f"origin/{branches[k]}") != shas.get(s)]
+    base = branches.get("base") or branches["main"]
+    moved = [name for name, s in ((branches["feature"], "feature"), (base, "base"))
+             if rev(rp["path"], f"origin/{name}") != shas.get(s)]
     if not moved:
         check_branches(setup)
         write_setup_md(setup)
@@ -2153,7 +2344,7 @@ def refresh_for_run(setup):
         raise ReviewError(f"the review worktree {wt['path']} has uncommitted changes; clean it, then run again")
     rec = fm.load_run(rp["common"], wt["run_slug"])
     try:
-        return update_review(setup, fm.load_profile(rp["profile"]), rec, setup.get("on_conflict") or "ask")
+        return update_review(setup, fm.load_profile(rp["profile"]), rec, setup.get("on_conflict") or DEFAULT_ON_CONFLICT)
     except fm.WorkboyError as e:
         fail(setup, e)
         raise
@@ -2193,7 +2384,9 @@ def add_parser(sub):
     s.add_argument("pr", help="PR number or link (Azure DevOps or GitHub)")
     s.add_argument("--spec", help="the story or feature description: a file, or the text itself")
     s.add_argument("--checks", action="store_true", help="run style, static analysis and tests (off: CI runs them)")
-    s.add_argument("--on-conflict", choices=ON_CONFLICT, default="ask")
+    s.add_argument("--on-conflict", choices=ON_CONFLICT, default=DEFAULT_ON_CONFLICT,
+                   help="auto (default): a script keeps both sides of every conflict, never parks; ask: park or Haiku, you "
+                   "choose; park: wait for the author; haiku: Haiku resolves them")
     s.add_argument("--target", help="the branch the PR goes into, for the branch checks (default: the PR's target)")
     s.add_argument("--pivot", help="the throwaway merge branch to check (default: the PR's source branch, when it is not "
                    "the feature branch)")

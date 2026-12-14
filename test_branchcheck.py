@@ -132,6 +132,18 @@ class Carried(Repo):
         self.assertIn("Someone merged `staging` into the feature branch", text)
         self.assertNotIn("from-dev", flags)
 
+    def test_merged_dev_is_info_with_the_noise_guard_and_a_warning_without_it(self):
+        self.staging(**{"calm.txt": self.changed(5, "staging five")})
+        self.g("checkout", "-q", "feature/x")
+        self.merge("staging")
+        flags, _ = self.check()
+        self.assertEqual(flags["merged-dev"]["level"], "info")
+        self.assertIn("this is fine", flags["merged-dev"]["text"])
+        raw = branchcheck.check(self.repo, "feature/x", "main", "main", None, ["staging"], noise_guard=False)
+        self.assertEqual({f["kind"]: f["level"] for f in raw}["merged-dev"], "warn")
+        raw = branchcheck.check(self.repo, "feature/x", "main", "staging", None, ["staging"], noise_guard=False)
+        self.assertEqual({f["kind"]: f["level"] for f in raw}["merged-dev"], "info")   # staging is the PR's target
+
     def test_feature_merged_into_staging_the_normal_way(self):
         self.staging(**{"calm.txt": self.changed(5, "staging five")})
         self.g("merge", "-q", "--no-ff", "-m", "PR", "feature/x")
@@ -175,16 +187,17 @@ class ReviewBranches(ReviewRepo):
         self.g("push", "-q", "origin", name)
         self.g("checkout", "-q", "main")
 
-    def test_main_is_merged_not_the_target(self):
+    def test_the_target_is_merged_and_is_the_diff_base(self):
         self.push_branch("staging", "main", {"staging.txt": "staging only\n"})
         self.advance_main()
         rc, out = self.start("--target", "staging")
         self.assertEqual(rc, 0, out)
         s = self.setup()
         wt = s["worktree"]["path"]
-        self.assertTrue(os.path.isfile(os.path.join(wt, "other.txt")))
-        self.assertFalse(os.path.isfile(os.path.join(wt, "staging.txt")))
-        self.assertEqual(s["shas"]["base"], self.g("rev-parse", "origin/main"))
+        self.assertFalse(os.path.isfile(os.path.join(wt, "other.txt")))   # main is not merged when the PR has a target
+        self.assertTrue(os.path.isfile(os.path.join(wt, "staging.txt")))
+        self.assertEqual(s["shas"]["base"], self.g("rev-parse", "origin/staging"))
+        self.assertEqual(s["shas"]["main"], self.g("rev-parse", "origin/main"))
         self.assertEqual(s["shas"]["target"], self.g("rev-parse", "origin/staging"))
         self.assertEqual([f["path"] for f in s["changed_files"]], ["feat.txt"])
         self.assertIn("1 commit(s) behind `main`", out)
@@ -210,6 +223,9 @@ class ReviewBranches(ReviewRepo):
         rc, out = self.wb("review", "start", "pivot/x", AZ_LINK, "--repo", self.repo, "--target", "staging")
         self.assertIn("looks like a pivot", out)
         self.assertIn("likely feature branch is `feature/x`", out)
+        self.assertNotIn("**Check this:** `pivot/x` looks like a pivot", out)   # an info line now
+        flags = {f["kind"]: f for f in self.setup()["branch_checks"]["flags"]}
+        self.assertEqual(flags["looks-like-pivot"]["level"], "info")
 
     def test_run_fetches_and_refreshes_and_keeps_the_spec(self):
         rc, out = self.start("--spec", "the owner's words " + "x" * 9000)
