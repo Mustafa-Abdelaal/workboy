@@ -18,6 +18,10 @@ My idea has two checkpoints. After the spec, pick models for scenarios, tests an
 
 Routing papers and open routers, git history of the PMS repo, `models.toml` and `pipelines/pms-feature.toml` in workboy.
 
+Also read the saved brainstorm: `data/plans/stage-routing-brainstorm.md`, and the transcripts in `data/history/`
+(`2026-12-14-why-workboy-is-slow.md`, `2026-12-14-model-routing-brainstorm.md`,
+`2026-12-14-slow-review-follow-up.md`).
+
 ## What to deliver
 
 A scoring table draft and a list of fields to log. Note where the data is too thin.

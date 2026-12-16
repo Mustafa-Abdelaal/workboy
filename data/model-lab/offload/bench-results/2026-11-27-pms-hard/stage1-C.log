@@ -1,0 +1,44 @@
+claude-haiku-5.5@anthropic C1: stop out=5605 $0.0031 26s pass  (ledger $0.0037)
+claude-haiku-5.5@anthropic C2: stop out=13153 $0.0073 60s pass  (ledger $0.0109)
+claude-haiku-5.5@anthropic C3: stop out=12190 $0.0067 54s pass  (ledger $0.0467)
+claude-haiku-5.5@anthropic C4: stop out=15424 $0.0085 72s pass  (ledger $0.0604)
+claude-haiku-5.5@anthropic C5: stop out=15876 $0.0088 69s pass  (ledger $0.1063)
+claude-haiku-5.5@anthropic C6: stop out=8336 $0.0046 40s pass  (ledger $0.1304)
+claude-haiku-5.5@anthropic C7: stop out=12873 $0.0069 60s pass  (ledger $0.1373)
+claude-haiku-5.5@anthropic C8: stop out=5777 $0.0033 28s pass  (ledger $0.1406)
+claude-haiku-5.5@anthropic W1: stop out=1755 $0.0011 6s pending-test  (ledger $0.1417)
+claude-haiku-5.5@anthropic W2: stop out=946 $0.0006 4s pending-test  (ledger $0.1423)
+gpt-6-luna@openai C1: stop out=4510 $0.0025 34s pass  (ledger $0.1542)
+gpt-6-luna@openai C2: stop out=4561 $0.0028 37s pass  (ledger $0.2546)
+gpt-6-luna@openai C3: stop out=8174 $0.0046 61s pass  (ledger $0.2592)
+gpt-6-luna@openai C4: stop out=3997 $0.0026 29s pass  (ledger $0.2618)
+gpt-6-luna@openai C5: stop out=4997 $0.0032 34s fail(missing group 5)  (ledger $0.2708)
+gpt-6-luna@openai C6: stop out=6527 $0.0036 44s pass  (ledger $0.2744)
+gpt-6-luna@openai C7: stop out=4330 $0.0025 31s pass  (ledger $0.2769)
+gpt-6-luna@openai C8: stop out=4103 $0.0024 28s pass  (ledger $0.3220)
+gpt-6-luna@openai W1: already done, skip
+gpt-6-luna@openai W2: stop out=390 $0.0003 3s pending-test  (ledger $0.3223)
+google/gemini-4-hydrogen C1: stop out=1654 $0.0000 48s pass  (ledger $0.3448)
+google/gemini-4-hydrogen C2: stop out=1516 $0.0000 297s pass  (ledger $0.3962)
+google/gemini-4-hydrogen C3: stop out=2765 $0.0000 52s pass  (ledger $0.4074)
+google/gemini-4-hydrogen C4: stop out=1535 $0.0000 227s pass  (ledger $0.4784)
+google/gemini-4-hydrogen C5: stop out=1380 $0.0000 67s pass  (ledger $0.4926)
+google/gemini-4-hydrogen C6: stop out=2141 $0.0000 86s pass  (ledger $0.5572)
+google/gemini-4-hydrogen C7: ERROR HTTPError: HTTP Error 503: Service Unavailable [{
+  "error": {
+    "code": 503,
+    "message": "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",
+    "status": "UNAVAILABLE"
+  }
+}
+]
+google/gemini-4-hydrogen C8: ERROR HTTPError: HTTP Error 503: Service Unavailable [{
+  "error": {
+    "code": 503,
+    "message": "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",
+    "status": "UNAVAILABLE"
+  }
+}
+]
+google/gemini-4-hydrogen W1: stop out=854 $0.0000 77s pending-test  (ledger $0.6195)
+google/gemini-4-hydrogen W2: stop out=238 $0.0000 5s pending-test  (ledger $0.6288)

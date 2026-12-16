@@ -1,0 +1,510 @@
+{
+ "deepseek-v4.1-flash-1017@deepseek": {
+  "provider": "openrouter_paid",
+  "id": "deepseek/deepseek-v4.1-flash-1017",
+  "tier": "cheap",
+  "price": [
+   0.15,
+   0.6
+  ],
+  "price_cached_in": 0.003,
+  "quantization": "unknown",
+  "host": "DeepSeek",
+  "host_tag": "deepseek",
+  "host_note": "maker",
+  "or_provider": {
+   "order": [
+    "deepseek"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1048576,
+  "note": "blocked: OpenRouter flags DeepSeek own API as training on paid prompts"
+ },
+ "deepseek-v4.1-flash-1017@deepinfra": {
+  "provider": "openrouter_paid",
+  "id": "deepseek/deepseek-v4.1-flash-1017",
+  "tier": "cheap",
+  "price": [
+   0.098,
+   0.294
+  ],
+  "price_cached_in": 0.00294,
+  "quantization": "fp8",
+  "host": "DeepInfra",
+  "host_tag": "deepinfra/fp8",
+  "host_note": "cheap host (standard fp8, not flex)",
+  "or_provider": {
+   "order": [
+    "deepinfra/fp8"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1048576
+ },
+ "glm-5.3-flash@zai": {
+  "provider": "openrouter_paid",
+  "id": "z-ai/glm-5.3-flash",
+  "tier": "cheap",
+  "price": [
+   0.15,
+   0.5
+  ],
+  "price_cached_in": 0.03,
+  "quantization": "fp8",
+  "host": "Z.AI",
+  "host_tag": "z-ai/fp8",
+  "host_note": "maker",
+  "or_provider": {
+   "order": [
+    "z-ai/fp8"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1048576
+ },
+ "glm-5.3@zai": {
+  "provider": "openrouter_paid",
+  "id": "z-ai/glm-5.3",
+  "tier": "cheap",
+  "price": [
+   1.4,
+   4.4
+  ],
+  "price_cached_in": 0.26,
+  "quantization": "fp8",
+  "host": "Z.AI",
+  "host_tag": "z-ai/fp8",
+  "host_note": "maker",
+  "or_provider": {
+   "order": [
+    "z-ai/fp8"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1048576
+ },
+ "glm-5.3@novita": {
+  "provider": "openrouter_paid",
+  "id": "z-ai/glm-5.3",
+  "tier": "cheap",
+  "price": [
+   0.63,
+   1.98
+  ],
+  "price_cached_in": 0.117,
+  "quantization": "fp8",
+  "host": "Novita",
+  "host_tag": "novita/fp8",
+  "host_note": "cheapest fp8 host by output price",
+  "or_provider": {
+   "order": [
+    "novita/fp8"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1048576
+ },
+ "minimax-m3.1-flash@parasail": {
+  "provider": "openrouter_paid",
+  "id": "minimax/minimax-m3.1-flash",
+  "tier": "cheap",
+  "price": [
+   0.15,
+   0.6
+  ],
+  "price_cached_in": 0.015,
+  "quantization": "fp8",
+  "host": "Parasail",
+  "host_tag": "parasail/fp8",
+  "host_note": "NO MiniMax endpoint on OpenRouter; only fp8 host is Parasail (others fp4/nvfp4/unknown)",
+  "or_provider": {
+   "order": [
+    "parasail/fp8"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1048576
+ },
+ "mimo-v2.6-pro@xiaomi": {
+  "provider": "openrouter_paid",
+  "id": "xiaomi/mimo-v2.6-pro",
+  "tier": "cheap",
+  "price": [
+   0.435,
+   0.87
+  ],
+  "price_cached_in": 0.0036,
+  "quantization": "fp8",
+  "host": "Xiaomi",
+  "host_tag": "xiaomi/fp8",
+  "host_note": "maker",
+  "or_provider": {
+   "order": [
+    "xiaomi/fp8"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1048576
+ },
+ "mimo-v2.6-flash@xiaomi": {
+  "provider": "openrouter_paid",
+  "id": "xiaomi/mimo-v2.6-flash",
+  "tier": "cheap",
+  "price": [
+   0.14,
+   0.28
+  ],
+  "price_cached_in": 0.0028,
+  "quantization": "fp8",
+  "host": "Xiaomi",
+  "host_tag": "xiaomi/fp8",
+  "host_note": "maker",
+  "or_provider": {
+   "order": [
+    "xiaomi/fp8"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1048576
+ },
+ "qwen3.8-27b@chutes": {
+  "provider": "openrouter_paid",
+  "id": "qwen/qwen3.8-27b",
+  "tier": "cheap",
+  "price": [
+   0.039,
+   1.25
+  ],
+  "price_cached_in": 0.0039,
+  "quantization": "fp8",
+  "host": "Chutes",
+  "host_tag": "chutes/fp8",
+  "host_note": "cheapest fp8 host by output price (Wafer/Darkbloom fp4 excluded)",
+  "or_provider": {
+   "order": [
+    "chutes/fp8"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 262144
+ },
+ "claude-haiku-5.5@anthropic": {
+  "provider": "openrouter_paid",
+  "id": "anthropic/claude-haiku-5.5",
+  "tier": "cheap",
+  "price": [
+   0.1,
+   0.5
+  ],
+  "price_cached_in": 0.01,
+  "quantization": "unknown",
+  "host": "Anthropic",
+  "host_tag": "anthropic",
+  "host_note": "maker",
+  "or_provider": {
+   "order": [
+    "anthropic"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1000000
+ },
+ "gpt-6-luna@openai": {
+  "provider": "openrouter_paid",
+  "id": "openai/gpt-6-luna",
+  "tier": "cheap",
+  "price": [
+   0.1,
+   0.5
+  ],
+  "price_cached_in": 0.01,
+  "quantization": "unknown",
+  "host": "OpenAI",
+  "host_tag": "openai",
+  "host_note": "maker, standard tier",
+  "or_provider": {
+   "order": [
+    "openai"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1050000
+ },
+ "gpt-6.1-sol@openai": {
+  "provider": "openrouter_paid",
+  "id": "openai/gpt-6.1-sol",
+  "tier": "cheap",
+  "price": [
+   2.0,
+   10.0
+  ],
+  "price_cached_in": 0.1,
+  "quantization": "unknown",
+  "host": "OpenAI",
+  "host_tag": "openai",
+  "host_note": "maker, standard tier",
+  "or_provider": {
+   "order": [
+    "openai"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1050000
+ },
+ "gpt-6.1-terra@openai": {
+  "provider": "openrouter_paid",
+  "id": "openai/gpt-6.1-terra",
+  "tier": "cheap",
+  "price": [
+   1.0,
+   5.0
+  ],
+  "price_cached_in": 0.05,
+  "quantization": "unknown",
+  "host": "OpenAI",
+  "host_tag": "openai",
+  "host_note": "maker, standard tier",
+  "or_provider": {
+   "order": [
+    "openai"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1050000
+ },
+ "gpt-6.2-sol@openai": {
+  "provider": "openrouter_paid",
+  "id": "openai/gpt-6.2-sol",
+  "tier": "cheap",
+  "price": [
+   2.0,
+   10.0
+  ],
+  "price_cached_in": 0.1,
+  "quantization": "unknown",
+  "host": "OpenAI",
+  "host_tag": "openai",
+  "host_note": "maker, standard tier",
+  "or_provider": {
+   "order": [
+    "openai"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1050000
+ },
+ "kimi-k3.1-pro@moonshotai": {
+  "provider": "openrouter_paid",
+  "id": "moonshotai/kimi-k3.1-pro",
+  "tier": "cheap",
+  "price": [
+   2.0,
+   10.0
+  ],
+  "price_cached_in": 0.2,
+  "quantization": "mxfp4",
+  "host": "Moonshot AI",
+  "host_tag": "moonshotai/mxfp4",
+  "host_note": "maker",
+  "or_provider": {
+   "order": [
+    "moonshotai/mxfp4"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1048576
+ },
+ "mistral-large-4-0@mistral": {
+  "provider": "openrouter_paid",
+  "id": "mistralai/mistral-large-4-0",
+  "tier": "cheap",
+  "price": [
+   0.7,
+   2.1
+  ],
+  "price_cached_in": 0.07,
+  "quantization": "unknown",
+  "host": "Mistral",
+  "host_tag": "mistral/zdr",
+  "host_note": "maker (zdr tier, cheaper than eu)",
+  "or_provider": {
+   "order": [
+    "mistral/zdr"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1048576
+ },
+ "step-5-preview@stepfun": {
+  "provider": "openrouter_paid",
+  "id": "stepfun/step-5-preview",
+  "tier": "cheap",
+  "price": [
+   1.0,
+   2.7
+  ],
+  "price_cached_in": 0.1,
+  "quantization": "fp8",
+  "host": "StepFun",
+  "host_tag": "stepfun/fp8",
+  "host_note": "maker",
+  "or_provider": {
+   "order": [
+    "stepfun/fp8"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1000000
+ },
+ "muse-ember@google": {
+  "provider": "openrouter_paid",
+  "id": "meta/muse-ember",
+  "tier": "cheap",
+  "price": [
+   0.1,
+   0.5
+  ],
+  "price_cached_in": 0.004,
+  "quantization": "unknown",
+  "host": "Google",
+  "host_tag": "google-vertex/global",
+  "host_note": "Vertex endpoint chosen so prompts are not trained on; OpenRouter API does not expose data policy, so unverified until a call (a 404 'no endpoints' error costs nothing)",
+  "or_provider": {
+   "order": [
+    "google-vertex/global"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1048576
+ },
+ "gemini-4-hydrogen@google-or": {
+  "provider": "openrouter_paid",
+  "id": "google/gemini-4-hydrogen",
+  "tier": "cheap",
+  "price": [
+   1.5,
+   7.5
+  ],
+  "price_cached_in": 0.075,
+  "quantization": "unknown",
+  "host": "Google",
+  "host_tag": "google-vertex/global",
+  "host_note": "paid OpenRouter endpoint, REFERENCE PRICING ONLY; the free config key google/gemini-4-hydrogen is the one to run",
+  "or_provider": {
+   "order": [
+    "google-vertex/global"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1048576,
+  "reference_only": true
+ },
+ "gemini-4-carbon@google": {
+  "provider": "openrouter_paid",
+  "id": "google/gemini-4-carbon",
+  "tier": "cheap",
+  "price": [
+   2.0,
+   10.0
+  ],
+  "price_cached_in": 0.1,
+  "quantization": "unknown",
+  "host": "Google",
+  "host_tag": "google-vertex/global",
+  "host_note": "estimate only: never run unless the owner says so",
+  "or_provider": {
+   "order": [
+    "google-vertex/global"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1048576,
+  "estimate_only": true
+ },
+ "deepseek-v4.1-flash-1017@fireworks": {
+  "provider": "openrouter_paid",
+  "id": "deepseek/deepseek-v4.1-flash-1017",
+  "tier": "cheap",
+  "price": [
+   0.3,
+   1.2
+  ],
+  "price_cached_in": 0.003,
+  "quantization": "unknown",
+  "host": "DeepSeek",
+  "host_tag": "deepseek",
+  "host_note": "maker",
+  "or_provider": {
+   "order": [
+    "fireworks"
+   ],
+   "allow_fallbacks": false
+  },
+  "reasoning": {
+   "effort": "high"
+  },
+  "context": 1048576,
+  "note": "full-price host standing in for the maker: DeepSeek own API is blocked by the account no-training setting"
+ }
+}

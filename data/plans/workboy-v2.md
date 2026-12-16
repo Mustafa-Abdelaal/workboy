@@ -22,8 +22,8 @@ It works for iSupply repos and the owner's own repos alike. A repo picks its set
 ## Folders
 
 ```
-~/Projects/workboy/          the tool's code, its own git repo
-~/Projects/workboy/data/     the owner's private data (the old workboard), its own private git repo
+~/Projects/workboy/          the tool's code, one private git repo
+~/Projects/workboy/data/     the owner's private data (the old workboard), part of the same repo since 2026-12-16
 ```
 
 - The tool's repo ignores `data/`, so the tool can be shared or hosted one day without leaking the backlog or reviews of company PRs.

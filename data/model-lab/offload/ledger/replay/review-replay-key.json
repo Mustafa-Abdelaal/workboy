@@ -1,0 +1,43 @@
+{
+ "1": {
+  "R1": "sonnet",
+  "R2": "opus",
+  "R3": "haiku"
+ },
+ "2": {
+  "R1": "opus",
+  "R2": "haiku",
+  "R3": "sonnet"
+ },
+ "3": {
+  "R1": "opus",
+  "R2": "sonnet",
+  "R3": "haiku"
+ },
+ "4": {
+  "R1": "haiku",
+  "R2": "opus",
+  "R3": "sonnet"
+ },
+ "5": {
+  "R1": "haiku",
+  "R2": "sonnet",
+  "R3": "opus"
+ },
+ "6": {
+  "R1": "opus",
+  "R2": "sonnet",
+  "R3": "haiku"
+ },
+ "7": {
+  "R1": "hydrogen",
+  "R2": "haiku",
+  "R3": "sonnet",
+  "R4": "opus"
+ },
+ "8": {
+  "R1": "opus",
+  "R2": "sonnet",
+  "R3": "haiku"
+ }
+}

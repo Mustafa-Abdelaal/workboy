@@ -1,6 +1,6 @@
-# Workboard
+# workboy's data folder (formerly the workboard)
 
-> **Read this first.** This is the owner's private backlog and workflow folder: what is planned, what is parked, and how work is split between Claude, free models and paid models.
+> **Read this first.** This is the owner's private backlog and workflow folder, part of the `workboy` repo: what is planned, what is parked, and how work is split between Claude, free models and paid models.
 > **State:** set up 2026-11-27. The backlog is empty until the owner adds it.
 > **Next:** add the backlog to `backlog/BACKLOG.md` and this week's plan to `timeline/`, then run `usage-plan`.
 
@@ -16,5 +16,5 @@
 
 ## Rules
 - **Private.** Personal plans only. Team knowledge goes to `~/Projects/isupply-thoth` through a PR, never here.
-- **No secrets or customer data.** This repo will be pushed to a private GitHub repo and synced across devices.
+- **No secrets or customer data.** This folder is committed with workboy, pushed to GitHub and synced across devices, so that repo must stay private.
 - **Sizes are in weekly-limit percent** of one account: S = 2%, M = 6%, L = 15%, XL = 30%. These are first guesses; `usage-plan` will calibrate them from real use.

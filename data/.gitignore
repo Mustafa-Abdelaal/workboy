@@ -1,2 +1,4 @@
 .dashboard.log
 .dashboard.json
+# personal per-repo files are backed up on purpose, even ones the machine ignores everywhere
+!repo-local/**

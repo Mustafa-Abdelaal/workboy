@@ -19,6 +19,10 @@ My manual review command is far faster. workboy exists to save me time and money
 
 `~/Projects/workboy` (`review_stages.py`, `engine.py`, `pipelines/`), run logs, `data/reviews/`.
 
+Also read the saved brainstorm: `data/plans/stage-routing-brainstorm.md`, and the transcripts in `data/history/`
+(`2026-12-14-why-workboy-is-slow.md`, `2026-12-14-model-routing-brainstorm.md`,
+`2026-12-14-slow-review-follow-up.md`).
+
 ## What to deliver
 
 A table of time and cost per stage, and a redesign with expected numbers.

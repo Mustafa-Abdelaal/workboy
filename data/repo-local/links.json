@@ -1,0 +1,14 @@
+{
+  "catalog-hub": {
+    ".claude/skills": "../.agents/skills"
+  },
+  "isupply-laravel-backend-poc": {
+    ".claude/skills": "../.agents/skills"
+  },
+  "pharmacy-management-system": {
+    ".claude/skills": "../.agents/skills"
+  },
+  "wms-backend": {
+    ".claude/skills": "../.agents/skills"
+  }
+}

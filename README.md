@@ -1,8 +1,27 @@
 # workboy
 
 > **Read this first.** workboy is your own command for handing work to Claude agents: it builds tickets and reviews pull requests (PRs) in throwaway git worktrees, so your own checkout is never touched.
-> Its private data (backlog, plans, reviews, run status) lives in `~/Projects/workboy/data`, a separate git repo.
+> Its private data (backlog, plans, reviews, run status) lives in `~/Projects/workboy/data`, which is part of this repo.
+>
+> - **Work directly on main: no branches or pull requests until there are other contributors.**
+> - **data/ is part of this repo and holds company code, so the repo must stay private.**
 > Start with `workboy dashboard`: one page that shows every run and review and lets you act on them.
+
+## A new machine, and keeping machines in step
+
+**New machine:** clone [claude-config](https://github.com/Mustafa-Abdelaal/claude-config) and run its `install.sh`. It clones this repo into `~/Projects/workboy`, links the commands and restores the model testing data. The steps left to do by hand (logins, keys, cloning the work repos) are listed under "New machine" in its README.
+
+**Sync between devices.** Before switching machine:
+
+    cd ~/Projects/claude-config && ./collect.sh && git commit -am "sync" && git push    # also collects model testing data into data/
+    cd ~/Projects/workboy && git add -A && git commit -m "sync" && git push
+
+On the other machine:
+
+    cd ~/Projects/workboy && git pull && python3 data/model-lab/sync.py restore    # --force replaces older local files
+    cd ~/claude-config && git pull && ./install.sh                                # wherever claude-config is cloned
+
+Commit or stash local changes before pulling. `data/model-lab/README.md` says what `collect` and `restore` move.
 
 ## What workboy does
 
@@ -50,7 +69,7 @@ A repo's workboy settings are one small TOML file. workboy looks in two places a
 1. **The data folder: `~/Projects/workboy/data/repos/<name>.toml`**, where `<name>` is the folder name of the repo's main checkout (`pharmacy-management-system.toml` for `~/Projects/pharmacy-management-system`). A worktree of the repo finds the same file, because workboy maps it back to the main checkout first. The file must say which repo it is for, with `repo = "<path of the main checkout>"` (`~` allowed), because two repos in different folders can share a folder name (`~/Projects/a/app` and `~/Projects/b/app` would both look for `app.toml`). A data-folder file with no `repo` line, or one naming a different repo, is ignored with one warning naming the file, its `repo` value and the repo being run; workboy then uses the repo's `.workboy.toml`, if there is one.
 2. **The repo itself: `.workboy.toml`** in the repo's root. It needs no `repo` line, and may not have one.
 
-Why the data folder comes first: team repos such as PMS should carry no workboy files at all, since teammates don't use workboy, and your settings stay private in your own data repo. A repo that is yours alone (isupply-mail) can keep `.workboy.toml` next to its code. If both files exist, workboy uses the data-folder file and prints one warning naming both.
+Why the data folder comes first: team repos such as PMS should carry no workboy files at all, since teammates don't use workboy, and your settings stay in the data folder of your own private repo. A repo that is yours alone (isupply-mail) can keep `.workboy.toml` next to its code. If both files exist, workboy uses the data-folder file and prints one warning naming both.
 
 `workboy config where [--repo <path>]` prints the file in effect, or `none` with the two places it looked. When a data-folder file was skipped because of its `repo` line, a second line starting `ignored:` says why.
 
@@ -144,7 +163,7 @@ A **pipeline** is a TOML file listing a run's stages in order (`pipelines/`). Tw
 
 ### The data folder
 
-`~/Projects/workboy/data` is its own private git repo, ignored by the tool's repo. Set `WORKBOY_DATA_DIR` to use another folder (the tests do this, so they never touch your real data).
+`~/Projects/workboy/data` is part of this repo, so it is committed and pushed with the tool (which is why the repo must stay private). Set `WORKBOY_DATA_DIR` to use another folder (the tests do this, so they never touch your real data).
 
 | Folder or file | What it holds |
 |---|---|
@@ -159,6 +178,10 @@ A **pipeline** is a TOML file listing a run's stages in order (`pipelines/`). Tw
 | `workflows/` | How work is routed between Claude, free and paid models |
 | `research/`, `designs/`, `ledger/` | Notes, design write-ups and the usage ledger |
 | `local-dev/`, `tools/` | Local development helpers and small tools |
+| `history/` | Saved brainstorms and follow-ups |
+| `model-lab/` | Model testing data from `offload`, usage readings and OpenCode settings, moved between machines by `model-lab/sync.py` |
+| `run-logs/` | Compressed logs of past runs, secrets removed |
+| `repo-local/` | Your personal per-repo files (not in the team repos) |
 | `.dashboard.json`, `.dashboard.log` | The running dashboard's port, token and log |
 | `.worktrees-state.json` | What the worktree report last wrote, to tell your hand edits apart |
 

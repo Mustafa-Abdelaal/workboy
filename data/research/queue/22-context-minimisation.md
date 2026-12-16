@@ -17,6 +17,10 @@ I want separate sessions per stage (planning, scenarios, tests, building, fixing
 
 Engineering posts from model vendors and agent companies, papers on context engineering.
 
+Also read the saved brainstorm: `data/plans/stage-routing-brainstorm.md`, and the transcripts in `data/history/`
+(`2026-12-14-why-workboy-is-slow.md`, `2026-12-14-model-routing-brainstorm.md`,
+`2026-12-14-slow-review-follow-up.md`).
+
 ## What to deliver
 
 Rules plus handoff templates.

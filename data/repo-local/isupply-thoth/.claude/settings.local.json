@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(/__HOME__/Projects/**)"
+    ],
+    "deny": [
+      "Read(/__HOME__/Projects/**/.env)",
+      "Read(/__HOME__/Projects/**/.env.*)"
+    ]
+  }
+}

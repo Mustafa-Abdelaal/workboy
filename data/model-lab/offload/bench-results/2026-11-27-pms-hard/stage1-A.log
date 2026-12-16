@@ -1,0 +1,40 @@
+deepseek-v4.1-flash-1017@deepseek C1: ERROR HTTPError: HTTP Error 404: Not Found {"error":{"message":"No endpoints found for deepseek/deepseek-v4.1-flash-1017. Every candidate endpoint was removed during routing: Filter by Tier Endpoint Rows removed particle-ai/us/flex, deepinfra/
+deepseek-v4.1-flash-1017@deepseek C2: ERROR HTTPError: HTTP Error 404: Not Found {"error":{"message":"No endpoints found for deepseek/deepseek-v4.1-flash-1017. Every candidate endpoint was removed during routing: Filter by Tier Endpoint Rows removed particle-ai/us/flex, deepinfra/
+deepseek-v4.1-flash-1017@deepseek C3: ERROR HTTPError: HTTP Error 404: Not Found {"error":{"message":"No endpoints found for deepseek/deepseek-v4.1-flash-1017. Every candidate endpoint was removed during routing: Filter by Tier Endpoint Rows removed particle-ai/us/flex, deepinfra/
+deepseek-v4.1-flash-1017@deepseek C4: ERROR HTTPError: HTTP Error 404: Not Found {"error":{"message":"No endpoints found for deepseek/deepseek-v4.1-flash-1017. Every candidate endpoint was removed during routing: Filter by Tier Endpoint Rows removed particle-ai/us/flex, deepinfra/
+deepseek-v4.1-flash-1017@deepseek C5: ERROR HTTPError: HTTP Error 404: Not Found {"error":{"message":"No endpoints found for deepseek/deepseek-v4.1-flash-1017. Every candidate endpoint was removed during routing: Filter by Tier Endpoint Rows removed particle-ai/us/flex, deepinfra/
+deepseek-v4.1-flash-1017@deepseek C6: ERROR HTTPError: HTTP Error 404: Not Found {"error":{"message":"No endpoints found for deepseek/deepseek-v4.1-flash-1017. Every candidate endpoint was removed during routing: Filter by Tier Endpoint Rows removed particle-ai/us/flex, deepinfra/
+deepseek-v4.1-flash-1017@deepseek C7: ERROR HTTPError: HTTP Error 404: Not Found {"error":{"message":"No endpoints found for deepseek/deepseek-v4.1-flash-1017. Every candidate endpoint was removed during routing: Filter by Tier Endpoint Rows removed particle-ai/us/flex, deepinfra/
+deepseek-v4.1-flash-1017@deepseek C8: ERROR HTTPError: HTTP Error 404: Not Found {"error":{"message":"No endpoints found for deepseek/deepseek-v4.1-flash-1017. Every candidate endpoint was removed during routing: Filter by Tier Endpoint Rows removed particle-ai/us/flex, deepinfra/
+deepseek-v4.1-flash-1017@deepseek W1: ERROR HTTPError: HTTP Error 404: Not Found {"error":{"message":"No endpoints found for deepseek/deepseek-v4.1-flash-1017. Every candidate endpoint was removed during routing: Filter by Tier Endpoint Rows removed particle-ai/us/flex, deepinfra/
+deepseek-v4.1-flash-1017@deepseek W2: ERROR HTTPError: HTTP Error 404: Not Found {"error":{"message":"No endpoints found for deepseek/deepseek-v4.1-flash-1017. Every candidate endpoint was removed during routing: Filter by Tier Endpoint Rows removed particle-ai/us/flex, deepinfra/
+deepseek-v4.1-flash-1017@deepinfra C1: stop out=17410 $0.0053 152s pass  (ledger $0.0520)
+deepseek-v4.1-flash-1017@deepinfra C2: stop out=30454 $0.0094 280s pass  (ledger $0.1517)
+deepseek-v4.1-flash-1017@deepinfra C3: stop out=18508 $0.0058 176s pass  (ledger $0.2676)
+deepseek-v4.1-flash-1017@deepinfra C4: stop out=10353 $0.0035 104s pass  (ledger $0.3196)
+deepseek-v4.1-flash-1017@deepinfra C5: stop out=27960 $0.0088 259s pass  (ledger $0.3726)
+deepseek-v4.1-flash-1017@deepinfra C6: stop out=13522 $0.0042 144s pass  (ledger $0.4074)
+deepseek-v4.1-flash-1017@deepinfra C7: stop out=14830 $0.0046 158s pass  (ledger $0.4487)
+deepseek-v4.1-flash-1017@deepinfra C8: stop out=12977 $0.0041 131s pass  (ledger $0.4926)
+deepseek-v4.1-flash-1017@deepinfra W1: stop out=1396 $0.0005 11s pending-test  (ledger $0.4931)
+deepseek-v4.1-flash-1017@deepinfra W2: stop out=2074 $0.0007 18s pending-test  (ledger $0.5412)
+glm-5.3-flash@zai C1: stop out=4700 $0.0027 89s pass  (ledger $0.5598)
+glm-5.3-flash@zai C2: stop out=9611 $0.0055 184s pass  (ledger $0.5943)
+glm-5.3-flash@zai C3: stop out=5142 $0.0032 100s pass  (ledger $0.6164)
+glm-5.3-flash@zai C4: stop out=4720 $0.0031 96s pass  (ledger $0.6195)
+glm-5.3-flash@zai C5: stop out=8735 $0.0052 163s pass  (ledger $0.6363)
+glm-5.3-flash@zai C6: stop out=6874 $0.0038 141s pass  (ledger $0.6402)
+glm-5.3-flash@zai C7: stop out=5438 $0.0031 108s pass  (ledger $0.6461)
+glm-5.3-flash@zai C8: stop out=3277 $0.0021 60s pass  (ledger $0.6482)
+glm-5.3-flash@zai W1: stop out=716 $0.0005 9s pending-test  (ledger $0.6543)
+glm-5.3-flash@zai W2: stop out=550 $0.0004 9s pending-test  (ledger $0.6547)
+minimax-m3.1-flash@parasail C1: stop out=8325 $0.0053 81s pass  (ledger $0.6601)
+minimax-m3.1-flash@parasail C2: stop out=15281 $0.0098 116s pass  (ledger $0.6744)
+minimax-m3.1-flash@parasail C3: stop out=8008 $0.0054 89s pass  (ledger $0.6881)
+minimax-m3.1-flash@parasail C4: stop out=19076 $0.0122 136s pass  (ledger $0.7059)
+minimax-m3.1-flash@parasail C5: stop out=11703 $0.0079 83s pass  (ledger $0.7257)
+minimax-m3.1-flash@parasail C6: stop out=9807 $0.0063 72s pass  (ledger $0.7429)
+minimax-m3.1-flash@parasail C7: stop out=8899 $0.0057 45s pass  (ledger $0.7568)
+minimax-m3.1-flash@parasail C8: stop out=6139 $0.0041 32s pass  (ledger $0.7609)
+minimax-m3.1-flash@parasail W1: stop out=1100 $0.0008 4s pending-test  (ledger $0.7617)
+minimax-m3.1-flash@parasail W2: stop out=908 $0.0007 4s pending-test  (ledger $0.7624)

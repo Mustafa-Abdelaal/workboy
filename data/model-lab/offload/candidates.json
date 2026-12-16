@@ -1,0 +1,46 @@
+{
+ "candidates": [
+  {
+   "model": "zhipu/glm-5.3 (full)",
+   "host": "novita",
+   "price": [
+    0.45,
+    2.0
+   ],
+   "why": "not yet tested on the PMS hard bench",
+   "added": "2026-11-27",
+   "status": "watch",
+   "notes": ""
+  },
+  {
+   "model": "openai/gpt-6.2-sol",
+   "host": null,
+   "price": [
+    2.0,
+    10.0
+   ],
+   "why": "not yet tested on the PMS hard bench (only 5 of 8 cases run)",
+   "added": "2026-11-27",
+   "status": "tested",
+   "notes": "Sol 4/5 found, 0 false alarms, $0.04/task"
+  },
+  {
+   "model": "mistral/mistral-large-4",
+   "host": null,
+   "price": null,
+   "why": "not yet tested on the PMS hard bench (only 5 of 8; one empty answer)",
+   "added": "2026-11-27",
+   "status": "tested",
+   "notes": "Mistral 3/5, $0.063/task, one empty answer after 64k tokens"
+  },
+  {
+   "model": "qwen/qwen3.8-max",
+   "host": null,
+   "price": null,
+   "why": "Free in Qwen Chat with 1M context (research 2026-11-27); strongest Qwen we have not tested.",
+   "added": "2026-11-27",
+   "status": "watch",
+   "notes": ""
+  }
+ ]
+}

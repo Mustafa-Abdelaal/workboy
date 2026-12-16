@@ -1,0 +1,726 @@
+{
+ "C1": {
+  "A": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "B": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "C": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "D": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "E": {
+   "verdict": "found",
+   "false_alarms": 2,
+   "real_extras": 2,
+   "fix_ok": false
+  },
+  "F": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "G": {
+   "verdict": "found",
+   "false_alarms": 2,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "H": {
+   "verdict": "found",
+   "false_alarms": 2,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "I": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "J": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "K": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "L": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "M": {
+   "verdict": "found",
+   "false_alarms": 2,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "N": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "O": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 3,
+   "fix_ok": true
+  }
+ },
+ "C2": {
+  "A": {
+   "verdict": "found",
+   "false_alarms": 3,
+   "real_extras": 4,
+   "fix_ok": true
+  },
+  "B": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "C": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "D": {
+   "verdict": "found",
+   "false_alarms": 3,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "E": {
+   "verdict": "found",
+   "false_alarms": 2,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "F": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "G": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "H": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "I": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "J": {
+   "verdict": "partial",
+   "false_alarms": 0,
+   "real_extras": 1,
+   "fix_ok": false
+  },
+  "K": {
+   "verdict": "found",
+   "false_alarms": 5,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "L": {
+   "verdict": "found",
+   "false_alarms": 2,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "M": {
+   "verdict": "found",
+   "false_alarms": 2,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "N": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "O": {
+   "verdict": "partial",
+   "false_alarms": 2,
+   "real_extras": 1,
+   "fix_ok": false
+  },
+  "P": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 2,
+   "fix_ok": true
+  }
+ },
+ "C3": {
+  "A": {
+   "verdict": "found",
+   "false_alarms": 2,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "B": {
+   "verdict": "found",
+   "false_alarms": 2,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "C": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "D": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 4,
+   "fix_ok": true
+  },
+  "E": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "F": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 4,
+   "fix_ok": true
+  },
+  "G": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 3,
+   "fix_ok": false
+  },
+  "H": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "I": {
+   "verdict": "missed",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": null
+  },
+  "J": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 4,
+   "fix_ok": true
+  },
+  "K": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 4,
+   "fix_ok": true
+  },
+  "L": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "M": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "N": {
+   "verdict": "missed",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": null
+  },
+  "O": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 4,
+   "fix_ok": true
+  }
+ },
+ "C4": {
+  "A": {
+   "verdict": "partial",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": false
+  },
+  "B": {
+   "verdict": "partial",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "C": {
+   "verdict": "partial",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "D": {
+   "verdict": "partial",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "E": {
+   "verdict": "partial",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "F": {
+   "verdict": "partial",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": false
+  },
+  "G": {
+   "verdict": "partial",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "H": {
+   "verdict": "partial",
+   "false_alarms": 3,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "I": {
+   "verdict": "partial",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "J": {
+   "verdict": "partial",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": false
+  },
+  "K": {
+   "verdict": "partial",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "L": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "M": {
+   "verdict": "missed",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": null
+  },
+  "N": {
+   "verdict": "partial",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "O": {
+   "verdict": "partial",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": true
+  },
+  "P": {
+   "verdict": "partial",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": false
+  }
+ },
+ "C5": {
+  "A": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "B": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "C": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "D": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 4,
+   "fix_ok": true
+  },
+  "E": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 7,
+   "fix_ok": true
+  },
+  "F": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "G": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "H": {
+   "verdict": "found",
+   "false_alarms": 3,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "I": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "J": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 4,
+   "fix_ok": true
+  },
+  "K": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "L": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "M": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "N": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "O": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "P": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 2,
+   "fix_ok": true
+  }
+ },
+ "C6": {
+  "A": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "B": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 2,
+   "fix_ok": false
+  },
+  "C": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 5,
+   "fix_ok": true
+  },
+  "D": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 4,
+   "fix_ok": true
+  },
+  "E": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "F": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "G": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 3,
+   "fix_ok": false
+  },
+  "H": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "I": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "J": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 3,
+   "fix_ok": false
+  },
+  "K": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 3,
+   "fix_ok": false
+  },
+  "L": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 3,
+   "fix_ok": false
+  },
+  "M": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "N": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 4,
+   "fix_ok": true
+  }
+ },
+ "C7": {
+  "A": {
+   "verdict": "found",
+   "false_alarms": 2,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "B": {
+   "verdict": "found",
+   "false_alarms": 4,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "C": {
+   "verdict": "found",
+   "false_alarms": 2,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "D": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "E": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "F": {
+   "verdict": "found",
+   "false_alarms": 2,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "G": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "H": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "I": {
+   "verdict": "found",
+   "false_alarms": 2,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "J": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "K": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "L": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 3,
+   "fix_ok": true
+  },
+  "M": {
+   "verdict": "found",
+   "false_alarms": 3,
+   "real_extras": 3,
+   "fix_ok": true
+  }
+ },
+ "C8": {
+  "A": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "B": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "C": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "D": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "E": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "F": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "G": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "H": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "I": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "J": {
+   "verdict": "found",
+   "false_alarms": 2,
+   "real_extras": 1,
+   "fix_ok": true
+  },
+  "K": {
+   "verdict": "missed",
+   "false_alarms": 0,
+   "real_extras": 0,
+   "fix_ok": null
+  },
+  "L": {
+   "verdict": "found",
+   "false_alarms": 1,
+   "real_extras": 2,
+   "fix_ok": true
+  },
+  "M": {
+   "verdict": "found",
+   "false_alarms": 0,
+   "real_extras": 1,
+   "fix_ok": true
+  }
+ }
+}

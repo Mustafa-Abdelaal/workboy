@@ -18,6 +18,10 @@ This is the thing I most want to apply: a default model and effort for each stag
 
 Results of the named briefs, `~/.claude/skills/offload/MAP.md`.
 
+Also read the saved brainstorm: `data/plans/stage-routing-brainstorm.md`, and the transcripts in `data/history/`
+(`2026-12-14-why-workboy-is-slow.md`, `2026-12-14-model-routing-brainstorm.md`,
+`2026-12-14-slow-review-follow-up.md`).
+
 ## What to deliver
 
 A short rulebook doc plus the machine-readable table workboy would read.

@@ -11,7 +11,7 @@
 
 1. Do a dry run in a clean container: what breaks or is missing?
 2. Compare with common dotfile tools (chezmoi, stow and others). Worth switching?
-3. How to sync data that changes daily between devices without conflicts (the data repo, evidence lines, usage readings)?
+3. How to sync data that changes daily between devices without conflicts (workboy's data folder, evidence lines, usage readings)?
 4. How to move secrets safely (password manager, age, sops)?
 5. Windows with WSL and macOS differences.
 
