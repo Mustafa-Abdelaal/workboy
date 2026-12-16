@@ -656,6 +656,36 @@ class WholeRun(Repo):
         self.assertEqual(w.call_args[0][0]["status"], "parked")
 
 
+class DeepCheckRunsGroupsTogether(unittest.TestCase):
+    """The deep check's groups run at the same time, and their answers are merged in group order."""
+
+    def test_two_groups_overlap_and_merge_in_order(self):
+        import threading
+        barrier = threading.Barrier(2, timeout=5)          # both calls must be running at once to pass it
+
+        class FakeRun:
+            steps = "/nonexistent"
+            setup = {"changed_files": [{"path": "a.php"}, {"path": "b.php"}]}
+            failures, unread = [], []
+
+            def phase(self, words): pass
+            def warn(self, msg): pass
+            def fit(self, stage, build, start=0, **kw): return "prompt", 0
+            def record_ask(self, *a): pass
+
+            def run_fit(self, stage, label, build, model, effort, step_dir, **kw):
+                barrier.wait()
+                time.sleep(0.05 if "1 of 2" in label else 0)       # the first group answers last
+                return {"text": json.dumps({"cleared": [label]}), "cost": 0.0, "model": model}
+
+        places = [{"file": "a.php", "start": 1, "end": 2, "kinds": ["money"]},
+                  {"file": "b.php", "start": 1, "end": 2, "kinds": ["money"]}]
+        groups = [([places[0]], [], []), ([places[1]], [], [])]
+        with mock.patch.object(rs, "deep_places", return_value=places), mock.patch.object(rs, "split_deep", return_value=groups):
+            out = rs.deep_check(FakeRun(), "", [], [])
+        self.assertEqual(out["cleared"], ["deep check (1 of 2)", "deep check (2 of 2)"])
+
+
 MARK = "<!-- workboy:0123456789abcdef -->"
 WALLET_TITLE = "Wallet goes negative when two refunds run at once"
 

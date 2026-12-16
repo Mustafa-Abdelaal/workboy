@@ -351,11 +351,15 @@ class Run:
         step_dir = os.path.join(self.steps, rv.slugify(label))
         build = prompt if callable(prompt) else (lambda level, text=prompt: text)
         res = self.run_fit(stage, label, build, model, effort, step_dir)
+        self.record_ask(label, res, model, step_dir)
+        return res
+
+    def record_ask(self, label, res, model, step_dir):
+        """The cost row and the warning for a finished call. Main thread only (see add_cost)."""
         self.add_cost(label, res.get("model") or model, res.get("cost") or 0.0, "failed" if res.get("error") else "done",
                       self.missing_note(label, res, step_dir) or res.get("note"))
         if res.get("error") and (res.get("stopped") or res.get("too_big")):
             self.warn(f"the {label} did not run to the end: {res.get('stopped') or res.get('too_big')}")
-        return res
 
     # ---- the size guard, retries and the spend ceiling
 
@@ -2090,27 +2094,55 @@ def deep_check(run, changes_md, findings, flags, high_risk=()):
                 flags="\n".join(f"- `{x.get('file')}:{x.get('line')}`: {x.get('why')}" for x in fl) or "None.",
                 findings="\n\n".join(f"ref {i + 1}:\n```json\n{finding_text(f)}\n```" for i, f in tr) or "None.")
         return build
-    queue = [(g, 0) for g in groups]
+    model, effort = model_for("deep-check")
     total_groups, gi = len(groups), 0
-    while queue:
-        (pl, tr, fl), depth = queue.pop(0)
-        gi += 1
-        label = "deep check" + (f" ({gi} of {total_groups})" if total_groups > 1 else "")
-        what = sorted({k for p in pl for k in p["kinds"]})
-        run.phase("deep check on " + (", ".join(KIND_WORDS.get(k, k) for k in what) + " changes" if what else "the serious findings"))
-        model, effort = model_for("deep-check")
+    pending = [((i,), g, 0, None) for i, g in enumerate(groups)]   # (order key, group, split depth, label once numbered)
+    done = []                                                      # (order key, group, result)
+
+    def one(item):
+        """In a pool thread: ("split", halves) when the prompt is too big even shortened, else ("ran", result)."""
+        _, (pl, tr, fl), depth, label = item
         build = builder(pl, tr, fl)
         step_dir = os.path.join(run.steps, rv.slugify(label))
         got = run.fit("deep-check", build, 0, label=label, step_dir=step_dir)
-        if got is None and depth < 3:   # too big even shortened: split by file in code and run the halves
+        if got is None and depth < 3:
             halves = split_deep(pl, tr, fl, at=0)
             if len(halves) > 1:
-                run.warn(f"the {label} prompt was too big even shortened; its changed places were split in two")
-                total_groups += len(halves) - 1
-                queue = [(h, depth + 1) for h in halves] + queue
-                gi -= 1
-                continue
-        res = run.ask("deep-check", label, build, model, effort)
+                return "split", halves
+        return "ran", run.run_fit("deep-check", label, build, model, effort, step_dir)
+
+    while pending:
+        numbered = []
+        for key, g, depth, label in pending:
+            gi += label is None   # a group run again after a usage-limit wait keeps its number
+            numbered.append((key, g, depth, label or "deep check" + (f" ({gi} of {total_groups})" if total_groups > 1 else "")))
+        what = sorted({k for _, (pl, _, _), _, _ in numbered for p in pl for k in p["kinds"]})
+        run.phase("deep check on " + (", ".join(KIND_WORDS.get(k, k) for k in what) + " changes" if what else "the serious findings"))
+        limited, splits = [], []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=parallel()) as pool:
+            futs = {pool.submit(one, item): item for item in numbered}
+            for fut in concurrent.futures.as_completed(futs):
+                key, g, depth, label = item = futs[fut]
+                try:
+                    kind, val = fut.result()
+                except Exception as e:   # one group's crash must not lose the others' work
+                    kind, val = "ran", {"text": "", "cost": 0.0, "error": True, "model": model, "note": str(e)}
+                if kind == "split":
+                    run.warn(f"the {label} prompt was too big even shortened; its changed places were split in two")
+                    splits.append((key, val, depth))
+                elif val.get("limit"):   # Claude's usage limit: this group runs again after the wait
+                    limited.append(item)
+                else:
+                    run.record_ask(label, val, model, os.path.join(run.steps, rv.slugify(label)))
+                    done.append((key, g, label, val))
+        if limited:
+            run.wait_for_limit()
+        pending = list(limited)
+        for key, halves, depth in splits:
+            total_groups += len(halves) - 1
+            gi -= 1   # the split group's number goes to its first half
+            pending += [(key + (j,), h, depth + 1, None) for j, h in enumerate(halves)]
+    for _, (pl, tr, fl), label, res in sorted(done, key=lambda d: d[0]):
         data = extract_json(res["text"]) if not res.get("error") else None
         if not isinstance(data, dict):
             run.unusable(label)
