@@ -1,0 +1,55 @@
+{
+ "key": [
+  {
+   "id": "I1",
+   "result": "found",
+   "review_severity": "critical"
+  },
+  {
+   "id": "I2",
+   "result": "found",
+   "review_severity": "important"
+  },
+  {
+   "id": "I3",
+   "result": "found",
+   "review_severity": "important"
+  },
+  {
+   "id": "I4",
+   "result": "found",
+   "review_severity": "important"
+  },
+  {
+   "id": "I5",
+   "result": "found",
+   "review_severity": "important"
+  },
+  {
+   "id": "I6",
+   "result": "missed",
+   "review_severity": "none"
+  },
+  {
+   "id": "I7",
+   "result": "found",
+   "review_severity": "suggestion"
+  },
+  {
+   "id": "I8",
+   "result": "missed",
+   "review_severity": "none"
+  }
+ ],
+ "extra": [
+  {
+   "finding": "Commit message says a same-named hand-made folder is no longer reused for a collapsed tag, but findOrCreateForImport still adopts any same-named folder",
+   "verdict": "cosmetic",
+   "severity": "minor",
+   "why": "The claim is accurate (FolderService.php:84-91 matches on parent and name only, not generated), but this is a wording error in the commit message, not a code defect."
+  }
+ ],
+ "usefulness": 3,
+ "comment": "The review found the critical auth-target cascade, the flip-flop across environments, the missing tests, the stale docs, the rename loss and the ADR gap, each with a concrete scenario; it missed only two minor items: the weakened mapper-test assertions, which it called correct, and scope-folder collapse.",
+ "grader_cost": 0.2127886
+}

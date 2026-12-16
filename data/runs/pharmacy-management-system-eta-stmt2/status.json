@@ -1,0 +1,33 @@
+{
+  "id": "eta-stmt2",
+  "repo": "pharmacy-management-system",
+  "repo_path": "/home/mustafa/Projects/pharmacy-management-system",
+  "kind": "build",
+  "title": "eta-stmt2",
+  "stage": {
+    "name": "fix-review",
+    "description": "fix-review, round 2"
+  },
+  "state": "running",
+  "park_reason": null,
+  "waiting_question": null,
+  "started": "2026-12-13T14:49:55+02:00",
+  "updated": "2026-12-14T16:47:56+02:00",
+  "cost_usd": 95.7267,
+  "worktree": "/home/mustafa/Projects/pms-run-eta-stmt2",
+  "log": "/home/mustafa/Projects/pharmacy-management-system/.git/workboy/runs/eta-stmt2/steps/fix-review-2-f4-signing-b/log",
+  "activity": "/home/mustafa/Projects/pharmacy-management-system/.git/workboy/runs/eta-stmt2/activity.jsonl",
+  "resume_command": null,
+  "retry_command": "workboy retry eta-stmt2 --repo /home/mustafa/Projects/pharmacy-management-system",
+  "waiting_for": null,
+  "pause_until": null,
+  "process": {
+    "pid": 448519,
+    "boot": "e2200e99-7a3d-4fd7-ab80-f35501e13264",
+    "argv": [
+      "_loop",
+      "eta-stmt2"
+    ]
+  },
+  "closed": false
+}

@@ -1,0 +1,9 @@
+{
+ "stage": "merge",
+ "model": "sonnet",
+ "cost": 0.083,
+ "turns": 1,
+ "secs": 22,
+ "ok": true,
+ "denials": 0
+}

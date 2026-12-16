@@ -1,4 +1,4 @@
-# Private data (the old workboard): its own git repo, never part of the tool
-/data/
 __pycache__/
 *.pyc
+# the dashboard keeps its pid, token and log in data/
+/data/.dashboard*

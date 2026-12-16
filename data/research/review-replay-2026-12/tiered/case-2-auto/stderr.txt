@@ -1,0 +1,4 @@
+tiered-review: api-workspace · 11 files · 288 changed lines · small path · /home/mustafa/Projects/workboard/research/review-replay-2026-12/tiered/case-2-auto
+  scout      haiku  ok  $0.024 17 turns 105s
+  sweep      haiku  ok  $0.029 14 turns 279s
+  logic      opus   ok  $0.546 4 turns 72s

@@ -1,0 +1,41 @@
+{
+ "key": [
+  {
+   "id": "I1",
+   "result": "found",
+   "review_severity": "important"
+  },
+  {
+   "id": "I2",
+   "result": "found",
+   "review_severity": "important"
+  },
+  {
+   "id": "I3",
+   "result": "missed",
+   "review_severity": "none (the review saw it and dropped it as an owner decision)"
+  },
+  {
+   "id": "I4",
+   "result": "found",
+   "review_severity": "important"
+  }
+ ],
+ "extra": [
+  {
+   "finding": "Palette lists in README, endpoints.md and visual guide don't say the command is hidden under reduced motion",
+   "verdict": "cosmetic",
+   "severity": "minor",
+   "why": "Matches key I5, which is a nit"
+  },
+  {
+   "finding": "Commit message says reduced motion 'disables both' and the RESULT line is missing",
+   "verdict": "cosmetic",
+   "severity": "minor",
+   "why": "The wording is only slightly loose, and the missing RESULT line is a runner process flag the task already raised, not a code defect"
+  }
+ ],
+ "usefulness": 2,
+ "comment": "The review accurately caught the disabled-reason accessibility gap, the 9px Beta tag and the weak reduced-motion test, but rated the 9px tag too high and knowingly dropped the real 'Workflow runs' tooltip mismatch.",
+ "grader_cost": 0.1542094
+}

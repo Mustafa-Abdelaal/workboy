@@ -1,0 +1,14 @@
+case 1 auto: Tiered review: small path · 14 files, 103 lines · scout haiku $0.03 · sweep haiku $0.11 · logic opus $0.62 · total $0.76 · /home/mustafa/Projects/workboard/research/review-replay-2026-12/tiered/case-1
+case 2 auto: Tiered review: small path · 11 files, 288 lines · scout haiku $0.02 · sweep haiku $0.03 · logic opus $0.55 · total $0.60 · /home/mustafa/Projects/workboard/research/review-replay-2026-12/tiered/case-2
+case 2 auto: graded, usefulness 2, cost $0.15
+case 1 auto: graded, usefulness 2, cost $0.19
+case 1: real 2/7 serious 0/1 MISSED I1 · extra real 2 false 0 · use 2 · $0.76 (scout=0.03 sweep=0.11 logic=0.62)
+case 2: real 3/5 serious 1/1 · extra real 0 false 0 · use 2 · $0.60 (scout=0.02 sweep=0.03 logic=0.55)
+case 3: real 4/5 serious 2/2 · extra real 0 false 1 · use 3 · $0.77 (scout=0.03 sweep=0.09 logic=0.66)
+case 4: real 6/8 serious 4/4 · extra real 0 false 0 · use 3 · $1.45 (scout=0.34 sweep=0.09 logic=1.02)
+case 5: real 1/3 serious 0/0 · extra real 1 false 0 · use 2 · $0.66 (scout=0.03 sweep=0.02 logic=0.61)
+case 7: real 0/0 serious 0/0 · extra real 0 false 0 · use 3 · $0.78 (chunk1=0.03 merge=0.08 logic=0.66)
+case 8: not graded
+
+TOTAL auto: real 16/28 (+4 partly) · serious 7/8 · new real 3 · false 1 · cosmetic 4 · usefulness 2.50 · cost $5.02
+RERUN DONE

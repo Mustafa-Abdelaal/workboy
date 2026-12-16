@@ -1,0 +1,745 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Tenant\Http;
+
+use App\Enum\PermissionEnum;
+use App\Models\Tenant\Customer;
+use App\Services\Tenant\CrudServices\CustomersService;
+use Tests\Tenant\BaseTenantTestCase;
+use Tests\Tenant\Traits\SetupsPharmacy;
+
+class CustomerControllerTest extends BaseTenantTestCase
+{
+    use SetupsPharmacy;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->setupPharmacy();
+    }
+
+    public function test_index_method_returns_view()
+    {
+        $this->actingAs($this->pharmacyOwner)
+            ->get(route('tenant.customers.index'))
+            ->assertStatus(200)
+            ->assertViewIs('customers.index');
+    }
+
+    public function test_non_admin_user_cant_view_index_page()
+    {
+        $staff = $this->createStaffWithPermission();
+
+        $this->actingAs($staff)
+            ->get(route('tenant.customers.index'))
+            ->assertForbidden();
+    }
+
+    public function test_user_with_permission_can_view_index_page()
+    {
+        $staff = $this->createStaffWithPermission(PermissionEnum::CUSTOMER_LIST->value);
+
+        $this->actingAs($staff)
+            ->get(route('tenant.customers.index'))
+            ->assertOk()
+            ->assertViewIs('customers.index');
+    }
+
+    public function test_create_method_returns_view()
+    {
+        $this->actingAs($this->pharmacyOwner)
+            ->get(route('tenant.customers.create'))
+            ->assertStatus(200)
+            ->assertViewIs('customers.form');
+    }
+
+    public function test_non_admin_user_cant_view_create_page()
+    {
+        $staff = $this->createStaffWithPermission();
+
+        $this->actingAs($staff)
+            ->get(route('tenant.customers.create'))
+            ->assertForbidden();
+    }
+
+    public function test_user_with_permission_can_view_create_page()
+    {
+        $staff = $this->createStaffWithPermission(PermissionEnum::CUSTOMER_ADD->value);
+
+        $this->actingAs($staff)
+            ->get(route('tenant.customers.create'))
+            ->assertOk()
+            ->assertViewIs('customers.form');
+    }
+
+    public function test_store_method_creates_new_customer()
+    {
+        $object = Customer::factory()->make();
+        $customerData = [
+            'name' => $object->name,
+            'address' => $object->address,
+            'phone_number' => $object->phone_number,
+            'code' => $object->code,
+        ];
+
+        $this
+            ->actingAs($this->pharmacyOwner)
+            ->post(route('tenant.customers.store'), $customerData)
+            ->assertStatus(302);
+
+        $this->assertDatabaseHas('customers', [
+            'name' => $customerData['name'],
+            'code' => $customerData['code'],
+            'phone_number' => $customerData['phone_number'],
+        ]);
+    }
+
+    public function test_customers_can_share_a_phone_number_on_create_and_update(): void
+    {
+        $existing = Customer::factory()->create(['phone_number' => '01012345678']);
+        $created = app(CustomersService::class)->create(new CreateCustomerDTO(
+            name: 'Second Customer',
+            phone_number: $existing->phone_number,
+            pharmacy_id: $existing->pharmacy_id,
+        ));
+
+        $this->assertNotSame($existing->id, $created->id);
+        $this->assertNotSame($existing->code, $created->code);
+
+        $other = Customer::factory()->create(['pharmacy_id' => $existing->pharmacy_id]);
+        app(CustomersService::class)->update($other, new CreateCustomerDTO(
+            name: $other->name,
+            phone_number: $existing->phone_number,
+            code: (string) $other->code,
+            pharmacy_id: $other->pharmacy_id,
+        ));
+
+        $this->assertSame(3, Customer::query()->acrossPharmacies()->where('phone_number', $existing->phone_number)->count());
+    }
+
+    public function test_store_rejects_name_over_max_length()
+    {
+        $object = Customer::factory()->make();
+        $customerData = [
+            'name' => str_repeat('a', 192), // customers.name is varchar(191)
+            'phone_number' => $object->phone_number,
+            'code' => $object->code,
+        ];
+
+        $this
+            ->actingAs($this->pharmacyOwner)
+            ->post(route('tenant.customers.store'), $customerData)
+            ->assertSessionHasErrors('name');
+
+        $this->assertDatabaseMissing('customers', [
+            'phone_number' => $customerData['phone_number'],
+        ]);
+    }
+
+    // On an unexpected server-side failure, the response must carry a localized message, never
+    // the raw exception text (which can leak internal detail like SQL/paths) — and must not render
+    // with success-styled Toastr.
+    public function test_store_does_not_leak_raw_exception_message_on_unexpected_failure()
+    {
+        $this->mock(CustomersService::class, function ($mock) {
+            $mock->shouldReceive('create')->once()->andThrow(new \Exception('SQLSTATE[42S02]: /var/www/app/Secret/InternalPath.php leaked detail'));
+        });
+
+        $object = Customer::factory()->make();
+        $customerData = [
+            'name' => $object->name,
+            'phone_number' => $object->phone_number,
+            'code' => $object->code,
+        ];
+
+        $response = $this->actingAs($this->pharmacyOwner)
+            ->withHeaders(['X-Requested-With' => 'XMLHttpRequest'])
+            ->post(route('tenant.customers.store'), $customerData);
+
+        $response->assertStatus(400);
+        $response->assertJson(['message' => __('app.general.server_error')]);
+        $this->assertStringNotContainsString('InternalPath.php', $response->json('message'));
+    }
+
+    public function test_edit_method_returns_view()
+    {
+        $customer = Customer::factory()->create();
+        $this->actingAs($this->pharmacyOwner)
+            ->get(route('tenant.customers.edit', $customer->id))
+            ->assertStatus(200)
+            ->assertViewIs('customers.form');
+    }
+
+    public function test_non_admin_user_cant_view_edit_page()
+    {
+        $customer = Customer::factory()->create();
+        $staff = $this->createStaffWithPermission();
+
+        $this->actingAs($staff)
+            ->get(route('tenant.customers.edit', $customer->id))
+            ->assertForbidden();
+    }
+
+    public function test_admin_user_can_view_edit_page()
+    {
+        $customer = Customer::factory()->create();
+        $staff = $this->createStaffWithPermission(PermissionEnum::CUSTOMER_EDIT->value);
+
+        $this->actingAs($staff)
+            ->get(route('tenant.customers.edit', $customer->id))
+            ->assertOk()
+            ->assertViewIs('customers.form');
+    }
+
+    public function test_update_method_updates_customer()
+    {
+        $customer = Customer::factory()->create();
+        $newName = 'newName';
+        $new_phone_number = '01113622098';
+        $new_code = '123123';
+        $this->actingAs($this->pharmacyOwner)
+            ->put(route('tenant.customers.update', $customer->id), [
+                'name' => $newName,
+                'phone_number' => $new_phone_number,
+                'code' => $new_code,
+            ])
+            ->assertStatus(302)
+            ->assertRedirect(route('tenant.customers.index'));
+
+        $this->assertDatabaseHas('customers', [
+            'id' => $customer->id,
+            'name' => $newName,
+            'phone_number' => $new_phone_number,
+            'code' => $new_code,
+        ]);
+    }
+
+    public function test_update_rejects_name_over_max_length()
+    {
+        $customer = Customer::factory()->create();
+
+        $this->actingAs($this->pharmacyOwner)
+            ->put(route('tenant.customers.update', $customer->id), [
+                'name' => str_repeat('a', 192),
+                'phone_number' => $customer->phone_number,
+                'code' => $customer->code,
+            ])
+            ->assertSessionHasErrors('name');
+
+        $this->assertDatabaseHas('customers', [
+            'id' => $customer->id,
+            'name' => $customer->name,
+        ]);
+    }
+
+    // Same leak-prevention contract as store() — see test_store_does_not_leak_raw_exception_message_on_unexpected_failure.
+    public function test_update_does_not_leak_raw_exception_message_on_unexpected_failure()
+    {
+        $customer = Customer::factory()->create();
+
+        $this->mock(CustomersService::class, function ($mock) {
+            $mock->shouldReceive('update')->once()->andThrow(new \Exception('SQLSTATE[42S02]: /var/www/app/Secret/InternalPath.php leaked detail'));
+        });
+
+        $response = $this->actingAs($this->pharmacyOwner)
+            ->withHeaders(['X-Requested-With' => 'XMLHttpRequest'])
+            ->put(route('tenant.customers.update', $customer->id), [
+                'name' => 'newName',
+                'phone_number' => $customer->phone_number,
+                'code' => $customer->code,
+            ]);
+
+        $response->assertStatus(400);
+        $response->assertJson(['message' => __('app.general.server_error')]);
+        $this->assertStringNotContainsString('InternalPath.php', $response->json('message'));
+    }
+
+    public function test_destroy_method_deletes_customer()
+    {
+        $customer = Customer::factory()->create();
+
+        $this->actingAs($this->pharmacyOwner)
+            ->delete(route('tenant.customers.destroy', $customer->id));
+
+        $this->assertDatabaseMissing('customers', [
+            'id' => $customer->id,
+            'name' => $customer->name,
+        ]);
+    }
+
+    public function test_non_admin_user_cant_delete_customer()
+    {
+        $customer = Customer::factory()->create();
+        $staff = $this->createStaffWithPermission();
+
+        $this->actingAs($staff)
+            ->delete(route('tenant.customers.destroy', $customer->id))
+            ->assertForbidden();
+    }
+
+    public function test_user_with_permission_can_delete_customer()
+    {
+        $customer = Customer::factory()->create();
+        $staff = $this->createStaffWithPermission(PermissionEnum::CUSTOMER_DELETE->value);
+
+        $this->actingAs($staff)
+            ->delete(route('tenant.customers.destroy', $customer->id))
+            ->assertOk();
+    }
+
+    public function test_non_admin_user_cant_export_customers()
+    {
+        $staff = $this->createStaffWithPermission();
+
+        $this->actingAs($staff)
+            ->get(route('tenant.customers.export'))
+            ->assertForbidden();
+    }
+
+    /*public function test_store_dispatches_create_kafka_event_with_correct_structure()
+    {
+        Kafka::fake();
+        $this->actingAs($this->pharmacyOwner);
+        config(['kafka.enabled' => true]);
+
+        $customer = Customer::factory()->make();
+
+        $createdCustomer = $this->service->create(new CreateCustomerDTO(
+            name: $customer->name,
+            phone_number: $customer->phone_number,
+            code: (string) $customer->code,
+        ));
+
+        Kafka::assertPublished(null, function (Message $message) use ($createdCustomer) {
+            // HEADER ASSERTIONS
+            $headers = $message->getHeaders();
+
+            $this->assertEquals(KafkaEntityType::CUSTOMER->value, $headers['entity-type']);
+            $this->assertEquals(KafkaEventType::CREATE->value, $headers['event-type']);
+            $this->assertEquals(config('kafka-topics.project_name'), $headers['source-project']);
+            $this->assertEquals(1, $headers['schema-version']);
+            $this->assertEquals(currentTenantId(), $headers['tenant_id']);
+            $this->assertEquals(currentTenantName(), $headers['tenant_name']);
+
+            // timestamp ISO8601
+            $this->assertMatchesRegularExpression(
+                '/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+/',
+                $headers['timestamp']
+            );
+
+            // KEY ASSERTION
+            $this->assertEquals($createdCustomer->id, $message->getKey());
+
+            $body = $message->getBody()['data'];
+
+            $this->assertEquals(currentTenantId(), $body['tenant_id']);
+            $this->assertEquals(currentTenantName(), $body['tenant_name']);
+
+            $customerPayload = $body[0]['customers'][0];
+
+            $this->assertEquals($createdCustomer->id, $customerPayload['id']);
+            $this->assertEquals($createdCustomer->name, $customerPayload['name']);
+            $this->assertEquals($createdCustomer->phone_number, $customerPayload['phone_number']);
+            $this->assertEquals($createdCustomer->code, $customerPayload['code']);
+            $this->assertEquals($createdCustomer->pharmacy_id, $customerPayload['pharmacy_id']);
+
+            return true;
+        });
+    }*/
+
+    /*  public function test_update_dispatches_upsert_event()
+      {
+          Kafka::fake();
+          $this->actingAs($this->pharmacyOwner);
+          config(['kafka.enabled' => true]);
+
+          $customer = Customer::factory()->create();
+          Address::factory(2)->create([
+              'addressable_id' => $customer->id,
+              'addressable_type' => $customer->getMorphClass(),
+          ]);
+          Wallet::factory()->create([
+              'walletable_id' => $customer->id,
+              'walletable_type' => $customer->getMorphClass(),
+              'pharmacy_id' => $customer->pharmacy_id,
+          ]);
+          CustomerInsuranceCardContribution::factory()->create([
+              'customer_id' => $customer->id,
+          ]);
+
+          $customer = $this->service->update($customer, new CreateCustomerDTO(
+              name: 'Updated',
+              phone_number: '01000000000',
+              code: '999',
+          ));
+
+          Kafka::assertPublished(null, function (Message $message) use ($customer) {
+              // HEADER ASSERTIONS
+              $headers = $message->getHeaders();
+
+              $this->assertEquals(KafkaEntityType::CUSTOMER->value, $headers['entity-type']);
+              $this->assertEquals(KafkaEventType::UPDATE->value, $headers['event-type']);
+              $this->assertEquals(config('kafka-topics.project_name'), $headers['source-project']);
+              $this->assertEquals(1, $headers['schema-version']);
+              $this->assertEquals(currentTenantId(), $headers['tenant_id']);
+              $this->assertEquals(currentTenantName(), $headers['tenant_name']);
+
+              // timestamp ISO8601
+              $this->assertMatchesRegularExpression(
+                  '/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+/',
+                  $headers['timestamp']
+              );
+
+              // KEY ASSERTION
+              $this->assertEquals($customer->id, $message->getKey());
+
+              $body = $message->getBody()['data'];
+
+              $this->assertEquals(currentTenantId(), $body['tenant_id']);
+              $this->assertEquals(currentTenantName(), $body['tenant_name']);
+
+              $customerPayload = $body[0]['customers'][0];
+              $this->assertEquals([
+                  'id' => $customer->id,
+                  'name' => $customer->name,
+                  'phone_number' => $customer->phone_number,
+                  'code' => $customer->code,
+                  'pharmacy_id' => $customer->pharmacy_id,
+              ], Arr::only($customerPayload, [
+                  'id',
+                  'name',
+                  'phone_number',
+                  'code',
+                  'pharmacy_id',
+              ]));
+
+              $addressesPayload = $body[0]['addresses'];
+              $this->assertEquals(2, count($addressesPayload));
+              $expectedAddresses = $customer->addresses
+                  ->map(fn ($address) => Arr::only($address->toArray(), [
+                      'id',
+                      'name',
+                      'lat',
+                      'lng',
+                      'mobile',
+                      'landline',
+                      'address',
+                      'street',
+                      'apartment',
+                      'building',
+                      'floor',
+                      'notes',
+                      'location_id',
+                      'addressable_id',
+                      'addressable_type',
+                      'is_default',
+                      'landmark',
+                  ]))
+                  ->sortBy('id')
+                  ->values()
+                  ->toArray();
+
+              $actualAddresses = collect($addressesPayload)
+                  ->map(fn ($address) => Arr::only($address, array_keys($expectedAddresses[0])))
+                  ->sortBy('id')
+                  ->values()
+                  ->toArray();
+
+              $this->assertEquals($expectedAddresses, $actualAddresses);
+
+              $walletsPayload = $body[0]['wallets'];
+              $this->assertEquals(1, count($walletsPayload));
+              $expectedWallet = Arr::only(
+                  $customer->wallet->toArray(),
+                  [
+                      'id',
+                      'walletable_id',
+                      'walletable_type',
+                      'balance',
+                      'pending_balance',
+                      'pharmacy_id',
+                      'rejected_balance',
+                  ]
+              );
+
+              $this->assertEquals(
+                  $expectedWallet,
+                  Arr::only($walletsPayload[0], array_keys($expectedWallet))
+              );
+
+              $customerInsuranceCardContributionsPayload = $body[0]['customer_insurance_card_contributions'];
+              $this->assertEquals(1, count($customerInsuranceCardContributionsPayload));
+
+              $expectedContribution = Arr::only(
+                  $customer->insuranceCards->first()->toArray(),
+                  [
+                      'id',
+                      'customer_id',
+                      'insurance_contribution_id',
+                      'insurance_card_number',
+                  ]
+              );
+
+              $this->assertEquals(
+                  $expectedContribution,
+                  Arr::only(
+                      $customerInsuranceCardContributionsPayload[0],
+                      array_keys($expectedContribution)
+                  )
+              );
+
+              return true;
+          });
+      }*/
+
+    /*  public function test_destroy_dispatches_delete_event_with_correct_order()
+      {
+          Kafka::fake();
+          $this->actingAs($this->pharmacyOwner);
+          config(['kafka.enabled' => true]);
+
+          $customer = Customer::factory()->create();
+          Address::factory(2)->create([
+              'addressable_id' => $customer->id,
+              'addressable_type' => $customer->getMorphClass(),
+          ]);
+          Wallet::factory()->create([
+              'walletable_id' => $customer->id,
+              'walletable_type' => $customer->getMorphClass(),
+              'pharmacy_id' => $customer->pharmacy_id,
+          ]);
+          CustomerInsuranceCardContribution::factory()->create([
+              'customer_id' => $customer->id,
+          ]);
+          $customer->refresh()->loadMissing($customer->getRelationsForSync());
+
+          $this->service->delete($customer);
+
+          Kafka::assertPublished(null, function (Message $message) use ($customer) {
+              // HEADER ASSERTIONS
+              $headers = $message->getHeaders();
+
+              $this->assertEquals(KafkaEntityType::CUSTOMER->value, $headers['entity-type']);
+              $this->assertEquals(KafkaEventType::DELETE->value, $headers['event-type']);
+              $this->assertEquals(config('kafka-topics.project_name'), $headers['source-project']);
+              $this->assertEquals(1, $headers['schema-version']);
+              $this->assertEquals(currentTenantId(), $headers['tenant_id']);
+              $this->assertEquals(currentTenantName(), $headers['tenant_name']);
+
+              // timestamp ISO8601
+              $this->assertMatchesRegularExpression(
+                  '/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+/',
+                  $headers['timestamp']
+              );
+
+              // KEY ASSERTION
+              $this->assertEquals($customer->id, $message->getKey());
+
+              $body = $message->getBody()['data'];
+
+              $this->assertEquals(currentTenantId(), $body['tenant_id']);
+              $this->assertEquals(currentTenantName(), $body['tenant_name']);
+
+              $addressesPayload = $body[0]['addresses'];
+              $this->assertEquals(2, count($addressesPayload['id']));
+              $this->assertEquals(array_merge(
+                  ['id' => $customer->addresses->pluck('id')->toArray()],
+                  ['soft_delete' => false]
+              ), $addressesPayload);
+
+              $walletsPayload = $body[1]['wallets'];
+              $this->assertEquals(1, count($walletsPayload['id']));
+              $this->assertEquals(array_merge(
+                  ['id' => $customer->wallet->pluck('id')->toArray()],
+                  ['soft_delete' => false]
+              ), $walletsPayload);
+
+              $cardsPayload = $body[2]['customer_insurance_card_contributions'];
+              $this->assertEquals(1, count($cardsPayload['id']));
+              $this->assertEquals(array_merge(
+                  ['id' => $customer->insuranceCards->pluck('id')->toArray()],
+                  ['soft_delete' => false]
+              ), $cardsPayload);
+
+              $customerPayload = $body[3]['customers'];
+              $this->assertEquals(array_merge(
+                  ['id' => [$customer->id]],
+                  ['soft_delete' => false]
+              ), $customerPayload);
+
+              return true;
+          });
+      }*/
+
+    /* public function test_bulk_upsert_dispatches_upsert_event_with_multiple_customers_structure()
+     {
+         Kafka::fake();
+         $this->actingAs($this->pharmacyOwner);
+         config(['kafka.enabled' => true]);
+
+         // Create 2 customers with relations
+         $customers = Customer::factory()
+             ->count(2)
+             ->sequence(
+                 fn ($sequence) => ['code' => $sequence->index + 1]
+             )
+             ->create();
+
+         foreach ($customers as $customer) {
+             Address::factory()->create([
+                 'addressable_id' => $customer->id,
+                 'addressable_type' => $customer->getMorphClass(),
+             ]);
+
+             Wallet::factory()->create([
+                 'walletable_id' => $customer->id,
+                 'walletable_type' => $customer->getMorphClass(),
+                 'pharmacy_id' => $customer->pharmacy_id,
+             ]);
+         }
+
+         $customers->loadMissing($customers->first()->getRelationsForSync());
+
+         $this->service->upsert($customers->map->getAttributes()->toArray(), ['id'], []);
+
+         Kafka::assertPublished(null, function (Message $message) use ($customers) {
+
+             // ================= HEADERS =================
+             $headers = $message->getHeaders();
+
+             $this->assertEquals(KafkaEntityType::CUSTOMER->value, $headers['entity-type']);
+             $this->assertEquals(KafkaEventType::UPSERT->value, $headers['event-type']);
+             $this->assertEquals(config('kafka-topics.project_name'), $headers['source-project']);
+             $this->assertEquals(1, $headers['schema-version']);
+             $this->assertEquals(currentTenantId(), $headers['tenant_id']);
+             $this->assertEquals(currentTenantName(), $headers['tenant_name']);
+
+             $this->assertMatchesRegularExpression(
+                 '/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+/',
+                 $headers['timestamp']
+             );
+
+             // KEY MUST BE NULL FOR MULTI
+             $this->assertNull($message->getKey());
+
+             // ================= BODY =================
+             $body = $message->getBody()['data'];
+
+             $this->assertEquals(currentTenantId(), $body['tenant_id']);
+             $this->assertEquals(currentTenantName(), $body['tenant_name']);
+
+             // Ensure we have exactly 2 indexed customer blocks
+             $indexedBlocks = collect($body)
+                 ->filter(fn ($value, $key) => is_int($key))
+                 ->values();
+
+             $this->assertCount(2, $indexedBlocks);
+
+             $customers = $customers->sortBy('id')->values();
+             $indexedBlocks = $indexedBlocks->sortBy(fn ($block) => $block['customers'][0]['id'])->values();
+
+             foreach ($customers as $index => $customer) {
+
+                 $customerPayload = $indexedBlocks[$index]['customers'][0];
+
+                 $this->assertEquals([
+                     'id' => $customer->id,
+                     'name' => $customer->name,
+                     'phone_number' => $customer->phone_number,
+                     'code' => $customer->code,
+                     'pharmacy_id' => $customer->pharmacy_id,
+                 ], Arr::only($customerPayload, [
+                     'id',
+                     'name',
+                     'phone_number',
+                     'code',
+                     'pharmacy_id',
+                 ]));
+
+                 // Address assertion
+                 $this->assertCount(1, $indexedBlocks[$index]['addresses']);
+
+                 $expectedAddress = Arr::only(
+                     $customer->addresses->first()->toArray(),
+                     [
+                         'id',
+                         'addressable_id',
+                         'addressable_type',
+                         'location_id',
+                         'is_default',
+                     ]
+                 );
+
+                 $this->assertEquals(
+                     $expectedAddress,
+                     Arr::only(
+                         $indexedBlocks[$index]['addresses'][0],
+                         array_keys($expectedAddress)
+                     )
+                 );
+
+                 // Wallet assertion
+                 $this->assertCount(1, $indexedBlocks[$index]['wallets']);
+
+                 $expectedWallet = Arr::only(
+                     $customer->wallet->toArray(),
+                     [
+                         'id',
+                         'walletable_id',
+                         'walletable_type',
+                         'pharmacy_id',
+                     ]
+                 );
+
+                 $this->assertEquals(
+                     $expectedWallet,
+                     Arr::only(
+                         $indexedBlocks[$index]['wallets'][0],
+                         array_keys($expectedWallet)
+                     )
+                 );
+             }
+
+             return true;
+         });
+     }*/
+
+    public function test_no_kafka_messages_are_sent_when_kafka_is_disabled()
+    {
+        Kafka::fake();
+        $this->actingAs($this->pharmacyOwner);
+
+        config(['kafka.enabled' => false]);
+
+        // CREATE
+        $customer = Customer::factory()->make();
+        $created = $this->service->create(new CreateCustomerDTO(
+            name: $customer->name,
+            phone_number: $customer->phone_number,
+            code: (string) $customer->code,
+        ));
+
+        // UPDATE
+        $this->service->update($created, new CreateCustomerDTO(
+            name: 'Updated',
+            phone_number: '01000000000',
+            code: '999',
+        ));
+
+        // UPSERT MULTI
+        $customers = Customer::factory()
+            ->count(2)
+            ->sequence(
+                fn ($sequence) => ['code' => $sequence->index + 1]
+            )
+            ->create();
+        $this->service->upsert($customers->map->getAttributes()->toArray(), ['id'], []);
+
+        // DELETE
+        $this->service->delete($created);
+
+        Kafka::assertNothingPublished();
+    }
+}

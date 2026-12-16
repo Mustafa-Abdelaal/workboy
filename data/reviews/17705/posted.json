@@ -1,0 +1,23 @@
+{
+  "posts": [
+    {
+      "label": "F1",
+      "fingerprint": "8ea2d113dfd79c3f",
+      "text": "            'missing_items' => $missingItems->map(fn (OrderRequestItem $item): array => [\n                'product_id' => (string) $item->product_masterfile_id,\n                'name' => (string) ($item->product?->name ?? $item->product_masterfile_id),\n            ])->all(),",
+      "pr": "17173",
+      "host": "azure",
+      "thread": "115291",
+      "file": "app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
+      "line": 57,
+      "line_end": 60,
+      "summary": "Major The pharmacy list's missing items carry a product id the customer app has never seen, so it can't match\u2026",
+      "title": "The pharmacy list's missing items carry a product id the customer app has never seen, so it can't match them to cart lines",
+      "author": "Mustafa via workboy",
+      "author_id": "69367fde-cc38-65ee-b475-7d77e9e8cea1",
+      "sha": "a3ce4bcaa148cb882d5026882a301c7bd402e09b",
+      "posted": "2026-12-11T03:49:22+02:00",
+      "review": "REVIEW-2026-12-11.md"
+    }
+  ],
+  "replies": []
+}

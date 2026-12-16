@@ -1,0 +1,136 @@
+{
+  "key": "17705",
+  "pr": {
+    "host": "azure",
+    "id": 17173,
+    "org": "milesegyptdt",
+    "project": "RX",
+    "repository": "rx-backend",
+    "url": "https://dev.azure.com/milesegyptdt/RX/_git/rx-backend/pullrequest/17173",
+    "title": "Consumer App [17705] |  Customer pharmacy stock validation (STG)",
+    "description": "Adding or raising an order request line is refused when no pharmacy serving the request area can fill it. The customer pharmacy list drops pharmacies that fill no line and shows each one's available and missing items. Design: docs/feature/customer-pharmacy-stock-validation.md.",
+    "source_branch": "pivot/stg/17705-customer-pharmacy-stock-validation",
+    "target_branch": "staging",
+    "author": "Ahmed Bakr",
+    "status": "active",
+    "is_draft": false
+  },
+  "reviewed_through": "b2d51d3b65ed7e7e75670256fdb1500448cc0891",
+  "head": "b2d51d3b65ed7e7e75670256fdb1500448cc0891",
+  "base": "7663c9618fd3110dcadb9e2689c110d528292087",
+  "findings": [],
+  "rejected": [
+    {
+      "title": "The pharmacy list counts a line as fillable when its Item is soft-deleted, but checkout and the item writes treat it as unfillable",
+      "severity": "Major",
+      "severity_reason": "The list and checkout apply different rules for the same line. The story asks for stock to be consistent between the list, the cart and order placement, and the customer only finds out at submit.",
+      "rule": null,
+      "where": {
+        "file": "app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php",
+        "line": 143,
+        "line_end": 158,
+        "class_method": "ListServingPharmaciesForCustomerService::requestProducts()",
+        "responsibility": "The class builds one page of the customer's pharmacy list. requestProducts() loads the open request's products, with their Item rows, so the stock rule can run on them.",
+        "entry": "GET /api/v1/customer/pharmacies (Customer app > Pharmacies list)"
+      },
+      "whats_wrong": "requestProducts() loads each product's `item` relation with `withoutGlobalScope(SoftDeletingScope::class)`. A soft-deleted Item row is therefore still found, and `PharmacyStockAvailabilityService::availableItems()` then matches it to the pharmacy's `pharmacy_items` row. `CalculateOrderRequestCheckoutService::handle()` and `loadAvailability()` load `item:id,itemable_id,itemable_type` with the default soft-delete scope. `CreateOrderRequestItemService` and `UpdateOrderRequestItemService` load it the same way for the product being checked. For a soft-deleted Item, `$product->item` is null in those paths, so the same shared rule marks the line unfillable. The list has two different outcomes for one line, depending on which caller loaded the product. The design doc says the list, the item writes and checkout 'must agree', and this breaks that.",
+      "why_it_matters": "A customer has Panadol 500 in the open request and Panadol's landlord Item was soft-deleted. The list shows a pharmacy with `available_items_count` 1 and nothing missing. The customer picks it, and checkout or submit then fails with `pharmacy_item_unavailable`. The product also looks available in the list while a new add of the same product is refused.",
+      "likelihood": "needs unusual but possible steps in the UI",
+      "path_traced": true,
+      "steps": [
+        "Soft-delete the landlord Item of a product, keeping the tenant's pharmacy_items row with stock.",
+        "As a customer, keep that product in the open order request.",
+        "GET /api/v1/customer/pharmacies. The pharmacy appears with the line counted as available.",
+        "PATCH the order request with that pharmacy_id, or submit it. Checkout answers `pharmacy_item_unavailable` for the line."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Load the `item` relation in requestProducts() with the default soft-delete scope, like checkout does. Deleted products stay included through `withTrashed: true`, so missing lines keep their names.",
+        "code": "'item:id,itemable_id,itemable_type'",
+        "exact": false
+      },
+      "confidence": "traced and confirmed",
+      "found_by": [
+        "reviewer (pharmacy stock validation)"
+      ],
+      "written_by": {
+        "model": "sonnet",
+        "stage": "reviewer (pharmacy stock validation)"
+      },
+      "rejected_reason": "The finding gets the item writes wrong, and the case it describes can't happen through the app. `UpdateOrderRequestItemService::handle()` and `CreateOrderRequestItemService::handle()` already load the request's existing products with `withoutGlobalScope(SoftDeletingScope::class)` on `item`. That code was on main before this PR, and the PATCH stock check uses those same products, so `requestProducts()` in the list copies the item writes' own pattern. More important, a landlord `Item` is only soft-deleted by the `deleted` hook in `SyncsItemRecord`, which runs when its product is soft-deleted. No service, Filament action or restore path deletes an `Item` while its product stays live. When the product is trashed, `PharmacyStockAvailabilityService::availableItems()` refuses the line (`$product->trashed()`), and checkout drops trashed products first (`CalculateOrderRequestCheckoutService.php:97` and `:214`). So the list, the item writes and checkout give the same answer for every row the app can produce."
+    }
+  ],
+  "mechanical": [
+    {
+      "id": "S1",
+      "file": "tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php",
+      "line": 885,
+      "rule": "G17",
+      "quote": "* Panadol 500: covered, 50 a box of 20 small units, and held by no pharmacy until the test stocks it.",
+      "problem": "docblock calls a large unit a \"box\", a coined synonym the G17 table forbids",
+      "note": "The test docblock says 'box' for a large unit, which the G17 glossary table forbids. It is wording in a comment only, with no user effect."
+    }
+  ],
+  "settlements": [
+    {
+      "thread": "115291",
+      "pr": "17173",
+      "host": "azure",
+      "ours": true,
+      "author": "Mustafa",
+      "file": "app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
+      "line": 57,
+      "summary": "Major The pharmacy list's missing items carry a product id the customer app has never seen, so it can't match\u2026",
+      "label": "F1",
+      "title": "The pharmacy list's missing items carry a product id the customer app has never seen, so it can't match them to cart lines",
+      "text": "            'missing_items' => $missingItems->map(fn (OrderRequestItem $item): array => [\n                'product_id' => (string) $item->product_masterfile_id,\n                'name' => (string) ($item->product?->name ?? $item->product_masterfile_id),\n            ])->all(),",
+      "status": "fixed",
+      "reason": "`PharmacyResource::stock()` builds the customer pharmacy list's `missing_items` entries. Each entry now has `id` (the order request item's own id), `product_id` (`$item->product?->id`, the product's primary key) and `name`. The primary key is the same value the app already gets as `items[].product.id`, so the app can match a missing item to a cart line. It can also call `PATCH` or `DELETE items/{item}` with `id`. The old masterfile id is gone from the output. I read the resource code and its diff. The author also says the test and the feature doc's JSON example were updated, and I did not open those.",
+      "what_changed": "Each missing item now returns the order request item `id` and the product's primary key as `product_id`, in place of the masterfile id. The name logic is unchanged.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 1,
+      "folded": [],
+      "raised_again": [],
+      "sha": "b2d51d3b65ed7e7e75670256fdb1500448cc0891",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T1"
+    },
+    {
+      "thread": "115165",
+      "pr": "17173",
+      "host": "azure",
+      "ours": false,
+      "author": "rami.amro.ahmed",
+      "file": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php",
+      "line": 134,
+      "summary": "Minor A refused add or raise visits every serving tenant database, one by one, inside the request",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "not fixed",
+      "reason": "`PharmacyStockAvailabilityService::handle()` still walks every tenant serving the area one at a time when a line is refused. It still has no cap and no per-request cache of the insurance company check. The author added a TODO above the walk and a 'Walk cost' note in the feature doc that names both options. The reviewer said this was not needed for the merge, and the thread now stays open only as a reminder. The latency concern remains in the code, but it is a deliberate, documented deferral and not a blocker.",
+      "what_changed": "",
+      "missing": "No cap on the tenant walk and no per-request cache of each tenant's insurance company support check. Only a TODO and a doc note exist.",
+      "why_it_matters": "A refused add or raise gets slower as more tenants serve the same area. This is fine today and should be revisited once areas have many tenants.",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 2,
+      "folded": [],
+      "raised_again": [],
+      "sha": "b2d51d3b65ed7e7e75670256fdb1500448cc0891",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T2"
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "id": "03-ci",
+  "repo": "isupply-mail",
+  "repo_path": "/home/mustafa/Projects/isupply-mail",
+  "kind": "build",
+  "title": "03-ci",
+  "stage": {
+    "name": "implement",
+    "description": "implement, round 1"
+  },
+  "state": "parked",
+  "park_reason": "stage 'implement' ended BLOCKED and the pipeline has no 'on' rule for it",
+  "waiting_question": null,
+  "started": "2026-12-10T15:50:31+02:00",
+  "updated": "2026-12-10T23:27:55+02:00",
+  "cost_usd": 1.5847,
+  "worktree": "/home/mustafa/Projects/isupply-mail-run-03-ci",
+  "log": "/home/mustafa/Projects/isupply-mail/.git/workboy/runs/03-ci/steps/implement-1/log",
+  "resume_command": "workboy run resume 03-ci --repo /home/mustafa/Projects/isupply-mail",
+  "closed": false
+}

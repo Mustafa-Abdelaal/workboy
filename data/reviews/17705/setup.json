@@ -1,0 +1,1104 @@
+{
+  "version": 1,
+  "key": "17705",
+  "status": "reviewed",
+  "phase": "review written",
+  "created": "2026-12-11T02:45:47+02:00",
+  "created_epoch": 1796949947.1957848,
+  "updated": "2026-12-13T09:13:10+02:00",
+  "on_conflict": "park",
+  "checks_requested": false,
+  "pr_ref": "17173",
+  "pr": {
+    "host": "azure",
+    "id": 17173,
+    "org": "milesegyptdt",
+    "project": "RX",
+    "repository": "rx-backend",
+    "url": "https://dev.azure.com/milesegyptdt/RX/_git/rx-backend/pullrequest/17173",
+    "title": "Consumer App [17705] |  Customer pharmacy stock validation (STG)",
+    "description": "Adding or raising an order request line is refused when no pharmacy serving the request area can fill it. The customer pharmacy list drops pharmacies that fill no line and shows each one's available and missing items. Design: docs/feature/customer-pharmacy-stock-validation.md.",
+    "source_branch": "pivot/stg/17705-customer-pharmacy-stock-validation",
+    "target_branch": "staging",
+    "author": "Ahmed Bakr",
+    "status": "active",
+    "is_draft": false
+  },
+  "feature_branch": "pivot/stg/17705-customer-pharmacy-stock-validation",
+  "spec": {
+    "source": "text",
+    "text": "So update the changes doc and check the current comments on the PR as author should have fixed them, check them to see what's fixed and what's still open then review the new changes to make sure they don't cause any new issues, and ofc check if something from the original review is still open"
+  },
+  "work_items": [
+    {
+      "id": 17705,
+      "type": "User Story",
+      "title": "Customer App | Validate Stock Availability and display it in the Pharmacies list",
+      "state": "In Review",
+      "description": "As a Customer App user,\nI want to view product availability across pharmacies and have stock validated in my cart,\nso that I can select a pharmacy with available stock and avoid placing orders for unavailable or insufficient quantities.",
+      "acceptance_criteria": "Problem Statement\nCustomers need to see accurate product availability before placing an order. The Customer App should retrieve pharmacy stock information, display product availability in the pharmacy listing, and validate stock quantities when customers add items to their cart or proceed with an order to prevent ordering unavailable products.\n\nAcceptance Criteria\n1. Pharmacy Stock Retrieval and Validation\n- Retrieve the latest stock information for each pharmacy from the pharmacy's stock data.\n\n- Consider only pharmacies that have a linked Pharmacy Item with available stock when determining product availability.\n\n- Exclude pharmacies without a linked Pharmacy Item or without available stock from the available pharmacy results.\n\n- Ensure stock validation is based on the actual available quantity, not just the existence of a Pharmacy Item.\n\n2. Stock Availability on Pharmacy List\n- Display product availability for each pharmacy in the Customer App pharmacy listing.\n\n- Show availability based on the pharmacy's actual stock.\n\n3. Cart Stock Validation\n- Validate stock when the customer adds a product to the cart.\n\n- If the requested quantity exceeds the available stock, prevent the customer from proceeding with the unavailable quantity and display a clear message.\n\n- Handle products that become out of stock after being added to the cart, allowing the customer to update or remove the affected items.\n\n4. Localization and Validation\n- Support Arabic and English for availability labels, stock validation messages, and error notifications.\n\n- Test scenarios covering available stock, insufficient stock, out-of-stock products, and products without a linked Pharmacy Item.\n\n- Ensure stock availability is consistent between the pharmacy listing, cart, and order placement.",
+      "url": "https://dev.azure.com/milesegyptdt/_workitems/edit/17705"
+    }
+  ],
+  "threads": [
+    {
+      "id": 115051,
+      "status": "active",
+      "author": "Ahmed Bakr",
+      "file": null,
+      "line": null,
+      "text": "Policy status has been updated",
+      "replies": 0,
+      "system": true
+    },
+    {
+      "id": 115052,
+      "status": "active",
+      "author": "Ahmed Bakr",
+      "file": null,
+      "line": null,
+      "text": "Policy status has been updated",
+      "replies": 0,
+      "system": true
+    },
+    {
+      "id": 115053,
+      "status": "active",
+      "author": "Ahmed Bakr",
+      "file": null,
+      "line": null,
+      "text": "Policy status has been updated",
+      "replies": 0,
+      "system": true
+    },
+    {
+      "id": 115054,
+      "status": "active",
+      "author": "Microsoft.VisualStudio.Services.TFS",
+      "file": null,
+      "line": null,
+      "text": "Ahmed Bakr published the pull request.",
+      "replies": 0,
+      "system": true
+    },
+    {
+      "id": 115128,
+      "status": "active",
+      "author": "Microsoft.VisualStudio.Services.TFS",
+      "file": null,
+      "line": null,
+      "text": "The reference refs/heads/pivot/stg/17705-customer-pharmacy-stock-validation was updated.",
+      "replies": 0,
+      "system": true
+    },
+    {
+      "id": 115162,
+      "status": "closed",
+      "author": "rami.amro.ahmed",
+      "file": "/app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php",
+      "line": 132,
+      "text": "**Minor \u00b7 L14** Raising the quantity of a line on a submitted or cancelled request walks every tenant and answers 422 \"out of stock\" instead of 404\n\n`validateStock` (line 69) runs before the OPEN check in `validateBeforeUpdate` (line 147). A PATCH that raises the quantity on an item of a request in AWAITING_PHARMACY_ACCEPTANCE visits every serving tenant database. When none can fill the quantity, the caller gets `product_out_of_stock` instead of the 404 every other path returns for a request that is not open.\n\n```suggestion\n        if ($openRequest->status !== OrderRequestStatus::OPEN || $dto->quantity <= (float) $item->quantity || $product === null || $product->trashed()) {\n```",
+      "replies": 2,
+      "system": false
+    },
+    {
+      "id": 115163,
+      "status": "closed",
+      "author": "rami.amro.ahmed",
+      "file": "/app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php",
+      "line": 197,
+      "text": "**Major** Adding or raising a line checks every serving pharmacy instead of the one the customer already picked, so the quantity is accepted and then fails at submit\n\nA customer has pharmacy P1 selected on the open request. P1 holds 1 large unit and P2 holds 5. A POST for quantity 3 succeeds because P2 can fill it. The line comes back `is_available: false` and drops out of the totals. Changing the status to awaiting pharmacy acceptance then fails with `pharmacy_item_unavailable`. AC3 of 17705 asks to stop a quantity over stock at add time with a clear message. Here only the flag signals it, and only after the write.\n\nAlso in `app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php:136`, `app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php:134`, and `test_selected_pharmacy_does_not_narrow_the_stock_check`, which pins the current behaviour, plus the matching line in `docs/feature/customer-pharmacy-stock-validation.md`.\n\nWhen `$openRequest?->pharmacy_id !== null`, check only that pharmacy: call `fillableItemsByPharmacy` for that one pharmacy, or give `anyServingPharmacyCanFill` an optional pharmacy filter. Keep the any-pharmacy walk when no pharmacy is selected. Then flip the test and the doc line.",
+      "replies": 3,
+      "system": false
+    },
+    {
+      "id": 115164,
+      "status": "closed",
+      "author": "rami.amro.ahmed",
+      "file": "/lang/en/app.php",
+      "line": 108,
+      "text": "**Minor** The message says \"out of stock\" also when the pharmacy simply holds less than the quantity asked for\n\nThe same key is thrown when a pharmacy has 1 large unit and the customer asks for 2. The customer reads \"out of stock\" and has no way to tell that a lower quantity would go through. AC3 asks for a clear message.\n\n```suggestion\n        'product_out_of_stock' => ':product_name is not available in this quantity at any pharmacy that delivers to your area.',\n```\n\nAlso in `lang/ar/app.php:105`, reworded to match (for example `:product_name \u063a\u064a\u0631 \u0645\u062a\u0648\u0641\u0631 \u0628\u0647\u0630\u0647 \u0627\u0644\u0643\u0645\u064a\u0629 \u0641\u064a \u0623\u064a \u0635\u064a\u062f\u0644\u064a\u0629 \u062a\u0648\u0635\u0644 \u0625\u0644\u0649 \u0645\u0646\u0637\u0642\u062a\u0643.`).",
+      "replies": 2,
+      "system": false
+    },
+    {
+      "id": 115165,
+      "status": "active",
+      "author": "rami.amro.ahmed",
+      "file": "/app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php",
+      "line": 134,
+      "text": "**Minor** A refused add or raise visits every serving tenant database, one by one, inside the request\n\nOn a miss, the common refusal, `anyServingPharmacyCanFill` switches to each tenant serving the area and runs the insurance check and the stock query before it can answer 422. The early stop only helps when some pharmacy can fill the line, so the latency of a refusal grows with the number of tenants in the area.\n\nNot needed for this merge. When tenants per area grow, cap the walk or cache the `(tenant, insurance company)` support check per request, or note the expected tenant count in the feature doc.",
+      "replies": 2,
+      "system": false
+    },
+    {
+      "id": 115166,
+      "status": "closed",
+      "author": "rami.amro.ahmed",
+      "file": "/app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php",
+      "line": 27,
+      "text": "**Minor \u00b7 L7** A BusinessService with four public entry points and no `handle()`\n\n`pharmacyItems`, `availableItems`, `fillableItemsByPharmacy` and `anyServingPharmacyCanFill` are all public. L7 expects a BusinessService to expose one `handle()`. Having one owner for the fill rule is the right decision, but in this shape a future caller can pick the wrong entry point.\n\nMake `anyServingPharmacyCanFill` the `handle()` and keep the others as the narrow shared surface checkout and the list need. Or, if this is an accepted exception to L7, say so in the class docblock.",
+      "replies": 3,
+      "system": false
+    },
+    {
+      "id": 115167,
+      "status": "active",
+      "author": "rami.amro.ahmed",
+      "file": null,
+      "line": null,
+      "text": "rami.amro.ahmed voted -5",
+      "replies": 0,
+      "system": true
+    },
+    {
+      "id": 115168,
+      "status": "active",
+      "author": "Microsoft.VisualStudio.Services.TFS",
+      "file": null,
+      "line": null,
+      "text": "rami.amro.ahmed is changed to be an optional reviewer",
+      "replies": 0,
+      "system": true
+    },
+    {
+      "id": 115208,
+      "status": "active",
+      "author": "Ahmed Bakr",
+      "file": null,
+      "line": null,
+      "text": "Policy status has been updated",
+      "replies": 0,
+      "system": true
+    },
+    {
+      "id": 115289,
+      "status": "active",
+      "author": "Microsoft.VisualStudio.Services.TFS",
+      "file": null,
+      "line": null,
+      "text": "The reference refs/heads/pivot/stg/17705-customer-pharmacy-stock-validation was updated.",
+      "replies": 0,
+      "system": true
+    },
+    {
+      "id": 115290,
+      "status": "active",
+      "author": "Microsoft.VisualStudio.Services.TFS",
+      "file": null,
+      "line": null,
+      "text": "Vote of rami.amro.ahmed was reset: Changes pushed to source branch",
+      "replies": 0,
+      "system": true
+    },
+    {
+      "id": 115291,
+      "status": "active",
+      "author": "Mustafa",
+      "file": "/app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
+      "line": 57,
+      "text": "**Major** The pharmacy list's missing items carry a product id the customer app has never seen, so it can't match them to cart lines\n\n**What's wrong:** `stock()` writes each missing line as `'product_id' => (string) $item->product_masterfile_id`, which is the product's MasterFile id. Everywhere else in the customer API, a product is identified by its landlord primary key. `ProductResource` (used for each cart line's `product`) exposes only `'id' => $product->id`. `POST /customer/order-requests/items` takes `product_id` and looks it up with `ProductService::findById`, so it also means the primary key. No resource under `app/Http/Resources` exposes a masterfile id anywhere else, so the app has nothing to compare this value against. The block also doesn't include the order request item's own `id`, which `PATCH` and `DELETE /customer/order-requests/items/{item}` need. Only the name is usable.\n**Why it matters:** The story asks that the customer can see which items a pharmacy is missing and can update or remove them. The natural way for the app to do that is to look up `missing_items[].product_id` among the cart's `items[].product.id`, or to call `items/{item}` with it. Both silently find nothing, because the two ids are different values with the same field name. The customer then sees a missing-items list they can't act on, or the app shows every line as available.\n**How likely:** happens in normal use\n**How to fix:** Return the identifiers the app already uses: the order request item `id` (so the app can call `PATCH` or `DELETE items/{item}` directly) and the product primary key as `product_id`. The list already selects the item `id`, and `requestProducts()` loads full product rows, so both values are there. Update the feature doc's JSON example and the tests that assert `product_id` is the masterfile id.\n\nAn example, not meant to be pasted as is: replace the parts in `<...>` with the real values.\n\n```php\n'missing_items' => $missingItems->map(fn (OrderRequestItem $item): array => [\n    'id' => (string) $item->id,\n    'product_id' => $item->product?->id,\n    'name' => (string) ($item->product?->name ?? $item->product_masterfile_id),\n])->all(),\n```\n\n<!-- workboy:8ea2d113dfd79c3f -->",
+      "replies": 1,
+      "system": false
+    },
+    {
+      "id": 115292,
+      "status": "active",
+      "author": "Microsoft.VisualStudio.Services.TFS",
+      "file": null,
+      "line": null,
+      "text": "The reference refs/heads/pivot/stg/17705-customer-pharmacy-stock-validation was updated.",
+      "replies": 0,
+      "system": true
+    },
+    {
+      "id": 115293,
+      "status": "active",
+      "author": "Microsoft.VisualStudio.Services.TFS",
+      "file": null,
+      "line": null,
+      "text": "The reference refs/heads/pivot/stg/17705-customer-pharmacy-stock-validation was updated.",
+      "replies": 0,
+      "system": true
+    },
+    {
+      "id": "115344",
+      "author": "rami.amro.ahmed",
+      "file": null,
+      "line": null,
+      "text": "rami.amro.ahmed voted 10",
+      "system": true,
+      "status": "active",
+      "replies": 0
+    },
+    {
+      "id": "115345",
+      "author": "Microsoft.VisualStudio.Services.TFS",
+      "file": null,
+      "line": null,
+      "text": "rami.amro.ahmed is changed to be an optional reviewer",
+      "system": true,
+      "status": "active",
+      "replies": 0
+    }
+  ],
+  "repo": {
+    "path": "/home/mustafa/Projects/pharmacy-management-system",
+    "common": "/home/mustafa/Projects/pharmacy-management-system/.git",
+    "profile": "pms"
+  },
+  "run_slug": "rv-17705",
+  "worktree": {
+    "run_slug": "rv-17705",
+    "branch": "review/pivot-stg-17705-customer-pharmacy-stock-validation",
+    "path": "/home/mustafa/Projects/pms-run-rv-17705",
+    "upstream": null
+  },
+  "shas": {
+    "target": "7663c9618fd3110dcadb9e2689c110d528292087",
+    "feature": "b2d51d3b65ed7e7e75670256fdb1500448cc0891",
+    "head": "b2d51d3b65ed7e7e75670256fdb1500448cc0891",
+    "merge_base": "7663c9618fd3110dcadb9e2689c110d528292087"
+  },
+  "merge": {
+    "result": "up-to-date",
+    "conflicted_files": [],
+    "target_ref": "origin/staging"
+  },
+  "auto_resolved": [],
+  "environment": {
+    "status": "ready",
+    "container": "rx-run-rv-17705-laravel.test-1",
+    "compose_file": "/home/mustafa/Projects/pharmacy-management-system/.git/workboy/runs/rv-17705/compose.yml",
+    "databases": {
+      "default": "rx_run_rv_17705",
+      "test": "rx_run_rv_17705_test",
+      "tenant": "rx_run_rv_17705_tenant",
+      "tenant_test": "rx_run_rv_17705_tenant_test"
+    },
+    "test_database": "rx_run_rv_17705_test",
+    "check": "default environment (local): database = rx_run_rv_17705\ntesting environment (testing): database = rx_run_rv_17705_test\nphpunit (phpunit.xml) database entries: no database entries\nOK"
+  },
+  "graph": {
+    "status": "updated",
+    "how": "update",
+    "graph": "/home/mustafa/Projects/pms-run-rv-17705/graphify-out/graph.json",
+    "seconds": 1024.1
+  },
+  "changed_files": [
+    {
+      "path": "app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
+      "status": "M",
+      "old_path": null,
+      "added": 25,
+      "deleted": 0,
+      "kinds": [
+        "api"
+      ],
+      "rule_files": [
+        "docs/rules/general.md",
+        "docs/rules/php-layers.md",
+        "docs/rules/api.md"
+      ]
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php",
+      "status": "M",
+      "old_path": null,
+      "added": 4,
+      "deleted": 32,
+      "kinds": [
+        "service"
+      ],
+      "rule_files": [
+        "docs/rules/general.md",
+        "docs/rules/php-layers.md"
+      ]
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php",
+      "status": "M",
+      "old_path": null,
+      "added": 25,
+      "deleted": 0,
+      "kinds": [
+        "service"
+      ],
+      "rule_files": [
+        "docs/rules/general.md",
+        "docs/rules/php-layers.md"
+      ]
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php",
+      "status": "A",
+      "old_path": null,
+      "added": 162,
+      "deleted": 0,
+      "kinds": [
+        "service"
+      ],
+      "rule_files": [
+        "docs/rules/general.md",
+        "docs/rules/php-layers.md",
+        "docs/rules/exemplars.md"
+      ]
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php",
+      "status": "M",
+      "old_path": null,
+      "added": 24,
+      "deleted": 0,
+      "kinds": [
+        "service"
+      ],
+      "rule_files": [
+        "docs/rules/general.md",
+        "docs/rules/php-layers.md"
+      ]
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php",
+      "status": "M",
+      "old_path": null,
+      "added": 46,
+      "deleted": 40,
+      "kinds": [
+        "service"
+      ],
+      "rule_files": [
+        "docs/rules/general.md",
+        "docs/rules/php-layers.md"
+      ]
+    },
+    {
+      "path": "docs/feature/customer-pharmacy-stock-validation.md",
+      "status": "A",
+      "old_path": null,
+      "added": 87,
+      "deleted": 0,
+      "kinds": [
+        "other"
+      ],
+      "rule_files": [
+        "docs/rules/general.md"
+      ]
+    },
+    {
+      "path": "lang/ar/app.php",
+      "status": "M",
+      "old_path": null,
+      "added": 2,
+      "deleted": 0,
+      "kinds": [
+        "view"
+      ],
+      "rule_files": [
+        "docs/rules/general.md",
+        "docs/rules/security.md",
+        "docs/rules/frontend-blade-livewire.md",
+        "docs/rules/frontend-react.md"
+      ]
+    },
+    {
+      "path": "lang/en/app.php",
+      "status": "M",
+      "old_path": null,
+      "added": 2,
+      "deleted": 0,
+      "kinds": [
+        "view"
+      ],
+      "rule_files": [
+        "docs/rules/general.md",
+        "docs/rules/security.md",
+        "docs/rules/frontend-blade-livewire.md",
+        "docs/rules/frontend-react.md"
+      ]
+    },
+    {
+      "path": "tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php",
+      "status": "M",
+      "old_path": null,
+      "added": 381,
+      "deleted": 28,
+      "kinds": [
+        "test"
+      ],
+      "rule_files": [
+        "docs/rules/general.md",
+        "docs/rules/tests.md"
+      ]
+    },
+    {
+      "path": "tests/Landlord/Http/Api/V1/CustomerPharmacyListTest.php",
+      "status": "M",
+      "old_path": null,
+      "added": 54,
+      "deleted": 0,
+      "kinds": [
+        "test"
+      ],
+      "rule_files": [
+        "docs/rules/general.md",
+        "docs/rules/tests.md"
+      ]
+    },
+    {
+      "path": "tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php",
+      "status": "A",
+      "old_path": null,
+      "added": 369,
+      "deleted": 0,
+      "kinds": [
+        "test"
+      ],
+      "rule_files": [
+        "docs/rules/general.md",
+        "docs/rules/tests.md"
+      ]
+    },
+    {
+      "path": "tests/Landlord/Traits/CreatesOrderRequests.php",
+      "status": "M",
+      "old_path": null,
+      "added": 49,
+      "deleted": 0,
+      "kinds": [
+        "test"
+      ],
+      "rule_files": [
+        "docs/rules/general.md",
+        "docs/rules/tests.md"
+      ]
+    },
+    {
+      "path": "tests/Landlord/Traits/SetsUpCustomerPharmacyPool.php",
+      "status": "M",
+      "old_path": null,
+      "added": 5,
+      "deleted": 2,
+      "kinds": [
+        "test"
+      ],
+      "rule_files": [
+        "docs/rules/general.md",
+        "docs/rules/tests.md"
+      ]
+    },
+    {
+      "path": "tests/Landlord/Traits/StocksPharmacyItems.php",
+      "status": "A",
+      "old_path": null,
+      "added": 114,
+      "deleted": 0,
+      "kinds": [
+        "test"
+      ],
+      "rule_files": [
+        "docs/rules/general.md",
+        "docs/rules/tests.md"
+      ]
+    }
+  ],
+  "rules": {
+    "index": "docs/rules/index.md",
+    "warning": null,
+    "files": [
+      "docs/rules/general.md",
+      "docs/rules/php-layers.md",
+      "docs/rules/api.md",
+      "docs/rules/exemplars.md",
+      "docs/rules/security.md",
+      "docs/rules/frontend-blade-livewire.md",
+      "docs/rules/frontend-react.md",
+      "docs/rules/tests.md"
+    ],
+    "kinds_from": "profile"
+  },
+  "entry_points": {
+    "laravel": true,
+    "direct": [],
+    "reached": [
+      {
+        "from": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php",
+        "reached": [
+          {
+            "type": "controller",
+            "file": "app/Http/Controllers/Api/V1/Landlord/Customer/OrderRequestController.php",
+            "via": [],
+            "routes": [
+              {
+                "file": "routes/landlord-api.php",
+                "line": 12,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\Landlord\\Customer\\OrderRequestController;"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 77,
+                "text": "Route::apiResource('order-requests', OrderRequestController::class)"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 82,
+                "text": "Route::patch('{orderRequest}', [OrderRequestController::class, 'update']);"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 83,
+                "text": "Route::post('{orderRequest}/submit', [OrderRequestController::class, 'submit']);"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 84,
+                "text": "Route::post('{orderRequest}/cancel', [OrderRequestController::class, 'cancel']);"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 30,
+                "text": "use App\\Http\\Controllers\\Landlord\\OrderRequestController;"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 199,
+                "text": "Route::get('order-requests', [OrderRequestController::class, 'index'])->name('order-requests.index');"
+              }
+            ]
+          },
+          {
+            "type": "controller",
+            "file": "app/Http/Controllers/Api/V1/Landlord/Customer/OrderRequestItemController.php",
+            "via": [
+              "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php"
+            ],
+            "routes": [
+              {
+                "file": "routes/landlord-api.php",
+                "line": 13,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\Landlord\\Customer\\OrderRequestItemController;"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 85,
+                "text": "Route::apiResource('items', OrderRequestItemController::class)->only(['store', 'destroy'])->names('api.v1.landlord.customer.order-request-items');"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 86,
+                "text": "Route::patch('items/{item}', [OrderRequestItemController::class, 'update']);"
+              }
+            ]
+          },
+          {
+            "type": "controller",
+            "file": "app/Http/Controllers/Api/V1/Landlord/Customer/CustomerAddressController.php",
+            "via": [
+              "app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestService.php",
+              "app/Services/Landlord/BusinessServices/Customer/Address/DeleteCustomerAddressService.php"
+            ],
+            "routes": [
+              {
+                "file": "routes/api.php",
+                "line": 11,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\CustomerAddressController;"
+              },
+              {
+                "file": "routes/api.php",
+                "line": 95,
+                "text": "Route::apiResource('customers.addresses', CustomerAddressController::class);"
+              },
+              {
+                "file": "routes/api.php",
+                "line": 96,
+                "text": "Route::post('customers/{customer}/addresses/{address}/set-default', [CustomerAddressController::class, 'setDefault']);"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 9,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\Landlord\\Customer\\CustomerAddressController;"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 75,
+                "text": "Route::apiResource('addresses', CustomerAddressController::class)->except('show')->parameters(['addresses' => 'address']);"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 76,
+                "text": "Route::patch('addresses/{address}/default', [CustomerAddressController::class, 'setDefault']);"
+              },
+              {
+                "file": "routes/tenant.php",
+                "line": 53,
+                "text": "use App\\Http\\Controllers\\Tenants\\PosInsurance\\CustomerAddressController as PosInsuranceCustomerAddressController;"
+              }
+            ]
+          },
+          {
+            "type": "controller",
+            "file": "app/Http/Controllers/Api/V1/Landlord/Customer/CustomerInsuranceCardController.php",
+            "via": [
+              "app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestService.php",
+              "app/Services/Landlord/BusinessServices/Customer/InsuranceCard/SetDefaultCustomerInsuranceCardService.php"
+            ],
+            "routes": [
+              {
+                "file": "routes/landlord-api.php",
+                "line": 10,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\Landlord\\Customer\\CustomerInsuranceCardController;"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 72,
+                "text": "Route::apiResource('insurance-cards', CustomerInsuranceCardController::class)->except('show')->parameters(['insurance-cards' => 'card']);"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 73,
+                "text": "Route::patch('insurance-cards/{card}/default', [CustomerInsuranceCardController::class, 'setDefault']);"
+              }
+            ]
+          }
+        ],
+        "truncated": false,
+        "depth": 3
+      },
+      {
+        "from": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php",
+        "reached": [
+          {
+            "type": "controller",
+            "file": "app/Http/Controllers/Api/V1/Landlord/Customer/OrderRequestItemController.php",
+            "via": [],
+            "routes": [
+              {
+                "file": "routes/landlord-api.php",
+                "line": 13,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\Landlord\\Customer\\OrderRequestItemController;"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 85,
+                "text": "Route::apiResource('items', OrderRequestItemController::class)->only(['store', 'destroy'])->names('api.v1.landlord.customer.order-request-items');"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 86,
+                "text": "Route::patch('items/{item}', [OrderRequestItemController::class, 'update']);"
+              }
+            ]
+          }
+        ],
+        "truncated": false,
+        "depth": 3
+      },
+      {
+        "from": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php",
+        "reached": [
+          {
+            "type": "controller",
+            "file": "app/Http/Controllers/Api/V1/Landlord/Customer/OrderRequestController.php",
+            "via": [
+              "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php"
+            ],
+            "routes": [
+              {
+                "file": "routes/landlord-api.php",
+                "line": 12,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\Landlord\\Customer\\OrderRequestController;"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 77,
+                "text": "Route::apiResource('order-requests', OrderRequestController::class)"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 82,
+                "text": "Route::patch('{orderRequest}', [OrderRequestController::class, 'update']);"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 83,
+                "text": "Route::post('{orderRequest}/submit', [OrderRequestController::class, 'submit']);"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 84,
+                "text": "Route::post('{orderRequest}/cancel', [OrderRequestController::class, 'cancel']);"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 30,
+                "text": "use App\\Http\\Controllers\\Landlord\\OrderRequestController;"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 199,
+                "text": "Route::get('order-requests', [OrderRequestController::class, 'index'])->name('order-requests.index');"
+              }
+            ]
+          },
+          {
+            "type": "controller",
+            "file": "app/Http/Controllers/Api/V1/Landlord/Customer/OrderRequestItemController.php",
+            "via": [
+              "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php"
+            ],
+            "routes": [
+              {
+                "file": "routes/landlord-api.php",
+                "line": 13,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\Landlord\\Customer\\OrderRequestItemController;"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 85,
+                "text": "Route::apiResource('items', OrderRequestItemController::class)->only(['store', 'destroy'])->names('api.v1.landlord.customer.order-request-items');"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 86,
+                "text": "Route::patch('items/{item}', [OrderRequestItemController::class, 'update']);"
+              }
+            ]
+          },
+          {
+            "type": "controller",
+            "file": "app/Http/Controllers/Api/V1/Landlord/Customer/PharmacyController.php",
+            "via": [
+              "app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php"
+            ],
+            "routes": [
+              {
+                "file": "routes/api.php",
+                "line": 24,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\PharmacyController;"
+              },
+              {
+                "file": "routes/api.php",
+                "line": 66,
+                "text": "Route::get('pharmacy/dropdown', [PharmacyController::class, 'dropdown']);"
+              },
+              {
+                "file": "routes/api.php",
+                "line": 117,
+                "text": "Route::apiResource('pharmacy', PharmacyController::class);"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 14,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\Landlord\\Customer\\PharmacyController as CustomerPharmacyController;"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 20,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\Landlord\\PharmacyController;"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 90,
+                "text": "Route::get('pharmacies', [PharmacyController::class, 'index']);"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 33,
+                "text": "use App\\Http\\Controllers\\Landlord\\PharmacyController;"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 81,
+                "text": "Route::get('tenants/{tenant}/pharmacies', [PharmacyController::class, 'index'])->name('tenants.manage.pharmacies.index');"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 82,
+                "text": "Route::get('tenants/{tenant}/pharmacies/create', [PharmacyController::class, 'create'])->name('tenants.manage.pharmacies.create');"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 83,
+                "text": "Route::post('tenants/{tenant}/pharmacies', [PharmacyController::class, 'store'])->name('tenants.manage.pharmacies.store');"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 84,
+                "text": "Route::get('tenants/{tenant}/pharmacies/{pharmacy}/edit', [PharmacyController::class, 'edit'])->name('tenants.manage.pharmacies.edit');"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 85,
+                "text": "Route::put('tenants/{tenant}/pharmacies/{pharmacy}', [PharmacyController::class, 'update'])->name('tenants.manage.pharmacies.update');"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 86,
+                "text": "Route::delete('tenants/{tenant}/pharmacies/{pharmacy}', [PharmacyController::class, 'destroy'])->name('tenants.manage.pharmacies.destroy');"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 87,
+                "text": "Route::post('tenants/{tenant}/pharmacies/{pharmacy}/restore', [PharmacyController::class, 'restore'])->name('tenants.manage.pharmacies.restore');"
+              },
+              {
+                "file": "routes/tenant.php",
+                "line": 46,
+                "text": "use App\\Http\\Controllers\\Tenants\\PharmacyController;"
+              },
+              {
+                "file": "routes/tenant.php",
+                "line": 236,
+                "text": "Route::get('pharmacies/search', [PharmacyController::class, 'search'])->name('pharmacies.search');"
+              },
+              {
+                "file": "routes/tenant.php",
+                "line": 512,
+                "text": "Route::resource('pharmacy', PharmacyController::class);"
+              },
+              {
+                "file": "routes/tenant.php",
+                "line": 513,
+                "text": "Route::post('pharmacy/{pharmacy}/default', [PharmacyController::class, 'set_default'])->name('pharmacy.set_default');"
+              },
+              {
+                "file": "routes/tenant.php",
+                "line": 514,
+                "text": "Route::post('pharmacy/{pharmacy}/restore', [PharmacyController::class, 'restore'])->name('pharmacy.restore');"
+              }
+            ]
+          }
+        ],
+        "truncated": false,
+        "depth": 3
+      },
+      {
+        "from": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php",
+        "reached": [
+          {
+            "type": "controller",
+            "file": "app/Http/Controllers/Api/V1/Landlord/Customer/OrderRequestItemController.php",
+            "via": [],
+            "routes": [
+              {
+                "file": "routes/landlord-api.php",
+                "line": 13,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\Landlord\\Customer\\OrderRequestItemController;"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 85,
+                "text": "Route::apiResource('items', OrderRequestItemController::class)->only(['store', 'destroy'])->names('api.v1.landlord.customer.order-request-items');"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 86,
+                "text": "Route::patch('items/{item}', [OrderRequestItemController::class, 'update']);"
+              }
+            ]
+          }
+        ],
+        "truncated": false,
+        "depth": 3
+      },
+      {
+        "from": "app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php",
+        "reached": [
+          {
+            "type": "controller",
+            "file": "app/Http/Controllers/Api/V1/Landlord/Customer/PharmacyController.php",
+            "via": [],
+            "routes": [
+              {
+                "file": "routes/api.php",
+                "line": 24,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\PharmacyController;"
+              },
+              {
+                "file": "routes/api.php",
+                "line": 66,
+                "text": "Route::get('pharmacy/dropdown', [PharmacyController::class, 'dropdown']);"
+              },
+              {
+                "file": "routes/api.php",
+                "line": 117,
+                "text": "Route::apiResource('pharmacy', PharmacyController::class);"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 14,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\Landlord\\Customer\\PharmacyController as CustomerPharmacyController;"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 20,
+                "text": "use App\\Http\\Controllers\\Api\\V1\\Landlord\\PharmacyController;"
+              },
+              {
+                "file": "routes/landlord-api.php",
+                "line": 90,
+                "text": "Route::get('pharmacies', [PharmacyController::class, 'index']);"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 33,
+                "text": "use App\\Http\\Controllers\\Landlord\\PharmacyController;"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 81,
+                "text": "Route::get('tenants/{tenant}/pharmacies', [PharmacyController::class, 'index'])->name('tenants.manage.pharmacies.index');"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 82,
+                "text": "Route::get('tenants/{tenant}/pharmacies/create', [PharmacyController::class, 'create'])->name('tenants.manage.pharmacies.create');"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 83,
+                "text": "Route::post('tenants/{tenant}/pharmacies', [PharmacyController::class, 'store'])->name('tenants.manage.pharmacies.store');"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 84,
+                "text": "Route::get('tenants/{tenant}/pharmacies/{pharmacy}/edit', [PharmacyController::class, 'edit'])->name('tenants.manage.pharmacies.edit');"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 85,
+                "text": "Route::put('tenants/{tenant}/pharmacies/{pharmacy}', [PharmacyController::class, 'update'])->name('tenants.manage.pharmacies.update');"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 86,
+                "text": "Route::delete('tenants/{tenant}/pharmacies/{pharmacy}', [PharmacyController::class, 'destroy'])->name('tenants.manage.pharmacies.destroy');"
+              },
+              {
+                "file": "routes/landlord.php",
+                "line": 87,
+                "text": "Route::post('tenants/{tenant}/pharmacies/{pharmacy}/restore', [PharmacyController::class, 'restore'])->name('tenants.manage.pharmacies.restore');"
+              },
+              {
+                "file": "routes/tenant.php",
+                "line": 46,
+                "text": "use App\\Http\\Controllers\\Tenants\\PharmacyController;"
+              },
+              {
+                "file": "routes/tenant.php",
+                "line": 236,
+                "text": "Route::get('pharmacies/search', [PharmacyController::class, 'search'])->name('pharmacies.search');"
+              },
+              {
+                "file": "routes/tenant.php",
+                "line": 512,
+                "text": "Route::resource('pharmacy', PharmacyController::class);"
+              },
+              {
+                "file": "routes/tenant.php",
+                "line": 513,
+                "text": "Route::post('pharmacy/{pharmacy}/default', [PharmacyController::class, 'set_default'])->name('pharmacy.set_default');"
+              },
+              {
+                "file": "routes/tenant.php",
+                "line": 514,
+                "text": "Route::post('pharmacy/{pharmacy}/restore', [PharmacyController::class, 'restore'])->name('pharmacy.restore');"
+              }
+            ]
+          }
+        ],
+        "truncated": false,
+        "depth": 3
+      }
+    ]
+  },
+  "checks": {
+    "status": "skipped",
+    "note": "skipped (CI runs these)"
+  },
+  "warnings": [],
+  "park_reason": null,
+  "park_note": null,
+  "cost_usd": 6.274,
+  "agent_stages": true,
+  "stages": {
+    "settle threads": {
+      "model": "claude-sonnet-5-5",
+      "cost_usd": 0.0833,
+      "status": "done"
+    },
+    "change map": {
+      "model": "claude-haiku-5-5",
+      "cost_usd": 0.0236,
+      "status": "done"
+    },
+    "planner": {
+      "model": "claude-sonnet-5-5",
+      "cost_usd": 0.0957,
+      "status": "done"
+    },
+    "sweep (haiku)": {
+      "model": "claude-haiku-5-5",
+      "cost_usd": 0.1262,
+      "status": "done"
+    },
+    "sweep": {
+      "model": "offload or haiku",
+      "cost_usd": 0.0,
+      "status": "done",
+      "note": "Haiku (offload declined or failed): 6 candidate(s), 6 found at the line they named"
+    },
+    "reviewer: pharmacy stock validation": {
+      "model": "claude-sonnet-5-5",
+      "cost_usd": 0.2845,
+      "status": "done"
+    },
+    "deep check": {
+      "model": "claude-opus-5-5",
+      "cost_usd": 1.3551,
+      "status": "done"
+    }
+  },
+  "stage_warnings": [],
+  "slices": [
+    {
+      "name": "pharmacy stock validation",
+      "files": [
+        "app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
+        "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php",
+        "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php",
+        "app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php",
+        "app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php",
+        "app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php",
+        "docs/feature/customer-pharmacy-stock-validation.md",
+        "lang/ar/app.php",
+        "lang/en/app.php",
+        "tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php",
+        "tests/Landlord/Http/Api/V1/CustomerPharmacyListTest.php",
+        "tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php",
+        "tests/Landlord/Traits/CreatesOrderRequests.php",
+        "tests/Landlord/Traits/SetsUpCustomerPharmacyPool.php",
+        "tests/Landlord/Traits/StocksPharmacyItems.php"
+      ],
+      "why": "One feature with a single shared fill rule used by the pharmacy list, item add and update, and checkout. The pieces depend on each other, so splitting them would make reviewers re-read the same service and pay startup cost twice.",
+      "model": "sonnet",
+      "rule_files": [
+        "docs/rules/api.md",
+        "docs/rules/exemplars.md",
+        "docs/rules/frontend-blade-livewire.md",
+        "docs/rules/frontend-react.md",
+        "docs/rules/general.md",
+        "docs/rules/php-layers.md",
+        "docs/rules/security.md",
+        "docs/rules/tests.md"
+      ]
+    }
+  ],
+  "review": {
+    "file": "REVIEW-2026-12-13.md",
+    "findings": 0,
+    "date": "2026-12-13",
+    "failures": [],
+    "unread": []
+  }
+}

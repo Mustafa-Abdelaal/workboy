@@ -1,0 +1,18 @@
+{
+  "id": "trial1",
+  "repo": "pharmacy-management-system",
+  "repo_path": "/home/mustafa/Projects/pharmacy-management-system",
+  "kind": "build",
+  "title": "trial1",
+  "stage": null,
+  "state": "done",
+  "park_reason": null,
+  "waiting_question": null,
+  "started": "2026-12-08T12:44:42+02:00",
+  "updated": "2026-12-10T23:27:55+02:00",
+  "cost_usd": 0.4869,
+  "worktree": "/home/mustafa/Projects/pms-run-trial1",
+  "log": "/home/mustafa/Projects/pharmacy-management-system/.git/workboy/runs/trial1/steps/review-1/log",
+  "resume_command": null,
+  "closed": true
+}

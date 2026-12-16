@@ -1,0 +1,12 @@
+{"case": 7,
+ "issues": [
+  {"id": "I1", "summary": "The lock gains a published-time key per package, written by a newer Composer than the composer:2.8 pinned in backend/Dockerfile; a later update on 2.8 would churn the lock", "location": "backend/composer.lock (package entries); backend/Dockerfile:2", "verdict": "nit", "deserved_severity": null, "raised_by": {"R2": "Suggestion"}, "evidence": "70 published-time lines are added in the diff, but the base lock already had 4 such keys and plugin-api-version 2.11.0 is unchanged, so the newer Composer was already in use before this change; Composer ignores the unknown key on install. Cosmetic churn only."},
+  {"id": "I2", "summary": "Guzzle 7.15.5 to 7.16.1 (and psr7, promises) could change behaviour ProxyService relies on (sink, on_headers, on_stats, handler stats)", "location": "backend/app/Services/ProxyService.php:128-189", "verdict": "unsure", "deserved_severity": null, "raised_by": {"R2": "uncertain note", "R3": "Suggestion"}, "evidence": "The versions do move as stated (minor bump within ^7). Whether anything in Guzzle 7.16 changes those handler options needs the upstream changelog or a test run, neither of which I can do here; R4 says it read the changelog and found nothing request-affecting."}
+ ],
+ "missed_by_all": [],
+ "review_scores": {
+  "R1": {"score": 0, "why": "Cut off mid-list after the first few version bumps; no complete review."},
+  "R2": {"score": 2, "why": "Accurate: constraints respected, no majors, nothing removed, polyfill-time correctly traced to Carbon, content-hash unchanged; honest about what it could not check. Its one suggestion is mostly pre-existing."},
+  "R3": {"score": 2, "why": "Accurate overall verdict and checks, but misattributes symfony/polyfill-time to league/uri (only nesbot/carbon 3.15.1 requires it); the Guzzle/proxy note is a reasonable flag."},
+  "R4": {"score": 2, "why": "Correct verdict and the most useful behaviour-change survey, but it says it ran composer validate and composer audit in the app container despite the brief's 'don't start any processes', overstates the change count (66 against the 43 version changes I count), and its changelog claims cannot be checked offline."}
+ }}

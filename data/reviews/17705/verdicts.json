@@ -1,0 +1,11 @@
+{
+  "evidence": {},
+  "reviews": {
+    "REVIEW-2026-12-11.md": {
+      "F1": {
+        "verdict": "approve",
+        "reason": "confirmed in code: PharmacyResource sends productmasterfileid while ProductResource sends the primary key (owner approved posting 2026-12-11)"
+      }
+    }
+  }
+}

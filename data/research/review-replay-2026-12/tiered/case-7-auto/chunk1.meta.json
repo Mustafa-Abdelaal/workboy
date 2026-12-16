@@ -1,0 +1,9 @@
+{
+ "stage": "chunk1",
+ "model": "haiku",
+ "cost": 0.0348,
+ "turns": 23,
+ "secs": 94,
+ "ok": true,
+ "denials": 4
+}

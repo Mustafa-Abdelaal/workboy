@@ -1,0 +1,18 @@
+{
+  "id": "02-test-harness",
+  "repo": "isupply-mail",
+  "repo_path": "/home/mustafa/Projects/isupply-mail",
+  "kind": "build",
+  "title": "02-test-harness",
+  "stage": null,
+  "state": "done",
+  "park_reason": null,
+  "waiting_question": null,
+  "started": "2026-12-09T01:59:46+02:00",
+  "updated": "2026-12-10T23:27:55+02:00",
+  "cost_usd": 5.3156,
+  "worktree": "/home/mustafa/Projects/isupply-mail-run-02-test-harness",
+  "log": "/home/mustafa/Projects/isupply-mail/.git/workboy/runs/02-test-harness/steps/land-1/log",
+  "resume_command": null,
+  "closed": true
+}

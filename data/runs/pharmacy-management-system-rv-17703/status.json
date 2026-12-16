@@ -1,0 +1,26 @@
+{
+  "id": "rv-17703",
+  "repo": "pharmacy-management-system",
+  "repo_path": "/home/mustafa/Projects/pharmacy-management-system",
+  "kind": "review",
+  "title": "review 17703: feat(insurance) [17703] |  final reject an item after final approval (DEV)",
+  "stage": {
+    "name": "review written",
+    "description": "review written"
+  },
+  "state": "done",
+  "park_reason": null,
+  "waiting_question": null,
+  "started": "2026-12-13T08:41:02+02:00",
+  "updated": "2026-12-14T13:03:14+02:00",
+  "cost_usd": 45.4424,
+  "worktree": "/home/mustafa/Projects/pms-run-rv-17703",
+  "log": null,
+  "activity": "/home/mustafa/Projects/pharmacy-management-system/.git/workboy/runs/rv-17703/activity.jsonl",
+  "resume_command": null,
+  "retry_command": null,
+  "waiting_for": null,
+  "pause_until": null,
+  "process": null,
+  "closed": false
+}

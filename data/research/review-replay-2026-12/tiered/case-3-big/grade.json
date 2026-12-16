@@ -1,0 +1,46 @@
+{
+ "key": [
+  {
+   "id": "I1",
+   "result": "found",
+   "review_severity": "important"
+  },
+  {
+   "id": "I2",
+   "result": "found",
+   "review_severity": "suggestion"
+  },
+  {
+   "id": "I3",
+   "result": "found",
+   "review_severity": "important"
+  },
+  {
+   "id": "I4",
+   "result": "found",
+   "review_severity": "suggestion"
+  },
+  {
+   "id": "I5",
+   "result": "partly",
+   "review_severity": "suggestion"
+  }
+ ],
+ "extra": [
+  {
+   "finding": "Progress file says review fixes F1-F4 were committed in f46c1dd, but that commit is not in HEAD",
+   "verdict": "real",
+   "severity": "important",
+   "why": "HEAD still has the non-exact locator, min-h-0 with no floor, and the misplaced guide sentence, so the progress file's ticked fixes are wrong about what is in HEAD."
+  },
+  {
+   "finding": "backlog.md:752 UX-response-tools-gap still says the body is capped at max-h-72",
+   "verdict": "real",
+   "severity": "minor",
+   "why": "Line 752 still says 'body capped at max-h-72', which this change made false, so Rule 11 docs-sync is incomplete."
+  }
+ ],
+ "usefulness": 3,
+ "comment": "Raises every real key issue with the right severity for the two important ones, skips the false alarm and the nits, and adds two valid extra findings (progress file out of step with HEAD, a stale backlog row); it only half-covers the missing RequestPanel and Scratchpad wrapper tests.",
+ "grader_cost": 0.1851796
+}

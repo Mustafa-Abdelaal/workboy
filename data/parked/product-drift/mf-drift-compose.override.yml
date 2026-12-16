@@ -1,0 +1,8 @@
+# Used only by the Product Drift worktree /home/mustafa/Projects/mf-product-drift (via COMPOSE_FILE in its .env).
+# catalog-hub's docker-compose.yml names its MySQL volume sail-mysql-catalog-hub, which is the owner's dev data.
+volumes:
+    sail-mysql:
+        driver: local
+        # 2026-12-09 end-to-end run: working copy of the owner's data (pristine copy: mf-drift_e2e-pristine).
+        # The volume used before the run was mf-drift_sail-mysql.
+        name: mf-drift_e2e-mysql

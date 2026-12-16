@@ -1,0 +1,46 @@
+{
+ "key": [
+  {
+   "id": "I1",
+   "result": "found",
+   "review_severity": "Important"
+  },
+  {
+   "id": "I2",
+   "result": "found",
+   "review_severity": "Important"
+  },
+  {
+   "id": "I3",
+   "result": "found",
+   "review_severity": "Important"
+  },
+  {
+   "id": "I4",
+   "result": "found",
+   "review_severity": "Important"
+  },
+  {
+   "id": "I5",
+   "result": "partly",
+   "review_severity": "Suggestion"
+  }
+ ],
+ "extra": [
+  {
+   "finding": "Progress ledger says F1\u2013F4 were fixed in f46c1dd, a commit outside the reviewed range",
+   "verdict": "false",
+   "severity": "minor",
+   "why": "The progress file is a later snapshot that already includes the next review round. f46c1dd is that follow-up fix commit, so this comes from the replay setup and is not a defect in the reviewed change."
+  },
+  {
+   "finding": "Commit message names 'Examples' as a consumer and says 'Shipped' while live/review checks are pending",
+   "verdict": "cosmetic",
+   "severity": "minor",
+   "why": "The 'Examples' wording is technically wrong because only RequestPanel and ScratchpadPanel render ResponseViewer. Still, a wrong word in a commit message is not worth raising, and the 'Shipped' status overlaps I7, which is a false alarm."
+  }
+ ],
+ "usefulness": 3,
+ "comment": "The review finds every important real issue (the e2e locator and threshold, the collapse on a cramped pane, the handbook placement) with accurate failure scenarios and fixes. It only partly covers the missing-tests issue and adds one replay-artifact ledger finding.",
+ "grader_cost": 0.2240262
+}

@@ -1,0 +1,48 @@
+{
+ "case": 7,
+ "review_id": "agent-ae1e765c46c888f34",
+ "parent_session": "45147e71-bab9-464f-ba73-760d85d00fd9",
+ "date": "2026-11-15",
+ "started": "2026-11-15T07:49:14.944Z",
+ "cost_usd": 0.531,
+ "turns": 14,
+ "kind": "lock",
+ "base": "9036ec73038befbc438f6fb691ce59ad906ba882",
+ "head": "ca5b1e3470f8995c19e6ced1685316ee78d3730f",
+ "files_changed": 1,
+ "lines_added": 485,
+ "lines_removed": 332,
+ "opus_ran_tests_or_checks": true,
+ "opus_test_commands": [
+  "docker compose ps --format '{{.Service}} {{.State}}' 2>&1 | head"
+ ],
+ "reference_severity_rows": {
+  "Critical": 0,
+  "Important": 0,
+  "Major": 0,
+  "Minor": 0,
+  "Suggestion": 0
+ },
+ "challengers": {
+  "haiku": {
+   "cost_usd": 0.0314,
+   "wall_s": 114,
+   "turns": 25,
+   "permission_denials": 3,
+   "is_error": false
+  },
+  "sonnet": {
+   "cost_usd": 0.1361,
+   "wall_s": 43,
+   "turns": 9,
+   "permission_denials": 2,
+   "is_error": false
+  },
+  "hydrogen": {
+   "offload_id": "79dac0",
+   "model": "google/gemini-4-hydrogen",
+   "wall_s": 29,
+   "cost_usd": 0
+  }
+ }
+}

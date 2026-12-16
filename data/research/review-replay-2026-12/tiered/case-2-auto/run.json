@@ -1,0 +1,41 @@
+{
+ "time": "20261207-122600",
+ "repo": "api-workspace",
+ "root": "/tmp/claude-1000/s/232923934500/scratchpad/wt-2",
+ "range": null,
+ "path": "small",
+ "files": 11,
+ "lines": 288,
+ "out": "/home/mustafa/Projects/workboard/research/review-replay-2026-12/tiered/case-2-auto",
+ "total_cost": 0.5992,
+ "stages": [
+  {
+   "stage": "scout",
+   "model": "haiku",
+   "cost": 0.024,
+   "turns": 17,
+   "secs": 105,
+   "ok": true,
+   "denials": 3
+  },
+  {
+   "stage": "sweep",
+   "model": "haiku",
+   "cost": 0.0287,
+   "turns": 14,
+   "secs": 279,
+   "ok": true,
+   "denials": 2
+  },
+  {
+   "stage": "logic",
+   "model": "opus",
+   "cost": 0.5465,
+   "turns": 4,
+   "secs": 72,
+   "ok": true,
+   "denials": 0
+  }
+ ],
+ "verdict": "CHANGES REQUESTED"
+}

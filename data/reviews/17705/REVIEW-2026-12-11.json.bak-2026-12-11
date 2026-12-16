@@ -1,0 +1,25 @@
+{
+  "key": "17705",
+  "pr": {
+    "host": "azure",
+    "id": 17173,
+    "org": "milesegyptdt",
+    "project": "RX",
+    "repository": "rx-backend",
+    "url": "https://dev.azure.com/milesegyptdt/RX/_git/rx-backend/pullrequest/17173",
+    "title": "Consumer App [17705] |  Customer pharmacy stock validation (STG)",
+    "description": "Adding or raising an order request line is refused when no pharmacy serving the request area can fill it. The customer pharmacy list drops pharmacies that fill no line and shows each one's available and missing items. Design: docs/feature/customer-pharmacy-stock-validation.md.",
+    "source_branch": "pivot/stg/17705-customer-pharmacy-stock-validation",
+    "target_branch": "staging",
+    "author": "Ahmed Bakr",
+    "status": "active",
+    "is_draft": false
+  },
+  "reviewed_through": "a3ce4bcaa148cb882d5026882a301c7bd402e09b",
+  "head": "a3ce4bcaa148cb882d5026882a301c7bd402e09b",
+  "base": "7663c9618fd3110dcadb9e2689c110d528292087",
+  "findings": [],
+  "rejected": [],
+  "mechanical": [],
+  "settlements": []
+}

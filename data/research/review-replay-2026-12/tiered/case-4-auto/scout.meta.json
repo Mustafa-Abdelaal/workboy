@@ -1,0 +1,9 @@
+{
+ "stage": "scout",
+ "model": "haiku",
+ "cost": 0.3367,
+ "turns": 49,
+ "secs": 368,
+ "ok": true,
+ "denials": 5
+}

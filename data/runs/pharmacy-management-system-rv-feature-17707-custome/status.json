@@ -1,0 +1,26 @@
+{
+  "id": "rv-feature-17707-custome",
+  "repo": "pharmacy-management-system",
+  "repo_path": "/home/mustafa/Projects/pharmacy-management-system",
+  "kind": "review",
+  "title": "review feature-17707-customer-order-lifecycle: Consumer App [17707] |  Customer order lifecycle Actions (DEV)",
+  "stage": {
+    "name": "review written",
+    "description": "review written"
+  },
+  "state": "done",
+  "park_reason": null,
+  "waiting_question": null,
+  "started": "2026-12-14T11:36:06+02:00",
+  "updated": "2026-12-14T13:10:02+02:00",
+  "cost_usd": 9.3217,
+  "worktree": "/home/mustafa/Projects/pms-run-rv-feature-17707-custome",
+  "log": null,
+  "activity": "/home/mustafa/Projects/pharmacy-management-system/.git/workboy/runs/rv-feature-17707-custome/activity.jsonl",
+  "resume_command": null,
+  "retry_command": null,
+  "waiting_for": null,
+  "pause_until": null,
+  "process": null,
+  "closed": false
+}

@@ -1,0 +1,62 @@
+{
+ "key": [
+  {
+   "id": "I1",
+   "result": "partly",
+   "review_severity": "Suggestion"
+  },
+  {
+   "id": "I2",
+   "result": "found",
+   "review_severity": "Suggestion"
+  },
+  {
+   "id": "I3",
+   "result": "partly",
+   "review_severity": "Suggestion"
+  },
+  {
+   "id": "I4",
+   "result": "found",
+   "review_severity": "Suggestion"
+  },
+  {
+   "id": "I5",
+   "result": "missed",
+   "review_severity": "dropped as pre-existing/documented"
+  },
+  {
+   "id": "I6",
+   "result": "missed",
+   "review_severity": "deemed out of scope"
+  },
+  {
+   "id": "I7",
+   "result": "missed",
+   "review_severity": "none"
+  }
+ ],
+ "extra": [
+  {
+   "finding": "Rows/Examples saved between the 2026-10-26 backfill and this change keep Cookie/credential-named headers in clear, while the user guide implies all older entries were masked",
+   "verdict": "real",
+   "severity": "minor",
+   "why": "The backfill ran on 10-26 and new-row masking for Cookie starts only with this change, so the guide's 'entries saved before this masking began were masked on 2026-10-26' wording overstates coverage. Whether it matters depends on deployed data."
+  },
+  {
+   "finding": "project-management.md:71 token-row masking text lists only Authorization",
+   "verdict": "real",
+   "severity": "minor",
+   "why": "Confirmed: the doc names only the request's Authorization header, but redactTokenExchange now uses redactSharedRequestHeaders, which also masks Cookie and credential-named headers."
+  },
+  {
+   "finding": "Stale comments in headerDedupe.ts (redactTokenExchange docblock and the REDACTED_HEADER_VALUE comment)",
+   "verdict": "cosmetic",
+   "severity": "minor",
+   "why": "Confirmed stale: the docblock says only Authorization is masked, while the code calls redactSharedRequestHeaders. These are comment-only."
+  }
+ ],
+ "usefulness": 2,
+ "comment": "The review gets the doc and over-masking issues right and adds a real point about masking that applies only from this change onward. But it treats the dropped-on-reopen Example headers (I1) as acceptable rather than flagging them as a regression. It also misses sentCredentialValues, dismisses hand-typed and Postman-imported Examples, and never flags the docs' false 'auth/next Send restores it' promises.",
+ "grader_cost": 0.1937192
+}

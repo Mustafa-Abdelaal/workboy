@@ -1,0 +1,2 @@
+use Mockery\MockInterface;
+use PHPUnit\Framework\Attributes\DataProvider;

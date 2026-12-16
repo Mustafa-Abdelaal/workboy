@@ -1,0 +1,45 @@
+{
+ "case": 5,
+ "review_id": "agent-adc0e70991c6ac9be",
+ "parent_session": "e3687e22-0e8a-428a-8807-a2487bc5294e",
+ "date": "2026-11-13",
+ "started": "2026-11-13T18:53:48.895Z",
+ "cost_usd": 0.961,
+ "turns": 17,
+ "kind": "unc",
+ "base": "693e529fdb1eedb9d7140f98414edbafafd2c3d1",
+ "head": null,
+ "files_changed": 4,
+ "lines_added": 91,
+ "lines_removed": 9,
+ "opus_ran_tests_or_checks": false,
+ "opus_test_commands": [],
+ "reference_severity_rows": {
+  "Critical": 0,
+  "Important": 1,
+  "Major": 0,
+  "Minor": 0,
+  "Suggestion": 4
+ },
+ "challengers": {
+  "haiku": {
+   "cost_usd": 0.0162,
+   "wall_s": 75,
+   "turns": 7,
+   "permission_denials": 0,
+   "is_error": false
+  },
+  "sonnet": {
+   "cost_usd": 0.2136,
+   "wall_s": 64,
+   "turns": 7,
+   "permission_denials": 0,
+   "is_error": false
+  },
+  "hydrogen": {
+   "status": "failed",
+   "reason": "Hydrogen 503 high demand / quota; nemotron-3.5-super-vl timed out or returned empty (length) at 250k and 120k char caps",
+   "cost_usd": 0
+  }
+ }
+}

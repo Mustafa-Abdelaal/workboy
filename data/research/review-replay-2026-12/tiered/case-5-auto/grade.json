@@ -1,0 +1,36 @@
+{
+ "key": [
+  {
+   "id": "I1",
+   "result": "found",
+   "review_severity": "Suggestion"
+  },
+  {
+   "id": "I2",
+   "result": "missed",
+   "review_severity": ""
+  },
+  {
+   "id": "I5",
+   "result": "missed",
+   "review_severity": ""
+  }
+ ],
+ "extra": [
+  {
+   "finding": "Count misses OpenCode small_model (openrouter nemotron) title/side calls, which still hit OpenRouter after the cap",
+   "verdict": "real",
+   "severity": "important",
+   "why": "opencode.json sets small_model to an openrouter/ model; title generation is not stored as assistant session_message rows and runs even when FREE_AGENT_MODEL has no openrouter/ entry, so the cap undercounts and does not stop OpenRouter traffic"
+  },
+  {
+   "finding": "free-agent-run.sh exit-13 message says models failed when the cap emptied the list",
+   "verdict": "cosmetic",
+   "severity": "minor",
+   "why": "Same as key I8, which the key marks as a nit"
+  }
+ ],
+ "usefulness": 2,
+ "comment": "Caught the untested wiring and found a real gap the key lacks (uncounted small_model OpenRouter calls), but missed the report-time count across 00:00 UTC (I2) and described the exit-13 wait-then-Sonnet path as correct instead of flagging it (I5).",
+ "grader_cost": 0.1673748
+}
