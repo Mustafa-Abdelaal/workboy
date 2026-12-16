@@ -1,0 +1,5 @@
+			message: "#^Access to an undefined property Tests\\\\Tenant\\\\Http\\\\CustomerControllerTest\\:\\:\\$service\\.$#"
+			count: 5
+			path: tests/Tenant/Http/CustomerControllerTest.php
+
+		-

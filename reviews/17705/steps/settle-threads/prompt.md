@@ -3,7 +3,7 @@ problem in an earlier round. The author may have pushed a fix since, replied to 
 say, for every thread, whether the problem is now fixed, using the code at the PR's latest commit.
 
 You may read anything in the worktree (the current directory) and run read-only git commands. You may not change any
-file. The PR's latest commit is `a3ce4bcaa148cb882d5026882a301c7bd402e09b`; read a file there with `git show a3ce4bcaa148cb882d5026882a301c7bd402e09b:<path>` when the excerpt below is
+file. The PR's latest commit is `b2d51d3b65ed7e7e75670256fdb1500448cc0891`; read a file there with `git show b2d51d3b65ed7e7e75670256fdb1500448cc0891:<path>` when the excerpt below is
 not enough. Look for the problem itself, not only the line it was attached to: code moves, and a fix can sit in
 another method or file.
 
@@ -85,6 +85,9 @@ Acceptance Criteria
 
 - Ensure stock availability is consistent between the pharmacy listing, cart, and order placement.
 
+The owner's spec and what to look at:
+So update the changes doc and check the current comments on the PR as author should have fixed them, check them to see what's fixed and what's still open then review the new changes to make sure they don't cause any new issues, and ofc check if something from the original review is still open
+
 ## The threads
 
 ### Thread ref 1
@@ -109,15 +112,16 @@ Comments, oldest first:
        'name' => (string) ($item->product?->name ?? $item->product_masterfile_id),
    ])->all(),
    ```
+2. **Ahmed Bakr:** Fixed in bdc7fd562. Each `missing_items` entry is now `{ id, product_id, name }`: `id` is the order request item, so the app can call `PATCH` or `DELETE items/{item}` directly, and `product_id` is the product's primary key, the same value as `items[].product.id`. I changed `CustomerPharmacyStockTest` to expect both ids first and watched it fail on the masterfile id, then fixed `PharmacyResource::stock()`. The JSON example in the feature doc matches.
 
 The code now:
 
-`app/Http/Resources/Landlord/Api/V1/PharmacyResource.php` lines 42-63 at `a3ce4bcaa1` (the thread's line may have moved since it was posted):
+`app/Http/Resources/Landlord/Api/V1/PharmacyResource.php` lines 42-64 at `b2d51d3b65` (the thread's line may have moved since it was posted):
 ```
    42      }
    43  
    44      /**
-   45       * @return array{available_items_count: int, requested_items_count: int, missing_items: list<array{product_id: string, name: string}>}
+   45       * @return array{available_items_count: int, requested_items_count: int, missing_items: list<array{id: string, product_id: string|null, name: string}>}
    46       */
    47      private function stock(): array
    48      {
@@ -130,187 +134,44 @@ The code now:
    55              'available_items_count' => $availableItems->count(),
    56              'requested_items_count' => $availableItems->count() + $missingItems->count(),
    57              'missing_items' => $missingItems->map(fn (OrderRequestItem $item): array => [
-   58                  'product_id' => (string) $item->product_masterfile_id,
-   59                  'name' => (string) ($item->product?->name ?? $item->product_masterfile_id),
-   60              ])->all(),
-   61          ];
-   62      }
-   63  }
+   58                  'id' => $item->id,
+   59                  'product_id' => $item->product?->id,
+   60                  'name' => (string) ($item->product?->name ?? $item->product_masterfile_id),
+   61              ])->all(),
+   62          ];
+   63      }
+   64  }
 ```
 
 How `app/Http/Resources/Landlord/Api/V1/PharmacyResource.php` changed since the thread was posted (`a3ce4bcaa1` to now):
 
-(no change to this file since then)
+```diff
+diff --git a/app/Http/Resources/Landlord/Api/V1/PharmacyResource.php b/app/Http/Resources/Landlord/Api/V1/PharmacyResource.php
+index 04959bceb..f35ececd8 100644
+--- a/app/Http/Resources/Landlord/Api/V1/PharmacyResource.php
++++ b/app/Http/Resources/Landlord/Api/V1/PharmacyResource.php
+@@ -42,7 +42,7 @@ public function toArray(Request $request): array
+     }
+ 
+     /**
+-     * @return array{available_items_count: int, requested_items_count: int, missing_items: list<array{product_id: string, name: string}>}
++     * @return array{available_items_count: int, requested_items_count: int, missing_items: list<array{id: string, product_id: string|null, name: string}>}
+      */
+     private function stock(): array
+     {
+@@ -55,7 +55,8 @@ private function stock(): array
+             'available_items_count' => $availableItems->count(),
+             'requested_items_count' => $availableItems->count() + $missingItems->count(),
+             'missing_items' => $missingItems->map(fn (OrderRequestItem $item): array => [
+-                'product_id' => (string) $item->product_masterfile_id,
++                'id' => $item->id,
++                'product_id' => $item->product?->id,
+                 'name' => (string) ($item->product?->name ?? $item->product_masterfile_id),
+             ])->all(),
+         ];
+```
 
 ### Thread ref 2
-
-Posted by rami.amro.ahmed (a person on the team), on `app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php:132`.
-
-Comments, oldest first:
-
-1. **rami.amro.ahmed:** **Minor · L14** Raising the quantity of a line on a submitted or cancelled request walks every tenant and answers 422 "out of stock" instead of 404
-   
-   `validateStock` (line 69) runs before the OPEN check in `validateBeforeUpdate` (line 147). A PATCH that raises the quantity on an item of a request in AWAITING_PHARMACY_ACCEPTANCE visits every serving tenant database. When none can fill the quantity, the caller gets `product_out_of_stock` instead of the 404 every other path returns for a request that is not open.
-   
-   ```suggestion
-           if ($openRequest->status !== OrderRequestStatus::OPEN || $dto->quantity <= (float) $item->quantity || $product === null || $product->trashed()) {
-   ```
-2. **Ahmed Bakr:** Fixed in 78533cc1b. `validateStock` now returns early when the request isn't `OPEN`, so the PATCH reaches the 404 in `validateBeforeUpdate` and no tenant is visited. New test `test_raising_a_line_on_a_submitted_request_answers_not_found_without_reading_tenant_stock` submits a request, raises the line past any stock, and asserts a 404 with zero `pharmacy_items` queries.
-
-The code now:
-
-`app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php` lines 117-147 at `a3ce4bcaa1` (the thread's line may have moved since it was posted):
-```
-  117  
-  118              return $orderRequest;
-  119          });
-  120      }
-  121  
-  122      /**
-  123       * Refuse raising the quantity when the selected pharmacy, or with none selected every serving pharmacy, can't fill it; keeping or lowering it is never refused, and a request that isn't open is left to the 404 under the lock.
-  124       * Runs before the order request lock, so tenants are never visited while it's held.
-  125       *
-  126       * @param  Collection<array-key, Product>  $products
-  127       *
-  128       * @throws ValidationException
-  129       */
-  130      private function validateStock(UpdateOrderRequestItemDTO $dto, OrderRequest $openRequest, OrderRequestItem $item, Collection $products): void
-  131      {
-  132          $product = $products->get($item->product_masterfile_id);
-  133          if ($openRequest->status !== OrderRequestStatus::OPEN || $dto->quantity <= (float) $item->quantity || $product === null || $product->trashed()) {
-  134              return;
-  135          }
-  136  
-  137          $pharmacyId = $openRequest->pharmacy_id;
-  138          if (! $this->stockAvailabilityService->handle($product, $dto->quantity, (string) $openRequest->location_id, (string) $openRequest->insurance_company_id, $pharmacyId)) {
-  139              $message = $pharmacyId === null ? 'app.order_requests.product_out_of_stock' : 'app.order_requests.product_out_of_stock_at_selected_pharmacy';
-  140              throw ValidationException::withMessages(['quantity' => [__($message, ['product_name' => $product->name])]]);
-  141          }
-  142      }
-  143  
-  144      /**
-  145       * Validate ownership and the eligibility needed to recalculate an existing item.
-  146       *
-  147       * @param  Collection<array-key, Product>  $products
-```
-
-The commit the thread was posted on is not known here, so there is no diff since then; compare with the code above.
-
-### Thread ref 3
-
-Posted by rami.amro.ahmed (a person on the team), on `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php:197`.
-
-Comments, oldest first:
-
-1. **rami.amro.ahmed:** **Major** Adding or raising a line checks every serving pharmacy instead of the one the customer already picked, so the quantity is accepted and then fails at submit
-   
-   A customer has pharmacy P1 selected on the open request. P1 holds 1 large unit and P2 holds 5. A POST for quantity 3 succeeds because P2 can fill it. The line comes back `is_available: false` and drops out of the totals. Changing the status to awaiting pharmacy acceptance then fails with `pharmacy_item_unavailable`. AC3 of 17705 asks to stop a quantity over stock at add time with a clear message. Here only the flag signals it, and only after the write.
-   
-   Also in `app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php:136`, `app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php:134`, and `test_selected_pharmacy_does_not_narrow_the_stock_check`, which pins the current behaviour, plus the matching line in `docs/feature/customer-pharmacy-stock-validation.md`.
-   
-   When `$openRequest?->pharmacy_id !== null`, check only that pharmacy: call `fillableItemsByPharmacy` for that one pharmacy, or give `anyServingPharmacyCanFill` an optional pharmacy filter. Keep the any-pharmacy walk when no pharmacy is selected. Then flip the test and the doc line.
-2. **Ahmed Bakr:** Fixed in 78533cc1b. When the open request has a `pharmacy_id`, the check now looks at that pharmacy only: `handle()` takes an optional pharmacy id and filters the serving pharmacies to it. With no pharmacy selected it still walks every serving pharmacy. Both create and update pass it.
-   
-   `test_selected_pharmacy_does_not_narrow_the_stock_check` is replaced by `test_a_selected_pharmacy_alone_decides_whether_a_line_can_be_added_or_raised`, using your case: the selected pharmacy holds 1 large unit and another holds 5. POST 3 is refused, POST 1 is accepted, and PATCH to 3 is refused. The doc line is flipped.
-
-The code now:
-
-`app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php` lines 182-212 at `a3ce4bcaa1` (the thread's line may have moved since it was posted):
-```
-  182  
-  183      /**
-  184       * Refuse a new line, or a higher quantity on an existing one, that the selected pharmacy, or with none selected every serving pharmacy, can't fill. Runs before the order request lock, so tenants are never visited while it's held.
-  185       *
-  186       * @throws ValidationException
-  187       */
-  188      private function validateStock(CreateOrderRequestItemDTO $dto, Product $product, CustomerInsuranceCard $card, ?OrderRequest $openRequest, ?string $defaultLocationId): void
-  189      {
-  190          $savedQuantity = $openRequest === null ? null : $this->orderRequestItemService->getQuery(['order_request_id' => $openRequest->id])
-  191              ->where('product_masterfile_id', $product->masterfile_id)
-  192              ->value('quantity');
-  193          if ($savedQuantity !== null && $dto->quantity <= (float) $savedQuantity) {
-  194              return;
-  195          }
-  196  
-  197          $locationId = (string) ($openRequest?->location_id ?? $defaultLocationId);
-  198          $insuranceCompanyId = (string) ($openRequest?->insurance_company_id ?? $card->insurance_company_id);
-  199          $pharmacyId = $openRequest?->pharmacy_id;
-  200          if (! $this->stockAvailabilityService->handle($product, $dto->quantity, $locationId, $insuranceCompanyId, $pharmacyId)) {
-  201              $message = $pharmacyId === null ? 'app.order_requests.product_out_of_stock' : 'app.order_requests.product_out_of_stock_at_selected_pharmacy';
-  202              throw ValidationException::withMessages(['quantity' => [__($message, ['product_name' => $product->name])]]);
-  203          }
-  204      }
-  205  
-  206      /**
-  207       * @param  Collection<array-key, Product>  $products
-  208       */
-  209      private function validateBeforeCreate(CreateOrderRequestItemDTO $dto, OrderRequest $orderRequest, Product $product, CustomerInsuranceCard $card, Collection $products, string|int|float|null $unitPrice): array
-  210      {
-  211          if ($orderRequest->status !== OrderRequestStatus::OPEN) {
-  212              throw ValidationException::withMessages(['order_request' => [__('app.order_requests.open_request_required')]]);
-```
-
-The commit the thread was posted on is not known here, so there is no diff since then; compare with the code above.
-
-### Thread ref 4
-
-Posted by rami.amro.ahmed (a person on the team), on `lang/en/app.php:108`.
-
-Comments, oldest first:
-
-1. **rami.amro.ahmed:** **Minor** The message says "out of stock" also when the pharmacy simply holds less than the quantity asked for
-   
-   The same key is thrown when a pharmacy has 1 large unit and the customer asks for 2. The customer reads "out of stock" and has no way to tell that a lower quantity would go through. AC3 asks for a clear message.
-   
-   ```suggestion
-           'product_out_of_stock' => ':product_name is not available in this quantity at any pharmacy that delivers to your area.',
-   ```
-   
-   Also in `lang/ar/app.php:105`, reworded to match (for example `:product_name غير متوفر بهذه الكمية في أي صيدلية توصل إلى منطقتك.`).
-2. **Ahmed Bakr:** Done in 78533cc1b with your wording, in en and ar.
-   
-   I also added a second key, `product_out_of_stock_at_selected_pharmacy` (":product_name is not available in this quantity at the selected pharmacy."), used when a pharmacy is selected. After the fix on the selected pharmacy thread, "at any pharmacy that delivers to your area" would be wrong in that case, because another pharmacy may still hold it.
-
-The code now:
-
-`lang/en/app.php` lines 93-123 at `a3ce4bcaa1` (the thread's line may have moved since it was posted):
-```
-   93          'view_details' => 'View Details',
-   94          'customer_search' => 'Name or phone number',
-   95          'copayment' => 'Copayment',
-   96          'invalid_inputs' => 'The order request contains invalid inputs.',
-   97          'invalid_cursor' => 'Invalid cursor.',
-   98          'open_request_exists' => 'You already have an open order request.',
-   99          'request_not_editable' => 'Only open order requests can be changed.',
-  100          'request_not_cancellable' => 'This order cannot be cancelled in its current status.',
-  101          'empty_request' => 'Add at least one product before submitting the order request.',
-  102          'open_request_required' => 'Create an order request with a delivery location before adding products.',
-  103          'product_masterfile_required' => 'This product has no masterfile identifier and cannot be requested.',
-  104          'insurance_card_required' => 'Select an insurance card before adding products to the order request.',
-  105          'product_not_covered' => 'This product is not covered by the selected insurance plan.',
-  106          'product_price_unavailable' => 'A price is not available for this product.',
-  107          'pharmacy_item_unavailable' => ':product_name is no longer available at the selected pharmacy.',
-  108          'product_out_of_stock' => ':product_name is not available in this quantity at any pharmacy that delivers to your area.',
-  109          'product_out_of_stock_at_selected_pharmacy' => ':product_name is not available in this quantity at the selected pharmacy.',
-  110          'order_request_contains_uncovered_product' => 'One or more products in your order request are no longer covered.',
-  111          'insurance_card_in_use' => 'This insurance card is used by an order request that is still in progress, so it cannot be deleted.',
-  112          'pharmacy_unavailable' => 'The selected pharmacy is not available. Choose another pharmacy.',
-  113          'request_changed' => 'Your order request was changed while this update was running. Please try again.',
-  114          'no_open_request' => 'You have no open order request, so there is no delivery location to list pharmacies for.',
-  115          'unknown_location' => 'The selected delivery location does not exist.',
-  116          'invalid_delivery_location' => 'Choose a delivery area from one of your saved addresses.',
-  117          'invalid_pharmacy' => 'The selected pharmacy is unavailable for your delivery location.',
-  118      ],
-  119  
-  120      'products' => [
-  121          'title' => 'Items',
-  122          'name' => 'Name',
-  123          'add' => 'Add Item',
-```
-
-The commit the thread was posted on is not known here, so there is no diff since then; compare with the code above.
-
-### Thread ref 5
 
 Posted by rami.amro.ahmed (a person on the team), on `app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php:134`.
 
@@ -322,10 +183,11 @@ Comments, oldest first:
    
    Not needed for this merge. When tenants per area grow, cap the walk or cache the `(tenant, insurance company)` support check per request, or note the expected tenant count in the feature doc.
 2. **Ahmed Bakr:** Left for later as you suggested. There's a TODO above the tenant walk in `handle()`, and a "Walk cost" note in the feature doc that explains the limit and the two options: cap the walk, or cache each tenant's insurance check per request.
+3. **rami.amro.ahmed:** Re-checked at b2d51d3: deferred as agreed. The TODO above the tenant walk and the doc's Walk cost note record the limit. Staying open as a reminder, not blocking.
 
 The code now:
 
-`app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php` lines 119-149 at `a3ce4bcaa1` (the thread's line may have moved since it was posted):
+`app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php` lines 119-149 at `b2d51d3b65` (the thread's line may have moved since it was posted):
 ```
   119                  $fillable[(string) $pharmacy->id] = $this->availableItems($items, $products, $stock->get((string) $pharmacy->tenant_pharmacy_id, new Collection));
   120              }
@@ -358,60 +220,6 @@ The code now:
   147          $pharmaciesByTenant = $this->pharmacyService->getPharmaciesServingLocations($locationIds)
   148              ->when($pharmacyId !== null, fn (Builder $query): Builder => $query->where('id', $pharmacyId))
   149              ->orderBy('id')
-```
-
-The commit the thread was posted on is not known here, so there is no diff since then; compare with the code above.
-
-### Thread ref 6
-
-Posted by rami.amro.ahmed (a person on the team), on `app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php:27`.
-
-Comments, oldest first:
-
-1. **rami.amro.ahmed:** **Minor · L7** A BusinessService with four public entry points and no `handle()`
-   
-   `pharmacyItems`, `availableItems`, `fillableItemsByPharmacy` and `anyServingPharmacyCanFill` are all public. L7 expects a BusinessService to expose one `handle()`. Having one owner for the fill rule is the right decision, but in this shape a future caller can pick the wrong entry point.
-   
-   Make `anyServingPharmacyCanFill` the `handle()` and keep the others as the narrow shared surface checkout and the list need. Or, if this is an accepted exception to L7, say so in the class docblock.
-2. **Ahmed Bakr:** Done in 78533cc1b. `anyServingPharmacyCanFill` is now `handle()`, and the class docblock says item writes call `handle()` while checkout and the pharmacy list share the other public methods.
-   
-   Related, in 0e76d8976: the list service no longer builds the `stock` JSON. It sets `availableItems` and `missingItems` on each pharmacy, and `PharmacyResource` shapes the block, the same way `is_available` works on order request items. The response is unchanged.
-
-The code now:
-
-`app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php` lines 12-42 at `a3ce4bcaa1` (the thread's line may have moved since it was posted):
-```
-   12  use App\Models\Tenant\PharmacyItem;
-   13  use App\Models\Tenant\Scopes\BelongsToPharmacyScope;
-   14  use App\Services\BaseService;
-   15  use App\Services\Landlord\CrudServices\LocationService;
-   16  use App\Services\Landlord\CrudServices\PharmacyService;
-   17  use App\Services\Landlord\CrudServices\TenantService;
-   18  use App\Services\Tenant\CrudServices\InsuranceCompanyService;
-   19  use App\Services\Tenant\CrudServices\PharmacyItemService;
-   20  use Illuminate\Database\Eloquent\Builder;
-   21  use Illuminate\Database\Eloquent\Collection;
-   22  use Illuminate\Support\Collection as SupportCollection;
-   23  use Throwable;
-   24  
-   25  /**
-   26   * The one owner of "a pharmacy can fill an order request line": item writes call handle(), and checkout and the customer pharmacy list share the other public methods, so all three apply one fill rule.
-   27   */
-   28  class PharmacyStockAvailabilityService extends BaseService
-   29  {
-   30      public function __construct(
-   31          private readonly LocationService $locationService,
-   32          private readonly PharmacyService $pharmacyService,
-   33          private readonly TenantService $tenantService,
-   34          private readonly InsuranceCompanyService $insuranceCompanyService,
-   35          private readonly PharmacyItemService $pharmacyItemService,
-   36      ) {}
-   37  
-   38      /**
-   39       * Read the stock of several pharmacies of the current tenant in one query, grouped by tenant pharmacy id and keyed by landlord item id.
-   40       *
-   41       * @param  array<int, string>  $tenantPharmacyIds
-   42       * @param  array<int, string>  $itemIds
 ```
 
 The commit the thread was posted on is not known here, so there is no diff since then; compare with the code above.

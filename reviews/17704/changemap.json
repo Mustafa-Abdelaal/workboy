@@ -1,0 +1,819 @@
+{
+  "summary": "Adds Customer App home delivery orders. A submitted order request now needs a payment type (cash or visa) and a delivery choice, then `CreateTenantOrderJob` copies it into a draft insurance invoice in the pharmacy's tenant database with source 4 (Customer App). The landlord order request never moves past awaiting pharmacy acceptance, and the delivery address is not copied to the pharmacy. The Landlord dashboard, Order Source column and filter, the source permission and the source labels from the work item are not in this diff, so confirm they ship in another branch before release.",
+  "files": [
+    {
+      "path": "app/Console/Commands/RetryCustomerOrderHandover.php",
+      "status": "new",
+      "layer": "other",
+      "added": 34,
+      "deleted": 0,
+      "what": "New console command. It queues the handover job for submitted requests that still have no tenant draft.",
+      "why": "Retries handovers that failed or never ran, so the customer does not need to resubmit.",
+      "methods": [
+        "Added `handle()`: Finds stale awaiting requests with no invoice and no terminal failure, then queues CreateTenantOrderJob for each."
+      ],
+      "watch_out": [
+        "Requests submitted before this release have no payment_type, so the first scan fails them permanently.",
+        "No command or screen resets a request after a permanent failure. Recovery needs a manual database change."
+      ],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "app/Console/Kernel.php",
+      "status": "changed",
+      "layer": "other",
+      "added": 2,
+      "deleted": 0,
+      "what": "Adds the 5-minute schedule for customer-order:handover.",
+      "why": "Runs the retry scan on a regular interval.",
+      "methods": [
+        "Changed `schedule()`: Registers the handover retry every 5 minutes, with no overlap and one server only."
+      ],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/DataTransferObjects/Landlord/OrderRequests/UpdateOrderRequestDTO.php",
+      "status": "changed",
+      "layer": "other",
+      "added": 9,
+      "deleted": 0,
+      "what": "Carries payment_type and is_delivery through the order request update.",
+      "why": "Lets the customer choose payment type and delivery on update and submit.",
+      "methods": [
+        "Changed `fromArray()`: Reads payment_type as an integer and is_delivery as a boolean.",
+        "Changed `toArray()`: Returns the two new fields.",
+        "Changed `rules()`: Accepts payment_type only as cash or visa, and is_delivery only as a boolean."
+      ],
+      "watch_out": [
+        "Credit payment is refused here. A test checks this in a service test file."
+      ],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/DataTransferObjects/Tenants/POSInvoice/CreatePOSInvoiceDTO.php",
+      "status": "changed",
+      "layer": "other",
+      "added": 6,
+      "deleted": 1,
+      "what": "Changed rules(). user_id may be empty only when the source is Customer App and the status is draft. Validation runs only at publish, so publish still always needs a user.",
+      "why": "It was meant to allow a Customer App draft with no cashier, but drafts are never validated, so it changes nothing.",
+      "methods": [
+        "Changed rules(): user_id is required unless the source is Customer App and the status is draft together."
+      ],
+      "watch_out": [
+        "The rule has no effect today, because validate() runs only for published invoices."
+      ],
+      "risk": "high",
+      "corrected": "deep check"
+    },
+    {
+      "path": "app/Enum/AppSources.php",
+      "status": "changed",
+      "layer": "other",
+      "added": 1,
+      "deleted": 0,
+      "what": "Adds the Customer App source with value 4.",
+      "why": "Marks orders created in the Customer App, so they can be told apart from other channels.",
+      "methods": [],
+      "watch_out": [
+        "Any code that maps source values to labels needs a case for 4. No label was added in this diff."
+      ],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "app/Http/Requests/Api/V1/Customer/SubmitOrderRequestRequest.php",
+      "status": "changed",
+      "layer": "requests",
+      "added": 2,
+      "deleted": 0,
+      "what": "Lets payment_type and is_delivery pass validation on submit.",
+      "why": "The customer app sends these two fields with the submit.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Http/Requests/Api/V1/Customer/UpdateOrderRequestRequest.php",
+      "status": "changed",
+      "layer": "requests",
+      "added": 2,
+      "deleted": 0,
+      "what": "Lets payment_type and is_delivery pass validation on update.",
+      "why": "The customer app can change payment type and delivery before submit.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Http/Requests/Api/V1/Pos/CreateInvoiceRequest.php",
+      "status": "changed",
+      "layer": "requests",
+      "added": 2,
+      "deleted": 0,
+      "what": "Changed rules(): a request that sends source 4 (Customer App) is refused. The POS API already overwrites the source with the desktop app, so no invoice from this route could have been saved as source 4.",
+      "why": "The controller sets the source itself after validation.",
+      "methods": [
+        "Changed `rules()`: Refuses source 4 in the request."
+      ],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": "reviewer"
+    },
+    {
+      "path": "app/Http/Resources/Landlord/Api/V1/OrderRequestResource.php",
+      "status": "changed",
+      "layer": "resources",
+      "added": 2,
+      "deleted": 0,
+      "what": "Added payment_type and is_delivery to the order request API response.",
+      "why": "Lets the Customer App show the saved payment type and delivery choice.",
+      "methods": [],
+      "watch_out": [
+        "Both fields are empty on orders created before this release."
+      ],
+      "risk": "low",
+      "corrected": "reviewer"
+    },
+    {
+      "path": "app/Jobs/Landlord/CreateTenantOrderJob.php",
+      "status": "new",
+      "layer": "jobs",
+      "added": 67,
+      "deleted": 0,
+      "what": "Added a queued job on the sync queue that calls `CreateTenantOrderService`. It retries 5 times over about 21 minutes and records a permanent failure on the order request.",
+      "why": "Moves the tenant copy off the request so the customer gets a response first.",
+      "methods": [
+        "Added handle(): Calls CreateTenantOrderService. On UnexpectedValueException it records the failure and stops retries.",
+        "Added failed(): Records the failure reason and logs the order request id after retries run out.",
+        "Added uniqueId(): Uses the order request id as the unique key.",
+        "Added backoff(): Waits 10, 60, 300 and 900 seconds between attempts."
+      ],
+      "watch_out": [
+        "failed() marks the order failed for any error, including a short database outage, and the 5-minute retry then skips it for good.",
+        "A totals mismatch throws LogicException, so it retries 5 times before the order is marked failed."
+      ],
+      "risk": "high",
+      "corrected": "deep check"
+    },
+    {
+      "path": "app/Models/Landlord/OrderRequest.php",
+      "status": "changed",
+      "layer": "models",
+      "added": 7,
+      "deleted": 0,
+      "what": "Adds payment_type and is_delivery to the model's fillable list and casts.",
+      "why": "Lets the update service save the two new fields.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": "deep check"
+    },
+    {
+      "path": "app/Models/Tenant/Invoice.php",
+      "status": "changed",
+      "layer": "models",
+      "added": 1,
+      "deleted": 0,
+      "what": "Adds landlord_order_request_id to the fillable list.",
+      "why": "Lets the tenant draft record which landlord order request it came from.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/Order/CreateTenantOrderService.php",
+      "status": "new",
+      "layer": "services",
+      "added": 182,
+      "deleted": 0,
+      "what": "New service. It copies one submitted order request into a tenant draft invoice with its cart and items.",
+      "why": "Puts the customer's order into the pharmacy's own database, so the pharmacy can accept and manage it.",
+      "methods": [
+        "Added handle(): Creates the draft once inside a tenant transaction, then links it on the landlord order request under a row lock.",
+        "Added createDraft(): Checks payment type, insurance and product mapping. Then it builds the customer, cart, items and draft invoice, and throws if the totals differ from the order request."
+      ],
+      "watch_out": [
+        "The delivery address from the Customer App is not copied. A new customer's home delivery draft cannot be published as delivery.",
+        "The customer lookup and the customer code read both lock rows until the whole draft is built. When pharmacies share customers, that covers every customer row of the tenant.",
+        "Totals that differ from the order request by even 0.01 throw LogicException, and after 5 attempts the order is marked failed for good.",
+        "The cart call is firstOrCreate on a new random session id, so it always creates a new cart."
+      ],
+      "risk": "high",
+      "corrected": "deep check"
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 3,
+      "deleted": 1,
+      "what": "Sets the delivery fee to zero when the customer chooses pickup.",
+      "why": "Pickup orders should not pay the delivery fee.",
+      "methods": [
+        "Changed `handle()`: Takes an optional delivery flag. Delivery fee is zero for pickup or empty items, and the shipping cost otherwise."
+      ],
+      "watch_out": [
+        "While is_delivery is still empty, the fee is charged. The total shows the fee before the customer chooses."
+      ],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/SubmitOrderRequestService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 15,
+      "deleted": 3,
+      "what": "Refuses pharmacies with no tenant mapping. After a successful submit it queues the tenant copy.",
+      "why": "Only pharmacies linked to a tenant can receive a draft.",
+      "methods": [
+        "Changed `handle()`: Requires tenant_pharmacy_id on the pharmacy. After commit it dispatches CreateTenantOrderJob and logs any dispatch error."
+      ],
+      "watch_out": [
+        "Pharmacies with no tenant mapping are now refused. Before this PR they were accepted.",
+        "If dispatch fails, only a log line is written. The 5-minute retry is then the only recovery."
+      ],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 14,
+      "deleted": 0,
+      "what": "Saves payment type and delivery choice. On submit it checks quantities and both choices.",
+      "why": "The pharmacy needs the payment type and delivery choice before it can accept an order.",
+      "methods": [
+        "Changed `updateCheckout()`: Passes the delivery choice into the checkout and saves payment_type and is_delivery.",
+        "Changed `validateBeforeUpdate()`: On submit, refuses fractional quantities and requires payment_type and is_delivery."
+      ],
+      "watch_out": [
+        "Submit now needs payment_type and is_delivery. A Customer App build that does not send them gets a 422 on submit. This must ship together with the app.",
+        "Fractional quantities are now refused on submit. The old flow allowed them."
+      ],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Tenant/BusinessServices/Cart/SimulateCartInsuranceService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 2,
+      "deleted": 2,
+      "what": "Stops the insurance simulation from failing when no user is signed in.",
+      "why": "The customer order job runs with no signed-in user.",
+      "methods": [
+        "Changed `handle()`: Reads the user and pharmacy as nullable. The pharmacy falls back to the cart's pharmacy."
+      ],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Tenant/BusinessServices/POSInvoice/CreateInvoiceService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 3,
+      "deleted": 5,
+      "what": "Changed setDtoValues() and getMaxInvoiceNumber() to read the highest invoice number of the invoice's own pharmacy. This matches the tenant unique key on pharmacy plus invoice number.",
+      "why": "A cashier's sales were already counted per pharmacy through the pharmacy filter on invoices, but the Customer App job runs with no signed-in user and would have counted across every pharmacy of the tenant.",
+      "methods": [
+        "Changed setDtoValues(): Takes the next invoice number from the invoice's own pharmacy.",
+        "Changed getMaxInvoiceNumber(): Returns the highest invoice number for one pharmacy, or 0."
+      ],
+      "watch_out": [
+        "The highest number is read without a lock, as it was before. A cashier sale and a Customer App draft in the same pharmacy at the same moment can pick the same number. The unique key then refuses one of them, and the job retries."
+      ],
+      "risk": "high",
+      "corrected": "deep check"
+    },
+    {
+      "path": "app/Services/Tenant/BusinessServices/POSInvoice/PublishInvoiceService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 2,
+      "deleted": 1,
+      "what": "Changed checkoutInsuranceDraft(). A Customer App draft with no user gets the signed-in tenant cashier when it is published.",
+      "why": "Publishing needs a user on the invoice.",
+      "methods": [
+        "Changed checkoutInsuranceDraft(): Uses the signed-in tenant cashier when the draft has no user and comes from source 4."
+      ],
+      "watch_out": [
+        "Publishing a home delivery draft needs a default address on the customer, and the Customer App handover does not supply one.",
+        "Publishing does not check whether the customer cancelled the order in the Customer App."
+      ],
+      "risk": "high",
+      "corrected": "deep check"
+    },
+    {
+      "path": "app/Services/Tenant/CrudServices/CustomersService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 26,
+      "deleted": 24,
+      "what": "Changed create() to run in a tenant transaction. Removed the phone number uniqueness rule from create and update. Changed getMaxCode() to lock the rows it reads when a transaction is open.",
+      "why": "The customers table has only a plain index on phone_number, so nothing else blocks duplicates.",
+      "methods": [
+        "Changed `create()`: Runs code generation, validation and insert in one tenant transaction.",
+        "Changed `validateBeforeCreate()`: Checks only the customer code for uniqueness.",
+        "Changed `validateBeforeUpdate()`: Checks only the customer code for uniqueness.",
+        "Changed `getMaxCode()`: Locks the rows it reads inside a transaction."
+      ],
+      "watch_out": [
+        "Cashiers can save two customers with the same phone number without any warning.",
+        "The locking read in getMaxCode() may lock all of a pharmacy's customers until the transaction ends."
+      ],
+      "risk": "medium",
+      "corrected": "reviewer"
+    },
+    {
+      "path": "app/Services/Tenant/CrudServices/InvoiceService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 4,
+      "deleted": 0,
+      "what": "Keeps source 4 on a Customer App draft when a cashier saves it.",
+      "why": "A cashier save must not turn a Customer App order into a cashier order.",
+      "methods": [
+        "Changed `create()`: For an existing draft with source 4, removes the source from the update. Other drafts are not changed."
+      ],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "composer.lock",
+      "status": "changed",
+      "layer": "config",
+      "added": 138,
+      "deleted": 138,
+      "what": "Moves several packages to newer versions, unrelated to the feature.",
+      "why": "The commit log shows a composer update. The PR description does not mention it.",
+      "methods": [],
+      "watch_out": [
+        "Includes filament/filament and filament/actions 3.3.61 to 3.3.62, aws/aws-sdk-php 3.412.1 to 3.413.2, and eloquent-serialize 1.3.12 to 1.3.13."
+      ],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "database/migrations/2026_12_09_100000_add_landlord_order_request_id_to_invoices_table.php",
+      "status": "new",
+      "layer": "migrations",
+      "added": 38,
+      "deleted": 0,
+      "what": "Adds a nullable landlord_order_request_id column with a unique index to invoices in every tenant database.",
+      "why": "",
+      "methods": [],
+      "watch_out": [
+        "The down() drops the unique index and the column together."
+      ],
+      "risk": "high",
+      "corrected": "deep check"
+    },
+    {
+      "path": "database/migrations/2026_12_09_110000_make_user_id_nullable_on_invoices_table.php",
+      "status": "new",
+      "layer": "migrations",
+      "added": 24,
+      "deleted": 0,
+      "what": "Makes invoices.user_id nullable in every tenant database. The foreign key to users stays.",
+      "why": "A Customer App draft has no cashier until one publishes it.",
+      "methods": [],
+      "watch_out": [
+        "down() sets user_id back to NOT NULL. It fails if any draft with no user exists.",
+        "Changing a column's nullability rebuilds the table in MySQL, so it takes longer on tenants with many invoices."
+      ],
+      "risk": "high",
+      "corrected": "deep check"
+    },
+    {
+      "path": "database/migrations/landlord/2026_12_07_130000_add_payment_and_delivery_to_customer_orders.php",
+      "status": "new",
+      "layer": "migrations",
+      "added": 31,
+      "deleted": 0,
+      "what": "Adds nullable payment_type (tinyint) and is_delivery (boolean) to landlord order_requests.",
+      "why": "Stores the customer's payment and delivery choice on the order request.",
+      "methods": [],
+      "watch_out": [
+        "No backfill. Old rows keep NULL for both fields. A pending old request with no payment type will fail the tenant copy."
+      ],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "database/migrations/landlord/2026_12_13_000001_add_handover_failure_to_order_requests_table.php",
+      "status": "new",
+      "layer": "migrations",
+      "added": 40,
+      "deleted": 0,
+      "what": "Adds nullable handover_failed_at (timestamp) and handover_failure_reason (text) to landlord order_requests.",
+      "why": "Marks requests whose tenant copy failed for good, so the retry does not loop on them.",
+      "methods": [],
+      "watch_out": [
+        "Old rows get NULL, so every old awaiting request is eligible for the first retry scan."
+      ],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "docs/modules/customer-management.md",
+      "status": "changed",
+      "layer": "other",
+      "added": 2,
+      "deleted": 2,
+      "what": "Changes the business rules: customer phone numbers may repeat.",
+      "why": "Matches the removed phone uniqueness rule.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "lang/ar/app.php",
+      "status": "changed",
+      "layer": "other",
+      "added": 1,
+      "deleted": 0,
+      "what": "Adds one Arabic validation message for whole quantities.",
+      "why": "Matches the English message.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "lang/en/app.php",
+      "status": "changed",
+      "layer": "other",
+      "added": 1,
+      "deleted": 0,
+      "what": "Adds one English validation message for whole quantities.",
+      "why": "Shown when submit is refused for fractional quantities.",
+      "methods": [],
+      "watch_out": [
+        "No English label was added for Customer App source, Cash on Delivery or Visa on Delivery. The work item asks for them."
+      ],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "phpstan-baseline.neon",
+      "status": "changed",
+      "layer": "config",
+      "added": 0,
+      "deleted": 10,
+      "what": "Removes two ignored static-analysis errors.",
+      "why": "The types were fixed, so the ignores are not needed.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "resources/views/landlord/pos/components/_invoice.blade.php",
+      "status": "changed",
+      "layer": "views",
+      "added": 1,
+      "deleted": 1,
+      "what": "Prints the cashier name with a null-safe check.",
+      "why": "A draft with no user would crash the print.",
+      "methods": [],
+      "watch_out": [
+        "Other views that read the cashier name were not changed."
+      ],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "resources/views/pos/components/_invoice.blade.php",
+      "status": "changed",
+      "layer": "views",
+      "added": 1,
+      "deleted": 1,
+      "what": "Prints the cashier name with a null-safe check.",
+      "why": "A draft with no user would crash the print.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "resources/views/pos/v1/show.blade.php",
+      "status": "changed",
+      "layer": "views",
+      "added": 1,
+      "deleted": 1,
+      "what": "Prints the cashier name with a null-safe check.",
+      "why": "A draft with no user would crash the print.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Http/Api/V1/CustomerOrderDeliveryTest.php",
+      "status": "new",
+      "layer": "tests",
+      "added": 365,
+      "deleted": 0,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 79,
+      "deleted": 15,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Jobs/CreateTenantOrderJobTest.php",
+      "status": "new",
+      "layer": "tests",
+      "added": 48,
+      "deleted": 0,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Services/BusinessServices/Customer/CreateCustomerOrderServiceTest.php",
+      "status": "new",
+      "layer": "tests",
+      "added": 30,
+      "deleted": 0,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Tenant/Http/CustomerControllerTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 25,
+      "deleted": 2,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Tenant/Http/POSDraftTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 50,
+      "deleted": 0,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Tenant/Services/BusinessServices/CreateOrderFromLandlordServiceTest.php",
+      "status": "new",
+      "layer": "tests",
+      "added": 143,
+      "deleted": 0,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    }
+  ],
+  "routes": [
+    {
+      "screen": "Customer App > Submit order request (API, no screen label in the lang files)",
+      "route": "Customer App > Submit order request (API, no screen label in the lang files)",
+      "method": "POST",
+      "uri": "/api/v1/customer/order-requests/{orderRequest}/submit",
+      "what_changed": "Added required payment type and delivery choice on submit. Submit now refuses fractional quantities, and refuses a request with no payment type or delivery choice. After a successful submit the order is queued for the pharmacy.",
+      "risk": "high",
+      "risk_reason": "",
+      "qc": [
+        {
+          "title": "Submit is refused without a payment type",
+          "setup": "An open order request with one covered product and a pharmacy that serves the address.",
+          "do": "Submit the order request without payment type or delivery choice.",
+          "expect": "The response is 422 and the error names payment_type."
+        },
+        {
+          "title": "Submit with cash and delivery works",
+          "setup": "Same open order request as the previous check.",
+          "do": "Submit with payment type cash and delivery chosen.",
+          "expect": "The response is OK and the status is awaiting pharmacy acceptance."
+        }
+      ],
+      "corrected": false
+    },
+    {
+      "screen": "Customer App > Edit order request (API, no screen label in the lang files)",
+      "route": "Customer App > Edit order request (API, no screen label in the lang files)",
+      "method": "PATCH",
+      "uri": "/api/v1/customer/order-requests/{orderRequest}",
+      "what_changed": "Added payment type and delivery choice to the update. Choosing pickup sets the delivery fee to zero. Choosing delivery adds the pharmacy's shipping cost to the totals.",
+      "risk": "high",
+      "risk_reason": "",
+      "qc": [
+        {
+          "title": "Pickup removes the delivery fee",
+          "setup": "An open order request for a pharmacy with a delivery fee of 7.",
+          "do": "Update the order request with delivery chosen, then with pickup chosen.",
+          "expect": "The delivery fee shows 7 with delivery and 0 with pickup. The grand total drops by 7."
+        }
+      ],
+      "corrected": false
+    },
+    {
+      "screen": "Customer App > Order request list and details (API)",
+      "route": "Customer App > Order request list and details (API)",
+      "method": "GET",
+      "uri": "/api/v1/customer/order-requests and /api/v1/customer/order-requests/{orderRequest}",
+      "what_changed": "Added payment_type and is_delivery to the response. Both are empty for orders created before this release.",
+      "risk": "low",
+      "risk_reason": "",
+      "qc": [],
+      "corrected": false
+    },
+    {
+      "screen": "Scheduled run, no screen",
+      "route": "Scheduled run, no screen",
+      "method": "CLI",
+      "uri": "customer-order:handover (every 5 minutes, one server only)",
+      "what_changed": "Added a scheduled retry. It finds submitted requests that have no tenant draft, no terminal failure, and were last changed more than 5 minutes ago. It queues the handover job for each one.",
+      "risk": "high",
+      "risk_reason": "",
+      "qc": [],
+      "corrected": false
+    },
+    {
+      "screen": "Tenant POS > Publish draft invoice",
+      "route": "Tenant POS > Publish draft invoice",
+      "method": "POST",
+      "uri": "route name tenant.invoices.publish (URI not looked up)",
+      "what_changed": "Changed publish for Customer App drafts. A draft with no user gets the signed-in cashier when it is published. Publish does not check the Customer App order status and needs a customer default address for delivery.",
+      "risk": "high",
+      "risk_reason": "A cancelled Customer App order can still be published, and a new customer's delivery draft cannot be published without an address the pharmacy never received.",
+      "qc": [],
+      "corrected": "deep check"
+    },
+    {
+      "screen": "Tenant POS > Create invoice (API, route not looked up)",
+      "route": "Tenant POS > Create invoice (API, route not looked up)",
+      "method": "POST",
+      "uri": "POST, invoice create route in routes/*.php (not looked up)",
+      "what_changed": "Added a rule that refuses source 4 from cashier requests. Cashiers cannot create Customer App drafts through this route.",
+      "risk": "medium",
+      "risk_reason": "",
+      "qc": [],
+      "corrected": false
+    }
+  ],
+  "flows": [
+    {
+      "name": "Customer submits a home delivery order and a draft reaches the pharmacy",
+      "steps": [
+        "Entry point. The unchanged submit action in `OrderRequestController` passes the request to SubmitOrderRequestService::handle().",
+        "Check. Changed validateBeforeUpdate() in UpdateOrderRequestService. On submit it refuses fractional quantities and requires payment_type and is_delivery.",
+        "Money move. Changed handle() in CalculateOrderRequestCheckoutService. Pickup sets the delivery fee to 0. Delivery keeps the pharmacy's shipping cost.",
+        "Save. Changed updateCheckout() in UpdateOrderRequestService. It saves payment_type and is_delivery on the order request.",
+        "Queue. Changed handle() in SubmitOrderRequestService. It refuses a pharmacy with no tenant mapping. After commit it dispatches CreateTenantOrderJob.",
+        "Job. Changed handle() in CreateTenantOrderJob. It calls CreateTenantOrderService::handle(). Added uniqueId() and backoff() there too.",
+        "New service. Added handle() in CreateTenantOrderService. It switches to the pharmacy's tenant database, creates the draft once, then saves the draft id on the order request.",
+        "Draft contents. Added createDraft() in CreateTenantOrderService. It finds or creates the tenant Customer, builds a cart from the order items, and saves an insurance draft with source 4 and no user.",
+        "Failure path. Added failed() and recordFailure() in CreateTenantOrderJob. A mapping error or a final failure sets handover_failed_at and the reason. The scheduled retry then skips that request."
+      ],
+      "small": "New enum value 4 in AppSources. Two new validation messages in the English and Arabic lang files. Payment type and delivery fields in the request validation, the DTO and the order request resource.",
+      "files": [
+        "app/Services/Landlord/BusinessServices/Customer/Order/CreateTenantOrderService.php",
+        "app/Jobs/Landlord/CreateTenantOrderJob.php",
+        "app/Services/Landlord/BusinessServices/Customer/OrderRequest/SubmitOrderRequestService.php",
+        "app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestService.php",
+        "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php",
+        "app/DataTransferObjects/Landlord/OrderRequests/UpdateOrderRequestDTO.php",
+        "app/Http/Requests/Api/V1/Customer/SubmitOrderRequestRequest.php",
+        "app/Http/Requests/Api/V1/Customer/UpdateOrderRequestRequest.php",
+        "app/Http/Resources/Landlord/Api/V1/OrderRequestResource.php",
+        "app/Models/Landlord/OrderRequest.php",
+        "app/Enum/AppSources.php",
+        "lang/en/app.php",
+        "lang/ar/app.php"
+      ]
+    },
+    {
+      "name": "Scheduled retry of stuck handovers",
+      "steps": [
+        "Schedule. Changed schedule() in `Kernel`. It adds customer-order:handover every 5 minutes, with no overlap and one server only.",
+        "Scan. Added handle() in RetryCustomerOrderHandover. It finds awaiting requests with no tenant invoice, no terminal failure, and no change in the last 5 minutes. It queues CreateTenantOrderJob for each one."
+      ],
+      "small": "",
+      "files": [
+        "app/Console/Commands/RetryCustomerOrderHandover.php",
+        "app/Console/Kernel.php"
+      ]
+    },
+    {
+      "name": "Tenant draft handling after the Customer App order lands",
+      "steps": [
+        "Draft edits. Changed create() in InvoiceService. An existing draft with source 4 keeps its source when a cashier saves it.",
+        "Validation. Changed rules() in CreatePOSInvoiceDTO. user_id can be empty for Customer App sources and for draft status.",
+        "Publish. Changed checkoutInsuranceDraft() in PublishInvoiceService. A Customer App draft with no user gets the signed-in cashier.",
+        "Numbering. Changed setDtoValues() and getMaxInvoiceNumber() in CreateInvoiceService. The next invoice number is now counted per pharmacy, not for the whole tenant database.",
+        "Simulation. Changed handle() in SimulateCartInsuranceService. It reads the user and the pharmacy without failing when no user is signed in."
+      ],
+      "small": "Blade views print cashier with a null-safe name, so a draft with no user does not crash the print.",
+      "files": [
+        "app/Services/Tenant/CrudServices/InvoiceService.php",
+        "app/DataTransferObjects/Tenants/POSInvoice/CreatePOSInvoiceDTO.php",
+        "app/Services/Tenant/BusinessServices/POSInvoice/PublishInvoiceService.php",
+        "app/Services/Tenant/BusinessServices/POSInvoice/CreateInvoiceService.php",
+        "app/Services/Tenant/BusinessServices/Cart/SimulateCartInsuranceService.php",
+        "app/Http/Requests/Api/V1/Pos/CreateInvoiceRequest.php",
+        "app/Models/Tenant/Invoice.php",
+        "resources/views/landlord/pos/components/_invoice.blade.php",
+        "resources/views/pos/components/_invoice.blade.php",
+        "resources/views/pos/v1/show.blade.php"
+      ]
+    },
+    {
+      "name": "Customer records and phone numbers",
+      "steps": [
+        "Lookup. CreateTenantOrderService looks up the tenant Customer by phone number and name. If pharmacies are separated, it also matches the pharmacy.",
+        "Rules. Changed create() in CustomersService. It runs in a transaction. The phone number uniqueness check is removed from create and update."
+      ],
+      "small": "Customer business rules doc now says phone numbers may repeat.",
+      "files": [
+        "app/Services/Tenant/CrudServices/CustomersService.php",
+        "docs/modules/customer-management.md"
+      ]
+    },
+    {
+      "name": "Not part of this feature",
+      "steps": [
+        "Dependencies. composer.lock moves filament/filament and filament/actions from v3.3.61 to v3.3.62, aws/aws-sdk-php from 3.412.1 to 3.413.2, and eloquent-serialize from 1.3.12 to 1.3.13.",
+        "Static analysis. phpstan-baseline.neon drops two ignored errors, one in CustomersService::create() and one in CustomerControllerTest."
+      ],
+      "small": "",
+      "files": [
+        "composer.lock",
+        "phpstan-baseline.neon"
+      ]
+    }
+  ],
+  "top": [
+    {
+      "file": "app/Http/Resources/Landlord/Api/V1/OrderRequestResource.php",
+      "point": "The work item's Landlord dashboard list, Order Source column and filter, source permission and labels are not in this diff. Only the API output changed."
+    },
+    {
+      "file": "app/Console/Commands/RetryCustomerOrderHandover.php",
+      "point": "Requests submitted before this release have no payment_type. The first retry scan will mark them as permanently failed. Decide whether to backfill or exclude them first."
+    },
+    {
+      "file": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestService.php",
+      "point": "Submit now needs payment_type and is_delivery. Customer App builds that do not send them get a 422, so the app release must go out first."
+    },
+    {
+      "file": "tests/Tenant/Services/BusinessServices/CreateOrderFromLandlordServiceTest.php",
+      "point": "This tenant test creates landlord rows (Pharmacy, Customer, Product, OrderRequest). Confirm the test cleans them up. Landlord data left behind is a STOP and ESCALATE condition under CLAUDE.md."
+    }
+  ],
+  "summary_corrected": "deep check",
+  "drafted_by": "claude-haiku-5-5",
+  "cut": [
+    "composer.lock",
+    "tests/Landlord/Http/Api/V1/CustomerOrderDeliveryTest.php"
+  ]
+}

@@ -1,0 +1,73 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Console;
+
+use App\Jobs\GenerateCogsReport;
+use App\Jobs\GenerateDistributorsBalanceReport;
+use App\Jobs\GenerateSafeTransactionsReport;
+use App\Jobs\GenerateThirdPartyBalanceReport;
+use App\Jobs\Tenant\GetETASubmissionDetails;
+use App\Jobs\Tenant\SyncDocumentsToETA;
+use App\Models\Landlord\Tenant;
+use App\Services\Landlord\BusinessServices\Tenant\RunForEachTenantService;
+use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Foundation\Console\Kernel as ConsoleKernel;
+use Spatie\Multitenancy\Commands\TenantsArtisanCommand;
+
+class Kernel extends ConsoleKernel
+{
+    protected $commands = [
+        TenantsArtisanCommand::class,
+    ];
+
+    /**
+     * Define the application's command schedule.
+     */
+    protected function schedule(Schedule $schedule): void
+    {
+        // The scheduler runs once for the whole platform and visits every tenant itself; run once per tenant, each tenant task would run once per tenant squared.
+        if (Tenant::checkCurrent()) {
+            return;
+        }
+
+        // Landlord commands
+        $schedule->command('queue:prune-batches')->daily();
+        // Deletes landlord user API tokens a day after they expire; runs with no pharmacy selected, so pharmacy tokens are never touched
+        $schedule->command('sanctum:prune-expired --hours=24')->daily()->onOneServer();
+        $schedule->command('horizon:snapshot')->everyFiveMinutes();
+        $schedule->command('insurance-statements:rotate')->monthlyOn(1, '00:00')->withoutOverlapping()->onOneServer();
+        $schedule->command('insurance-payouts:activate')->dailyAt('00:35')->withoutOverlapping()->onOneServer();
+        $schedule->command('eta-e-invoices:scan')->everyFifteenMinutes()->withoutOverlapping()->onOneServer();
+
+        $schedule->command('customer-order:handover')->everyFiveMinutes()->withoutOverlapping()->onOneServer();
+
+        // These already run once for every tenant on their own.
+        $schedule->command('exports:clean')->daily();
+        $schedule->command('product:expire')->monthlyOn();
+        $schedule->command('tenants:artisan', ['model:prune --model=App\\Models\\Tenant\\Audit'])->daily()->at('23:00');
+        $schedule->command('eta-e-invoices:poll')->everyFifteenMinutes()->withoutOverlapping(60);
+        $schedule->command('eta-e-invoices:sweep')->hourly()->withoutOverlapping(60);
+
+        // Queued jobs have no way to run for every tenant themselves, so these visit each tenant and queue the job inside it.
+        // Laravel calls this method with the schedule alone and never injects extra arguments, so the runner is taken from the container here.
+        $runForEachTenant = $this->app->make(RunForEachTenantService::class);
+        $schedule->call(fn () => $runForEachTenant->handle(fn () => GetETASubmissionDetails::dispatch()))->name('eta-submission-details')->everyFifteenMinutes();
+        $schedule->call(fn () => $runForEachTenant->handle(fn () => SyncDocumentsToETA::dispatch()))->name('eta-sync-documents')->everyFifteenMinutes();
+        $schedule->call(fn () => $runForEachTenant->handle(fn () => GenerateCogsReport::dispatch(now())))->name('cogs-report')->daily();
+        $schedule->call(fn () => $runForEachTenant->handle(fn () => GenerateDistributorsBalanceReport::dispatch(now()->subDay())))->name('distributors-balance-report')->dailyAt('00:20');
+        $schedule->call(fn () => $runForEachTenant->handle(fn () => GenerateThirdPartyBalanceReport::dispatch(now()->subDay())))->name('third-party-balance-report')->dailyAt('00:25');
+        $schedule->call(fn () => $runForEachTenant->handle(fn () => GenerateSafeTransactionsReport::dispatch(now())))->name('safe-transactions-report')->dailyAt('00:10');
+    }
+
+    /**
+     * Register the commands for the application.
+     */
+    protected function commands(): void
+    {
+        $this->load(__DIR__.'/Commands');
+
+        require base_path('routes/console.php');
+    }
+}

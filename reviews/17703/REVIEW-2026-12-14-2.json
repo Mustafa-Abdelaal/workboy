@@ -1,0 +1,1086 @@
+{
+  "key": "17703",
+  "pr": {
+    "host": "azure",
+    "id": 17174,
+    "org": "milesegyptdt",
+    "project": "RX",
+    "repository": "rx-backend",
+    "url": "https://dev.azure.com/milesegyptdt/RX/_git/rx-backend/pullrequest/17174",
+    "title": "feat(insurance) [17703] |  final reject an item after final approval (DEV)",
+    "description": "A reviewer can now final-reject one line of a claim that already passed final approval, from the claim review screen.\n\nWhat it does\n- Moves the line's share out of pending (or out of the paid balance once the payout ran) into rejected, on both wallets and both claims, and recalculates the statement totals.\n- Stores what was booked (landlord `wallet_invoices.rejected_items_amount`, tenant `invoice_items.final_rejected_*_share`) so a later return of the line takes back exactly that share.\n- Payout activation locks the claim and recomputes the amount under the lock, and stops for a claim whose every line is rejected.\n- The Marketplace wallet sync is queued after commit and skips a payout that already went out, so a rollback or a second fire sends nothing.\n\nMigrations: one landlord, one tenant, both additive.\n\nDesign: `docs/feature/insurance-final-reject-item.md`\nTests: `tests/Tenant/InsurancePayout/InsuranceFinalRejectItemTest.php`, `InsuranceFinalRejectItemRaceConditionsTest.php`\n\nFollow-up (not in this PR): refuse item final reject once the claim's statement is partially collected or collected.",
+    "source_branch": "pivot/stg/17703-final-reject-item-after-final-approval",
+    "target_branch": "development",
+    "author": "Ahmed Bakr",
+    "status": "active",
+    "is_draft": false
+  },
+  "reviewed_through": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+  "head": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+  "base": "e936ba0af28ddf55f26ba6f1812ed4959c156c65",
+  "findings": [
+    {
+      "title": "The last line of an older claim can never be final-rejected: return rows synced before late August 2026 look 'not synced' forever",
+      "severity": "Major",
+      "severity_reason": "No money moves wrongly, but the action asked for is refused for good on a real group of claims, and a reviewer who holds only the new item permission has no workaround. This is a path no test walks.",
+      "rule": null,
+      "where": {
+        "file": "app/Services/Landlord/BusinessServices/InsuranceInvoices/FinalRejectInsuranceItemService.php",
+        "line": 175,
+        "line_end": 180,
+        "class_method": "FinalRejectInsuranceItemService::finalRejectUnderClaimLock()",
+        "responsibility": "`FinalRejectInsuranceItemService` final-rejects one line of a claim at Final Approval. finalRejectUnderClaimLock() runs the checks and the money move under the claim lock. When the line is the last approved one, it final-rejects the whole claim instead.",
+        "entry": "Landlord > Insurance invoice review, Final Reject button on a line (Livewire action finalRejectItem on `InsuranceInvoiceReview`)",
+        "code_line": "            $returnRows = $this->insuranceCompanyReturnRows($tenantClaim);",
+        "code_block": {
+          "before": [
+            "        // The item is claimed first so a second tab is refused, but flagged only once the claim's final reject has worked out its amount from the lines not yet flagged",
+            "        if ($this->insuranceItemStatusService->isLastApprovedItem($item)) {"
+          ],
+          "lines": [
+            "            $returnRows = $this->insuranceCompanyReturnRows($tenantClaim);",
+            "",
+            "            // The whole-claim reject moves only the rows already synced to the landlord, while the share counts every return row, so an unsynced one would be left in rejected",
+            "            if ($returnRows->contains(fn (TenantWalletInvoice $returnRow): bool => $returnRow->payout_eligible_at === null)) {",
+            "                throw IllegalInsuranceItemTransitionException::forTransition($item->id, $item->insurance_item_status, InsuranceItemStatusEnum::FINAL_REJECTED);",
+            "            }"
+          ],
+          "after": [
+            "",
+            "            $this->insuranceItemStatusService->claimItemForFinalReject($item);"
+          ]
+        }
+      },
+      "whats_wrong": "Commit 53a160782 added a refusal on the last-line path: if any insurance company return row of the sale has `payout_eligible_at` null on the pharmacy side, the reject is refused. The code treats that column as 'this return has synced to the landlord'. That only holds for rows synced since 2026-08-24, when the sync started writing the date. Neither backfill gave older return rows a date. Landlord migration 2026_08_25_100001 and 2026_08_25_100000 both skip rows with `parent_wallet_invoice_id`, which means every return row. Tenant migration 2026_08_31_100001 only copies a date the landlord row already has. So a return row synced before 2026-08-24 keeps `payout_eligible_at` null on both sides forever, and this check refuses that sale's last line forever. What the whole-claim reject really moves is the landlord return rows linked to the claim (`InsuranceWalletInvoicesActionsService::settleReturnsOnTenant()` loops over the landlord `linkedReturns`). So the right test is whether each pharmacy return row has a landlord row linked to this claim.",
+      "why_it_matters": "Take a claim from July 2026. Its sale had two lines, and the customer returned one unit in July, which synced at the time. The claim is at Final Approval, and its statement is still waiting on the insurance company. The reviewer final-rejects the first line, and that works. Then they try the last line. The page answers with a bare 403, and it will keep doing so. A reviewer who has only 'Final Reject Insurance Invoice Item' cannot finish the job, because the whole-claim final reject needs the other permission.",
+      "likelihood": "needs unusual but possible steps in the UI",
+      "path_traced": true,
+      "steps": [
+        "Pick a claim at Final Approval whose sale has an insurance return row synced before 2026-08-24 (its pharmacy wallet_invoices.payout_eligible_at is null), on a statement that has not taken money.",
+        "Final-reject every other approved line from Landlord > Insurance invoice review.",
+        "Click Final Reject on the last approved line, type a reason and confirm.",
+        "The action stops with a 403 page. Nothing moves, and every retry gives the same result."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Count a return as synced when the landlord has a row for it linked to this claim. That is exactly the set the whole-claim reject moves. Add a test with a return row whose payout_eligible_at is null but whose landlord row exists.",
+        "code": "            // The whole-claim reject moves only the return rows linked to the landlord claim, while the share counts every return row, so an unlinked one would be left in rejected\n            $linkedReturnIds = $this->walletInvoiceService->findBy('parent_wallet_invoice_id', $landlordWalletInvoice->id)\n                ->pluck('tenant_wallet_invoice_id')->map(fn ($id): string => (string) $id)->all();\n\n            if ($returnRows->contains(fn (TenantWalletInvoice $returnRow): bool => ! in_array((string) $returnRow->id, $linkedReturnIds, true))) {\n                throw IllegalInsuranceItemTransitionException::forTransition($item->id, $item->insurance_item_status, InsuranceItemStatusEnum::FINAL_REJECTED);\n            }",
+        "exact": false
+      },
+      "confidence": "read only",
+      "found_by": [
+        "deep check"
+      ],
+      "written_by": {
+        "model": "opus",
+        "stage": "deep check"
+      },
+      "origin_checked": "script",
+      "origin_note": "the file is new in this PR",
+      "id": "F39",
+      "status": "open"
+    },
+    {
+      "title": "Returning a final-rejected line reads the claim's statement status without a lock, so a payment saved at the same moment lets rejected_items_amount drop under a paid statement",
+      "severity": "Major",
+      "severity_reason": "In a narrow race it changes a money figure behind a statement that has taken money, which commit fcc361b3e exists to prevent. The item reject guards the same race with a statement lock, and this path does not.",
+      "rule": "TX3",
+      "where": {
+        "file": "app/Services/Tenant/BusinessServices/Insurance/SyncInsuranceWalletInvoiceToLandlordService.php",
+        "line": 389,
+        "line_end": 392,
+        "class_method": "SyncInsuranceWalletInvoiceToLandlordService::reverseReturn()",
+        "responsibility": "`SyncInsuranceWalletInvoiceToLandlordService` copies a pharmacy claim or return row to the landlord and moves its wallet money. reverseReturn() takes a return's money back from its claim. For a final-rejected line it also lowers the tenant claim's rejected_balance and the landlord claim's rejected_items_amount.",
+        "entry": "Only a queued job reaches it: SyncInsuranceWalletInvoiceToLandlordJob, which runs after a pharmacy files an insurance sale return",
+        "code_line": "            // When the line's share still sits in the claim's own amount, the return row offsets it, so rejected_items_amount has nothing to give back. A claim whose statement",
+        "code_block": {
+          "before": [
+            "            }",
+            ""
+          ],
+          "lines": [
+            "            // When the line's share still sits in the claim's own amount, the return row offsets it, so rejected_items_amount has nothing to give back. A claim whose statement",
+            "            // took money keeps the rejected figure that statement counted; the pharmacy side above still gets its share back.",
+            "            $landlordShare = $this->finalRejectedShareStaysInClaim($invoiceReturn, $landlordParent) || $landlordParent->statement?->hasTakenMoney()",
+            "                ? 0.0"
+          ],
+          "after": [
+            "                : $this->insuranceAmountCalculatorService->calculateReturnedFinalRejectedLandlordShare($invoiceReturn);",
+            ""
+          ]
+        }
+      },
+      "whats_wrong": "Commit fcc361b3e skips lowering the landlord claim's rejected_items_amount when the claim's statement has taken money: `$landlordParent->statement?->hasTakenMoney()`. The statement row is lazy-loaded with a plain read, not locked. A statement payment (`RecordStatementPaymentService`) locks only the statement row. If it commits between this read and the sync's commit, the sync still lowers rejected_items_amount on a claim whose statement is now collected. Afterwards handle() asks getUncollectedIds() about the old statement, finds it collected, and does not recalculate it. So the claim row and the statement disagree. `InsuranceStatementService::recalculateBalance()` has no guard for collected statements. The next recalculation of that statement, from any source, drops its rejected figure. The item reject closed the same gap in commit 7c7f76dd5 by locking the statements under the claim lock.",
+      "why_it_matters": "Claim C sits on statement S with amount 45 and rejected_items_amount 75. S shows approved 45 and rejected 75. The customer returns the rejected line while an accountant records the final payment on S. The sync reads S as unpaid, and the payment commits a moment later. The sync then lowers C's rejected_items_amount from 75 to 0. S is collected and still shows rejected 75, but the rows behind it now add up to 0. The next totals recalculation of S rewrites a paid statement's rejected figure from 75 to 0.",
+      "likelihood": "needs unusual but possible steps in the UI",
+      "path_traced": true,
+      "steps": [
+        "A claim on a statement that has not taken money has one line final-rejected (rejected_items_amount above 0).",
+        "The pharmacy files a return of that line, and the sync job starts.",
+        "In the same second, an accountant records the payment that makes the statement collected.",
+        "The sync commits after the payment and lowers rejected_items_amount anyway."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Lock the parent claim's statement in syncUnderLandlordLock(), right after the landlord parent row is locked and before the return row is inserted. The insert takes a foreign-key lock on its statement, so locking first avoids a lock upgrade when both rows share a statement. Then pass the locked statement's answer to reverseReturn() and use it on line 391. Add a race test like the one for thread 115425.",
+        "code": "// in syncUnderLandlordLock(), after $landlordParent is locked:\n$parentStatementTookMoney = $landlordParent?->insurance_statement_id\n    && $this->insuranceStatementService->findForUpdate($landlordParent->insurance_statement_id)->hasTakenMoney();\n\n// in reverseReturn(), replace the unlocked read:\n$landlordShare = $this->finalRejectedShareStaysInClaim($invoiceReturn, $landlordParent) || $parentStatementTookMoney\n    ? 0.0\n    : $this->insuranceAmountCalculatorService->calculateReturnedFinalRejectedLandlordShare($invoiceReturn);",
+        "exact": false
+      },
+      "confidence": "read only",
+      "found_by": [
+        "deep check"
+      ],
+      "written_by": {
+        "model": "opus",
+        "stage": "deep check"
+      },
+      "origin_checked": "script",
+      "origin_note": "the lines are among those this PR adds or changes",
+      "id": "F40",
+      "status": "open"
+    },
+    {
+      "title": "A general coding-rules change (rule L28) rides the 17703 feature branch",
+      "severity": "Minor",
+      "severity_reason": "No user effect. It breaks the repo rule that general docs ship in their own PR off main, so the rule gets reviewed and released with an unrelated feature.",
+      "rule": null,
+      "where": {
+        "file": "docs/rules/php-layers.md",
+        "line": 104,
+        "line_end": 104,
+        "class_method": "rule L28 (CrudService reads and money math in the calculator)",
+        "responsibility": "docs/rules/php-layers.md holds the layer rules every writer and reviewer loads.",
+        "entry": "No screen. It is a coding rule.",
+        "code_line": "- **`L28` A CrudService read returns models or collections, and a `BaseService` helper (`findBy`, `findByIds`, `firstBy`, `valueBy`) is used before a new query method is added.** The caller filters or maps the collection it gets back (`findBy('wallet_invoice_id', $id)->whereNull('invoice_return_id')`). Money figures are worked out from those models in the owning calculator (`InsuranceAmountCalculatorService` for insurance amounts), never inside the CrudService or repeated in each business service. Why: a method that returns one computed number serves one caller, and the same sum or scaling ends up copied in several services.",
+        "code_block": {
+          "before": [
+            "- **`L26` A wallet invoice for a purchase is always created, even when the purchase cannot be found:** the invoice takes a null `invoiceable_id` and its note is prefixed `[unlinked|mp_shipment_id:X]`, so the audit trail is never broken and the id stays queryable. Never return early from `createWalletInvoiceForPurchase` when the purchase is missing. (floor: Major)",
+            "- **`L27` Code must survive a long-running worker (Horizon, a Kafka consumer) reusing one booted app across jobs: never inject the request, the container or the config repository into a singleton's constructor (resolve them inside a closure, or register with `scoped()` or `bind()`), and never append to a static property.** Why: a worker keeps singletons and statics in memory between jobs, so captured context hands one tenant's or user's data to the next job and a growing static array leaks memory until the worker restarts."
+          ],
+          "lines": [
+            "- **`L28` A CrudService read returns models or collections, and a `BaseService` helper (`findBy`, `findByIds`, `firstBy`, `valueBy`) is used before a new query method is added.** The caller filters or maps the collection it gets back (`findBy('wallet_invoice_id', $id)->whereNull('invoice_return_id')`). Money figures are worked out from those models in the owning calculator (`InsuranceAmountCalculatorService` for insurance amounts), never inside the CrudService or repeated in each business service. Why: a method that returns one computed number serves one caller, and the same sum or scaling ends up copied in several services."
+          ],
+          "after": []
+        }
+      },
+      "whats_wrong": "Commit 12bfc019a ('docs(rules): add L27 ...', now numbered L28) is on the feature/17703 branch itself. It does not arrive through the staging merge. CLAUDE.md, under Rules for the main session, says general doc and rule commits move to their own branch off main and get their own PR.",
+      "why_it_matters": "If the feature is reverted or held, the rule goes with it. Other teams also cannot review the rule without reading this PR.",
+      "likelihood": "happens in normal use",
+      "path_traced": true,
+      "steps": [
+        "Check whether commit 12bfc019a is an ancestor of the feature tip 8407e98e2. It is."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Move the L28 commit to a docs branch off main and open its own PR. Then drop it from the feature branch.",
+        "code": "git switch -c docs/rule-l28 origin/main && git cherry-pick 12bfc019a",
+        "exact": false
+      },
+      "confidence": "traced and confirmed",
+      "found_by": [
+        "deep check"
+      ],
+      "written_by": {
+        "model": "opus",
+        "stage": "deep check"
+      },
+      "id": "F36",
+      "status": "open",
+      "origin_checked": "script",
+      "origin_note": "the lines are among those this PR adds or changes"
+    },
+    {
+      "title": "Feature doc names the wrong command for how the new landlord permission reaches existing environments",
+      "severity": "Minor",
+      "severity_reason": "The permission is still created on deploy. Only the doc is wrong, and it would send someone to the wrong command if the permission went missing.",
+      "rule": null,
+      "where": {
+        "file": "docs/feature/insurance-final-reject-item.md",
+        "line": 23,
+        "line_end": 23,
+        "class_method": "Decision 5 (Permission)",
+        "responsibility": "The feature doc records the design decisions for the item final reject. Decision 5 says which permission guards the action and how it is created.",
+        "entry": "No screen. This is a design doc.",
+        "code_line": "| 5 | Permission | **Its own**, `LandlordPermissionEnum::FINAL_REJECT_INSURANCE_INVOICE_ITEM` (work item AC4), granted apart from the whole-claim `FINAL_REJECT_INSURANCE_INVOICE`. It reaches existing environments through the permission sync (`SyncPermissionsCommand`). |",
+        "code_block": {
+          "before": [
+            "| 3 | Settled claims and statements that took money | A settled claim is **allowed**, the same as the whole-claim final reject. A claim is **refused** once its own statement, or a statement holding any return row of the claim, is partially collected or collected (`InsuranceStatement::hasTakenMoney`): the reject would change figures the insurance company already paid against. Any line's reject can re-price the other lines' return rows under a sub-total limit, so the check covers every return row of the claim, and the review page then offers the action on no line. |",
+            "| 4 | Reason | **Required free text** (work item AC1). The confirm dialog names the item and asks for the reason; the server refuses an empty one. The pharmacy reads it in the claim's rejection history. |"
+          ],
+          "lines": [
+            "| 5 | Permission | **Its own**, `LandlordPermissionEnum::FINAL_REJECT_INSURANCE_INVOICE_ITEM` (work item AC4), granted apart from the whole-claim `FINAL_REJECT_INSURANCE_INVOICE`. It reaches existing environments through the permission sync (`SyncPermissionsCommand`). |"
+          ],
+          "after": [
+            "| 6 | Landlord insurance company `Wallet.balance` | **Not touched.** That column is legacy: nothing has raised it on claim sync since 2026-01, and its only reader is the \"balance\" column on the landlord insurance company list. No pharmacy or Marketplace money reads it. |",
+            "| 7 | Statement figures | The statement's `rejected_balance` **includes** final-rejected items. Its `approved_balance` already drops by the item, because the claim's `amount` shrinks. |"
+          ]
+        }
+      },
+      "whats_wrong": "Decision 5 says the permission 'reaches existing environments through the permission sync (`SyncPermissionsCommand`)'. `SyncPermissionsCommand` (`app:sync-permissions-command`) calls the tenant `PermissionService::seedPermissions()`, which seeds pharmacy permissions. The landlord permission `final_reject_insurance_invoice_item` comes from `config/landlordPermissionList.php`. Only the landlord `PermissionService::seedPermissions()` reads that file, through `LandlordPermissionsTableSeeder`. `composer seed` runs that seeder, and `composer deploy` runs `composer seed`.",
+      "why_it_matters": "If the permission is missing on an environment, someone following the doc runs the tenant command. Nothing changes, and reviewers still cannot see the Final Reject button.",
+      "likelihood": "happens in normal use",
+      "path_traced": true,
+      "steps": [
+        "1. Read decision 5 in docs/feature/insurance-final-reject-item.md, then open app/Console/Commands/SyncPermissionsCommand.php and see it uses App\\Services\\Tenant\\CrudServices\\PermissionService."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Name the landlord seeder in decision 5. Say that no existing role gets the permission until an admin grants it.",
+        "code": "| 5 | Permission | **Its own**, `LandlordPermissionEnum::FINAL_REJECT_INSURANCE_INVOICE_ITEM` (work item AC4), granted apart from the whole-claim `FINAL_REJECT_INSURANCE_INVOICE`. Deploy creates it (`composer seed` runs `LandlordPermissionsTableSeeder`); no existing role has it until an admin grants it. |",
+        "exact": true
+      },
+      "confidence": "traced and confirmed",
+      "found_by": [
+        "deep check",
+        "reviewer (final reject of an approved claim line)"
+      ],
+      "written_by": {
+        "model": "opus",
+        "stage": "deep check"
+      },
+      "id": "F38",
+      "status": "open",
+      "origin_checked": "script",
+      "origin_note": "the file is new in this PR"
+    },
+    {
+      "title": "Refusals a reviewer hits in normal use show a bare 403 page instead of a message",
+      "severity": "Minor",
+      "severity_reason": "No data or money is affected. The reviewer only gets a confusing error for a state that clears on its own or needs someone else to act.",
+      "rule": null,
+      "where": {
+        "file": "app/Livewire/Landlord/InsuranceInvoiceReview.php",
+        "line": 1180,
+        "line_end": 1183,
+        "class_method": "InsuranceInvoiceReview::finalRejectItem()",
+        "responsibility": "`InsuranceInvoiceReview` is the landlord claim review screen. finalRejectItem() checks the permission, the status and the reason, calls the item final reject service, and turns its errors into a response.",
+        "entry": "Landlord > Insurance invoice review, Final Reject button on a line",
+        "code_line": "        } catch (IllegalInsuranceItemTransitionException|IllegalInsuranceApprovalTransitionException|WalletInvoiceNotReviewableException) {",
+        "code_block": {
+          "before": [
+            "        try {",
+            "            $service->handle($this->walletInvoice, $itemId, $reason);"
+          ],
+          "lines": [
+            "        } catch (IllegalInsuranceItemTransitionException|IllegalInsuranceApprovalTransitionException|WalletInvoiceNotReviewableException) {",
+            "            // Another reviewer or the payout got there first under the lock.",
+            "            abort(403);",
+            "        } catch (\\Throwable $e) {"
+          ],
+          "after": [
+            "            logger()->error(sprintf('%s: %s on file %s line %s ', __METHOD__, $e->getMessage(), $e->getFile(), $e->getLine()));",
+            "            $this->dispatch('swal:error', ['message' => __('app.landlord_insurance_invoice_actions.final_reject_item_failed')]);"
+          ]
+        }
+      },
+      "whats_wrong": "The new refusals in finalRejectUnderClaimLock() throw `IllegalInsuranceItemTransitionException`: a return of the sale has not synced yet, or a statement took money after the page was opened. finalRejectItem() treats that exception as 'another reviewer got there first' and calls abort(403). A return waiting in the sync queue is a normal state, not a lost race, so the reviewer gets an error page with no reason and no hint to retry later.",
+      "why_it_matters": "When the queue lags, a reviewer final-rejecting the last line of a sale with a fresh return sees a 403 page. They may retry, or report a permission bug, when the fix is to wait a minute.",
+      "likelihood": "happens in normal use",
+      "path_traced": true,
+      "steps": [
+        "The pharmacy returns one unit of an insured sale while the sync queue is busy.",
+        "The reviewer clicks Final Reject on that sale's last approved line and confirms with a reason.",
+        "The page answers 403."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Give the 'return not synced' and 'statement took money' refusals their own exception, or a reason code, and show a translated error message for them. Keep 403 for real lost races.",
+        "code": "} catch (FinalRejectItemRefusedException $e) {\n    $this->dispatch('swal:error', ['message' => __('app.landlord_insurance_invoice_actions.<refusal_key>')]);\n\n    return;\n}",
+        "exact": false
+      },
+      "confidence": "traced and confirmed",
+      "found_by": [
+        "deep check"
+      ],
+      "written_by": {
+        "model": "opus",
+        "stage": "deep check"
+      },
+      "origin_checked": "script",
+      "origin_note": "the lines are among those this PR adds or changes",
+      "id": "F41",
+      "status": "open"
+    },
+    {
+      "title": "The PR description is out of date: it lists the paid-statement refusal as a follow-up and counts one tenant migration",
+      "severity": "Minor",
+      "severity_reason": "No code effect. QC and the PO read the description, and they would plan a follow-up that is already built and miss a migration.",
+      "rule": null,
+      "where": {
+        "file": "docs/feature/insurance-final-reject-item.md",
+        "line": 21,
+        "line_end": 21,
+        "class_method": "PR 17174 description, compared with design doc decision 3",
+        "responsibility": "The design doc records the feature's decisions, and the PR description tells reviewers and QC what ships.",
+        "entry": "No screen.",
+        "code_line": "| 3 | Settled claims and statements that took money | A settled claim is **allowed**, the same as the whole-claim final reject. A claim is **refused** once its own statement, or a statement holding any return row of the claim, is partially collected or collected (`InsuranceStatement::hasTakenMoney`): the reject would change figures the insurance company already paid against. Any line's reject can re-price the other lines' return rows under a sub-total limit, so the check covers every return row of the claim, and the review page then offers the action on no line. |",
+        "code_block": {
+          "before": [
+            "| 1 | Restore a final-rejected item? | **No.** The item stays rejected for good, just as a `FINAL_REJECTED` claim has no way back. |",
+            "| 2 | The last approved item is final-rejected | The **whole claim** is final-rejected through the existing `InsuranceWalletInvoicesActionsService::finalReject`, and the item-level money path is skipped. That way the money moves exactly once. |"
+          ],
+          "lines": [
+            "| 3 | Settled claims and statements that took money | A settled claim is **allowed**, the same as the whole-claim final reject. A claim is **refused** once its own statement, or a statement holding any return row of the claim, is partially collected or collected (`InsuranceStatement::hasTakenMoney`): the reject would change figures the insurance company already paid against. Any line's reject can re-price the other lines' return rows under a sub-total limit, so the check covers every return row of the claim, and the review page then offers the action on no line. |"
+          ],
+          "after": [
+            "| 4 | Reason | **Required free text** (work item AC1). The confirm dialog names the item and asks for the reason; the server refuses an empty one. The pharmacy reads it in the claim's rejection history. |",
+            "| 5 | Permission | **Its own**, `LandlordPermissionEnum::FINAL_REJECT_INSURANCE_INVOICE_ITEM` (work item AC4), granted apart from the whole-claim `FINAL_REJECT_INSURANCE_INVOICE`. It reaches existing environments through the permission sync (`SyncPermissionsCommand`). |"
+          ]
+        }
+      },
+      "whats_wrong": "The code and the design doc agree with each other, and the PR description is the side that is wrong. statementTookMoney() refuses the item final reject once the claim's statement, or any statement holding its return rows, is partially collected or collected. Design doc decision 3 and \u00a76 say the same. The description still lists this as 'Follow-up (not in this PR)'. The description also says 'one landlord, one tenant' migration. There are two tenant migrations: final_rejected shares on invoice_items, and contracted_rx_commission_rate on invoice_items.",
+      "why_it_matters": "A duplicate follow-up story can get scheduled. A deploy checklist built from the description would miss the second tenant migration.",
+      "likelihood": "happens in normal use",
+      "path_traced": true,
+      "steps": [
+        "Read the PR 17174 description's Follow-up and Migrations lines.",
+        "Compare them with FinalRejectInsuranceItemService::statementTookMoney() and database/migrations/2026_12_13_100000_add_contracted_rx_commission_rate_to_invoice_items_table.php."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Remove the follow-up line, or reword it as done. Change Migrations to 'one landlord, two tenant, all additive'. Mention the kept RX commission rate.",
+        "code": "Migrations: one landlord, two tenant, all additive.\nA final reject is refused once the claim's statement, or one holding its return rows, is partially collected or collected.",
+        "exact": false
+      },
+      "confidence": "traced and confirmed",
+      "found_by": [
+        "deep check"
+      ],
+      "written_by": {
+        "model": "opus",
+        "stage": "deep check"
+      },
+      "origin_checked": "script",
+      "origin_note": "the file is new in this PR",
+      "id": "F42",
+      "status": "open"
+    },
+    {
+      "title": "PR description is out of date: the refusal it calls a follow-up is already in the code, and there are two tenant migrations, not one",
+      "severity": "Minor",
+      "severity_reason": "Users see no effect. But QC and the owner plan from this text: they would schedule work that is already done and miss a migration in the deploy check.",
+      "rule": null,
+      "where": {
+        "file": "app/Services/Landlord/BusinessServices/InsuranceInvoices/FinalRejectInsuranceItemService.php",
+        "line": 257,
+        "line_end": 270,
+        "class_method": "FinalRejectInsuranceItemService::statementTookMoney()",
+        "responsibility": "The class runs a landlord reviewer's final reject of one line on a claim at Final Approval. statementTookMoney() says whether the claim's statement, or a statement holding any of its return rows, is partially collected or collected.",
+        "entry": "Landlord > Insurance invoice review, the Final Reject button on a line",
+        "code_line": "    private function statementTookMoney(WalletInvoice $landlordWalletInvoice, bool $lockForUpdate = false): bool",
+        "code_block": {
+          "before": [
+            "     * wait on each other in a cycle.",
+            "     */"
+          ],
+          "lines": [
+            "    private function statementTookMoney(WalletInvoice $landlordWalletInvoice, bool $lockForUpdate = false): bool",
+            "    {",
+            "        $statementIds = $this->walletInvoiceService->findBy('parent_wallet_invoice_id', $landlordWalletInvoice->id)",
+            "            ->pluck('insurance_statement_id')",
+            "            ->push($landlordWalletInvoice->insurance_statement_id)",
+            "            ->filter()",
+            "            ->unique()",
+            "            ->all();",
+            "",
+            "        /** @var Collection<int, InsuranceStatement> $statements */",
+            "        $statements = $this->insuranceStatementService->findByIds($statementIds, ['id', 'status'], should_lock_for_update: $lockForUpdate);",
+            "",
+            "        return $statements->contains(fn (InsuranceStatement $statement): bool => $statement->hasTakenMoney());",
+            "    }"
+          ],
+          "after": [
+            "",
+            "    /**"
+          ]
+        }
+      },
+      "whats_wrong": "The PR description says: 'Follow-up (not in this PR): refuse item final reject once the claim's statement is partially collected or collected.' The code already does this. canFinalReject() refuses, the review page hides the button through itemIdsOnStatementsThatTookMoney(), and finalRejectUnderClaimLock() checks again under the lock. Test `test_...statuses where money moved` (thread 115252) covers it, and feature doc decision 3 describes it. The description also says 'one landlord, one tenant' migration. The branch now has two tenant migrations: `2026_12_08_110000_add_final_rejected_shares_to_invoice_items_table` and `2026_12_13_100000_add_contracted_rx_commission_rate_to_invoice_items_table`. The code and the doc are right. The PR text is the stale side.",
+      "why_it_matters": "Someone reading the PR would open a follow-up story for work that has already shipped. The deploy checklist would also expect one tenant migration and could miss the RX commission rate column, which later pricing writes to.",
+      "likelihood": "happens in normal use",
+      "path_traced": true,
+      "steps": [
+        "1. Open PR 17174 and read the 'Follow-up' and 'Migrations' lines."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Edit the PR description. Drop the follow-up line, or reword it to say the refusal is included. Change the migrations line to one landlord and two tenant migrations, all additive.",
+        "code": "Migrations: one landlord (`wallet_invoices.rejected_items_amount`), two tenant (`invoice_items.final_rejected_*_share`, `invoice_items.contracted_rx_commission_rate`), all additive.\nAn item final reject is refused once the claim's statement, or a statement holding any of its return rows, is partially collected or collected.",
+        "exact": false
+      },
+      "confidence": "traced and confirmed",
+      "found_by": [
+        "deep check"
+      ],
+      "written_by": {
+        "model": "opus",
+        "stage": "deep check"
+      },
+      "origin_checked": "script",
+      "origin_note": "the file is new in this PR",
+      "id": "F43",
+      "status": "open"
+    },
+    {
+      "title": "New eager-load closure and arrow function in the POS cart read have no types",
+      "severity": "Minor",
+      "severity_reason": "Style rule breach on lines this PR adds, with no effect on users. Rule G32 is marked mechanical.",
+      "rule": "G32",
+      "where": {
+        "file": "app/Services/Tenant/CrudServices/CartService.php",
+        "line": 144,
+        "line_end": 148,
+        "class_method": "CartService::firstOrCreateCart()",
+        "responsibility": "The class is the tenant's CRUD service for carts. This method finds or creates the open POS cart for a session and loads its lines with their relations.",
+        "entry": "Any POS screen that opens or reloads a cart. This is not part of the customer app or of the final reject feature.",
+        "code_line": "                    'item.itemable' => function (Relation $morphTo) {",
+        "code_block": {
+          "before": [
+            "                    'item:id,itemable_type,itemable_id',",
+            "                    // CartItem's consumer_price falls back to the product's consumer price, so it reads item.itemable on every line."
+          ],
+          "lines": [
+            "                    'item.itemable' => function (Relation $morphTo) {",
+            "                        /** @var MorphTo<Model, Model> $morphTo */",
+            "                        $morphTo->constrain([",
+            "                            Product::class => fn ($query) => $query->select(['id', 'consumer_price']),",
+            "                        ]);"
+          ],
+          "after": [
+            "                    },",
+            "                    'pharmacyItem.item.itemable' => function (Relation $morphTo) {"
+          ]
+        }
+      },
+      "whats_wrong": "The added `'item.itemable' => function (Relation $morphTo) {` has no return type. The added arrow function `fn ($query) => $query->select([...])` has no parameter type and no return type. G32 requires both on every closure and arrow function. The closure next to it has the same gap, so this follows the local habit, but these lines are new in this PR.",
+      "why_it_matters": "No user effect. Static analysis and the rule sweep will flag these lines.",
+      "likelihood": "only in theory: no path found",
+      "path_traced": true,
+      "steps": [
+        "Open app/Services/Tenant/CrudServices/CartService.php lines 144 to 148 and compare them with G32."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Add a return type to the closure and the arrow function, and a type to the arrow function parameter. The constrain() callbacks receive an Eloquent Builder.",
+        "code": "'item.itemable' => function (Relation $morphTo): void {\n    /** @var MorphTo<Model, Model> $morphTo */\n    $morphTo->constrain([\n        Product::class => fn (Builder $query): Builder => $query->select(['id', 'consumer_price']),\n    ]);\n},",
+        "exact": false
+      },
+      "confidence": "read only",
+      "found_by": [
+        "reviewer (customer pharmacy stock checks (story 17705))"
+      ],
+      "written_by": {
+        "model": "sonnet",
+        "stage": "reviewer (customer pharmacy stock checks (story 17705))"
+      },
+      "origin_checked": "script",
+      "origin_note": "the lines are among those this PR adds or changes",
+      "id": "F44",
+      "status": "open"
+    }
+  ],
+  "rejected": [],
+  "mechanical": [
+    {
+      "id": "S1",
+      "file": "app/Events/Tenants/WalletInvoice/InsuranceItemFinalRejectedFromBalance.php",
+      "line": 31,
+      "rule": "G32",
+      "quote": "public function broadcastOn()",
+      "problem": "method has no explicit native return type, only a docblock",
+      "note": "broadOn() has only a docblock return type. It also returns the template placeholder channel 'channel-name'. The event is never broadcast, so no user impact."
+    },
+    {
+      "id": "S2",
+      "file": "app/Listeners/Tenants/Wallet/ActivatePendingBalance.php",
+      "line": 55,
+      "rule": "G32",
+      "quote": "DB::connection('landlord')->transaction(function () use ($event, $walletInvoice, $landlordWalletInvoice, $tenantInsuranceCompanyWallet, &$amount, $paidOutAt) {",
+      "problem": "closure has no return type",
+      "note": "Closure has no return type. The existing closures in this file were the same; style only."
+    },
+    {
+      "id": "S3",
+      "file": "app/Listeners/Tenants/Wallet/ActivatePendingBalance.php",
+      "line": 56,
+      "rule": "G32",
+      "quote": "DB::connection('tenant')->transaction(function () use ($event, $walletInvoice, $landlordWalletInvoice, $tenantInsuranceCompanyWallet, &$amount, $paidOutAt) {",
+      "problem": "closure has no return type",
+      "note": "Same as S2, no consequence."
+    },
+    {
+      "id": "S4",
+      "file": "app/Listeners/Tenants/Wallet/ActivatePendingBalance.php",
+      "line": 74,
+      "rule": "G32",
+      "quote": "if ((int) $freshClaim->insurance_approval_status === InsuranceWalletInvoiceStatusEnum::FINAL_REJECTED->value && $invoice instanceof Invoice && $invoice->items->every(fn ($item): bool => (bool) $item->",
+      "problem": "arrow function parameter $item is not type-hinted",
+      "note": "Arrow function parameter $item is untyped; style only."
+    },
+    {
+      "id": "S5",
+      "file": "app/Services/Tenant/CrudServices/CartService.php",
+      "line": 144,
+      "rule": "G32",
+      "quote": "'item.itemable' => function (Relation $morphTo) {",
+      "problem": "eager-load closure has no return type",
+      "note": "Closure at CartService.php:144 has no return type. G32 requires one."
+    },
+    {
+      "id": "S6",
+      "file": "app/Services/Tenant/CrudServices/CartService.php",
+      "line": 147,
+      "rule": "G32",
+      "quote": "Product::class => fn ($query) => $query->select(['id', 'consumer_price']),",
+      "problem": "arrow function parameter $query is not type-hinted and has no return type",
+      "note": "Arrow function at CartService.php:147 has an untyped parameter and no return type."
+    },
+    {
+      "id": "S9",
+      "file": "app/Services/Landlord/CrudServices/WalletInvoiceService.php",
+      "line": 492,
+      "rule": "Q5",
+      "quote": "$claimLines = app(InsuranceInvoiceService::class)->findBy('wallet_invoice_id', $claim->id);",
+      "problem": "service resolved with app() instead of constructor injection",
+      "note": "app() is used inside a service instead of constructor injection. Style only; the doc and PR text say nothing about it."
+    },
+    {
+      "id": "S10",
+      "file": "app/Services/Tenant/BusinessServices/WalletInvoice/InsuranceWalletInvoiceService.php",
+      "line": 903,
+      "rule": "G32",
+      "quote": "$landlordMedicalInsuranceCompany = null,",
+      "problem": "parameter added on a changed line has no type hint",
+      "note": "I did not open the line. Taken from the script, the untyped parameter has no user impact."
+    }
+  ],
+  "settlements": [
+    {
+      "thread": "115416",
+      "pr": "17174",
+      "host": "azure",
+      "ours": true,
+      "author": "Mustafa",
+      "file": "app/Services/Landlord/BusinessServices/InsuranceInvoices/FinalRejectInsuranceItemService.php",
+      "line": 237,
+      "summary": "Major An item final reject can rewrite another line's return row on a statement the insurance company already\u2026",
+      "label": "F29",
+      "title": "An item final reject can rewrite another line's return row on a statement the insurance company already paid against",
+      "text": "    private function statementTookMoney(WalletInvoice $landlordWalletInvoice, string $invoiceItemId): bool\n    {\n        $lineReturnRowIds = $this->insuranceInvoiceService->findBy('invoice_item_id', $invoiceItemId)->whereNotNull('invoice_return_id')->pluck('wallet_invoice_id')->all();\n\n        $statementIds = $this->walletInvoiceService->findByIds($lineReturnRowIds, ['id', 'insurance_statement_id'])\n            ->pluck('insurance_statement_id')\n            ->push($landlordWalletInvoice->insurance_statement_id)\n            ->filter()\n            ->unique()\n            ->all();\n\n        /** @var Collection<int, InsuranceStatement> $statements */\n        $statements = $this->insuranceStatementService->findByIds($statementIds, ['id', 'status']);\n\n        return $statements->contains(fn (InsuranceStatement $statement): bool => $statement->hasTakenMoney());\n    }",
+      "status": "fixed",
+      "reason": "`statementTookMoney()` in `FinalRejectInsuranceItemService` no longer looks only at the rejected line's return rows. It now loads every landlord return row of the claim (`parent_wallet_invoice_id` equal to the claim's id), adds the claim's own statement, and refuses if any of those statements is partially collected or collected. Under a sub-total limit, another line's return row sitting on a paid statement now blocks the reject. `itemIdsOnStatementsThatTookMoney()` hides the button on every line in that case. The author added test S13 for this. I did not run it.",
+      "what_changed": "The check now covers the statements of every return row of the claim plus the claim's own statement. The review page hides the button on all lines when any of them took money.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 1,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T1"
+    },
+    {
+      "thread": "115417",
+      "pr": "17174",
+      "host": "azure",
+      "ours": true,
+      "author": "Mustafa",
+      "file": "app/Services/Landlord/BusinessServices/UpdateInsuranceInvoiceService.php",
+      "line": 244,
+      "summary": "Major An item final reject can rewrite another line's landlord return row that sits on a statement the insura\u2026",
+      "label": "F30",
+      "title": "An item final reject can rewrite another line's landlord return row that sits on a statement the insurance company already paid",
+      "text": "\n        foreach ($otherReturns as ['landlord_return' => $landlordReturn, 'tenant_return_id' => $tenantReturnId]) {\n            if (round((float) $landlordReturn->amount, 2) == $otherAmountsAfter[$tenantReturnId]) {\n                continue;\n            }\n\n            $landlordReturn->update(['amount' => $otherAmountsAfter[$tenantReturnId]]);\n\n            if ($landlordReturn->insurance_statement_id) {\n                $returnStatementIds[] = $landlordReturn->insurance_statement_id;\n            }\n        }",
+      "status": "fixed",
+      "reason": "This is the same gap as the first thread. `handle()` and `canFinalReject()` now refuse before `UpdateInsuranceInvoiceService::moveFinalRejectedItemShare()` can write a new `amount` on another line's landlord return row. That loop still runs, but only for claims whose return rows are all on statements that have not taken money. The author covered it with test S13.",
+      "what_changed": "The refusal now runs before any return row is re-priced, so a row on a statement that took money is never rewritten.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 1,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T2"
+    },
+    {
+      "thread": "115418",
+      "pr": "17174",
+      "host": "azure",
+      "ours": true,
+      "author": "Mustafa",
+      "file": "docs/feature/insurance-final-reject-item.md",
+      "line": 12,
+      "summary": "Minor The feature doc and PR description disagree with the code about claims whose statement has already take\u2026",
+      "label": "F31",
+      "title": "The feature doc and PR description disagree with the code about claims whose statement has already taken money",
+      "text": "\nThe feature is **cross-context**, and it uses only the existing sanctioned pattern. The landlord review screen (`InsuranceInvoiceReview`) runs the edit inside the claim's pharmacy through `Tenant::execute`, and `UpdateInsuranceInvoiceService::update` holds the pharmacy and landlord transactions and the claim lock together. The feature adds no Kafka event and no sync job. ADR 0005 (no cross-connection `whereHas`) is not affected.\n\n## 3. Decisions\n\n| # | Decision | Answer |\n|---|---|---|\n| 1 | Restore a final-rejected item? | **No.** The item stays rejected for good, just as a `FINAL_REJECTED` claim has no way back. |\n| 2 | The last approved item is final-rejected | The **whole claim** is final-rejected through the existing `InsuranceWalletInvoicesActionsService::finalReject`, and the item-level money path is skipped. That way the money moves exactly once. |",
+      "status": "fixed",
+      "reason": "Decision 3 in `docs/feature/insurance-final-reject-item.md` now says the item final reject is refused once the claim's statement, or a statement holding any return row of the claim, took money. Section 5 (step 7) and section 6 (Rules) repeat it. The doc matches the code. I cannot see the PR description from here, so whether the old 'follow-up' line was removed is unchecked.",
+      "what_changed": "Decision 3, section 5 step 7 and the rules list now describe the refusal and the hidden button.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 1,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T3"
+    },
+    {
+      "thread": "115419",
+      "pr": "17174",
+      "host": "azure",
+      "ours": true,
+      "author": "Mustafa",
+      "file": "app/Livewire/Landlord/InsuranceInvoiceReview.php",
+      "line": 1170,
+      "summary": "Minor \u00b7 L13 The Livewire final reject action pulls its service from the container inside the action",
+      "label": "F32",
+      "title": "The Livewire final reject action pulls its service from the container inside the action",
+      "text": "        $service = app(FinalRejectInsuranceItemService::class);",
+      "status": "fixed",
+      "reason": "`InsuranceInvoiceReview` now injects `FinalRejectInsuranceItemService` in `boot()` and keeps it in a protected property. `mount()` and `finalRejectItem()` both use that property. The `app(FinalRejectInsuranceItemService::class)` call is gone, so rule L13 is met.",
+      "what_changed": "The service is injected in `boot()`, stored in `$finalRejectInsuranceItemService`, and used in `mount()` and `finalRejectItem()`.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 1,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T4"
+    },
+    {
+      "thread": "115420",
+      "pr": "17174",
+      "host": "azure",
+      "ours": true,
+      "author": "Mustafa",
+      "file": "docs/feature/insurance-final-reject-item.md",
+      "line": 54,
+      "summary": "Minor The feature doc and the PR description no longer describe what the latest commits do",
+      "label": "F33",
+      "title": "The feature doc and the PR description no longer describe what the latest commits do",
+      "text": "1. **Last approved item** (every other line is rejected or returned). The item is moved to `FINAL_REJECTED` first, so a second tab is refused. Then the history row is written and the whole claim goes through `InsuranceWalletInvoicesActionsService::finalReject`. Only after that is the line flagged `rejected_from_insurance`, because `RejectActivatedBalance` works the claim's remaining amount out from lines not yet flagged. The line's `final_rejected_pharmacy_share` is stored with the flag: the claim's pending amount before the reject plus the pending of every return row (synced or not) of a line not yet flagged, this line's included, scaled to the line's whole quantity when part of it was returned first. That is exactly what the whole-claim reject moves, so a later return of the line takes back the company excess, beneficiary copay and capped part too. The money moves once, through the whole-claim path. That path queues its own statement totals and Marketplace sync. When the reject comes from the item action, the landlord insurance company `Wallet.balance` is not moved (decision 6 in \u00a73; an explicit flag passed down to `RejectActivatedBalance`). The checklist's own whole-claim final reject keeps its current behaviour.\n2. **Otherwise**, `UpdateInsuranceInvoiceService::update` runs with an `editSale` closure that moves the item to `FINAL_REJECTED` and recalculates the sale, plus the item's id. That reuses the claim lock, the ceiling and `company_excess_payment` recalculation, the landlord `amount` update and the line rebuild. On this path `update` skips the landlord insurance company wallet, `handleCreditEligibility` and the in-review rejected move. It moves only the item's share:\n   - **Pharmacy share** = the claim's pending insurance amount before the edit, minus the amount after it, plus what the claim's return rows hold in pending before the edit, minus what they hold after it. A return already took part of the line out, its row keeps the copay and company excess it stored once the line is flagged, and under a sub-total limit the other lines' return rows re-price once this line leaves the cap.\n   - **Landlord share** = the drop in the landlord claim's `amount`, plus the landlord amount of the line's return rows.\n   - The pharmacy share leaves the bucket on the tenant insurance company wallet and the pharmacy wallet and goes into their `rejected_balance`. It is also added to the tenant claim's `rejected_balance`. The landlord share is added to the landlord claim's `rejected_items_amount`.\n   - Both shares are stored on the line as `final_rejected_pharmacy_share` and `final_rejected_landlord_share`, scaled to the line's whole quantity when part of it was returned first (`InsuranceAmountCalculatorService::scaleShareToWholeLine`).\n   - The line's landlord return rows filed before the reject drop to `amount` 0 and lose their insurance lines, the same as a return filed after the reject. Otherwise the statement would count the returned part as negative approved money.\n3. **The money bucket** is `balance` when the **pharmacy's** claim `payout_activated_at` is set, otherwise `pending_balance`, whatever the credit eligibility. It is read fresh under the claim lock. The landlord stamp can't be used: `ActivatePayoutJob` stamps the landlord row before any money moves (`claimPayoutActivationBatch`), while `ActivatePendingBalance` stamps the pharmacy's claim in the same transaction that moves the money.\n4. **Settled lines stay settled.** The rebuilt sale lines take the landlord claim's own `settled` value. The frozen `settled_statement_summary` is never written.\n5. **History.** `LandlordInsuranceInvoiceActions::FINAL_REJECT_ITEM` is recorded with the reviewer, the item name and the reason as its `notes`, and labelled in the `app.landlord_insurance_invoice_actions` translations. When the item was the last one, the claim's own `FINAL_REJECT` row carries the same reason. The pharmacy's rejection history (`RxCreditInsuranceInvoicesController::insuranceApprovalActionsHistory`) lists `FINAL_REJECT_ITEM` rows with the claim's other reject rows, and shows the notes as plain text. The claim's own reason columns are not touched. A line with an alternative-dispensed answer also gets the row that clears it.\n6. **Statement totals.** On the item path the service queues `RecalculateInsuranceStatementTotalsJob` once, after the landlord commit.",
+      "status": "fixed",
+      "reason": "Section 5 of the feature doc now matches the code. The landlord share includes the change in the other lines' return rows. The last-item share counts every insurance company return row of the sale. Statement totals are queued for the claim's statement and each changed return row's statement that has not taken money. The refusal once a statement took money is written up, and so is the 'other lines keep their sold values' rule. The PR description is not visible from here.",
+      "what_changed": "The doc's landlord share formula, last-item share wording, statement totals step, the took-money refusal and the keep-as-sold rule are all updated.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 1,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T5"
+    },
+    {
+      "thread": "115068",
+      "pr": "17174",
+      "host": "azure",
+      "ours": false,
+      "author": "Ahmed Bakr",
+      "file": "app/Services/Landlord/BusinessServices/InsuranceInvoices/FinalRejectInsuranceItemService.php",
+      "line": 145,
+      "summary": "Copied from PR 17140, originally by rami.amro.ahmed.",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "`lastItemPharmacyShare()` now takes the sale's insurance company return rows from `insuranceCompanyReturnRows()`. It adds the claim's pending to the pending of every one of those rows, with no skipping of lines already final-rejected on the item path. Only the returned quantity is filtered to this line, and the result is scaled to the whole line. This is what the whole-claim reject moves, which was the last shape reported. The author added a test for it.",
+      "what_changed": "The share now values every insurance company return row of the sale, including rows of lines final-rejected earlier on the item path.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 5,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T6"
+    },
+    {
+      "thread": "115070",
+      "pr": "17174",
+      "host": "azure",
+      "ours": false,
+      "author": "Ahmed Bakr",
+      "file": "app/Services/Landlord/BusinessServices/UpdateInsuranceInvoiceService.php",
+      "line": 209,
+      "summary": "Copied from PR 17140, originally by rami.amro.ahmed.",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "`bookedBeforeItemFinalReject` keeps all the claim's tenant return row ids (`tenant_return_ids`). `moveFinalRejectedItemShare()` values those rows again after the edit and takes the difference. This covers the rejected line's own partial return and the other lines' re-priced return rows under a sub-total limit. The landlord return rows of the other lines are also re-priced and counted in the landlord share, which was the remaining landlord side. The test shapes named in the thread are in the PR's test file.",
+      "what_changed": "The share is now pending before minus pending after, plus all return rows' pending before minus after. The other lines' landlord return rows are re-priced too.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 5,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T7"
+    },
+    {
+      "thread": "115075",
+      "pr": "17174",
+      "host": "azure",
+      "ours": false,
+      "author": "Ahmed Bakr",
+      "file": "app/Models/Tenant/Invoice.php",
+      "line": 257,
+      "summary": "Copied from PR 17140, originally by rami.amro.ahmed.",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "`isFullyReturned` now passes `areInsuredItemsFullyReturned()` only the item ids that still have a sale line on the landlord claim. A line final-rejected on its own was moved out of the claim, so it no longer counts as insured. A ceiling or sub-total-limit claim therefore reaches Fully Returned once the other lines come back. The feature doc describes this rule, and the thread's reviewer confirmed the fix.",
+      "what_changed": "A final-rejected line counts as insured only while its sale line is still on the landlord claim.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 2,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T8"
+    },
+    {
+      "thread": "115251",
+      "pr": "17174",
+      "host": "azure",
+      "ours": false,
+      "author": "rami.amro.ahmed",
+      "file": "app/Services/Tenant/BusinessServices/WalletInvoice/InsuranceWalletInvoiceService.php",
+      "line": 728,
+      "summary": "Major Final-rejecting one item re-prices every other approved line at today's RX commission rate",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "`updateInvoiceItemAndRecalculate()` in `InsuranceWalletInvoiceService` now calls `recalculateInvoiceItemsInsurance(..., onlyLinesWhoseCapChanged: true)` on the final-reject path, so lines whose capped part did not move keep their sold price. For lines that do move, the author added `invoice_items.contracted_rx_commission_rate`, which stores the RX rate the line was priced at. The item final reject re-prices at that stored rate, so a rate change since the sale is not booked as a rejection. Other recalculations still use the current rate. This closes the remaining part the reviewer raised. Tests A16 and A17 cover it.",
+      "what_changed": "Only lines whose capped part moved are re-priced, and they use the RX rate stored on the line at sale, not today's rate.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 3,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T9"
+    },
+    {
+      "thread": "115252",
+      "pr": "17174",
+      "host": "azure",
+      "ours": false,
+      "author": "rami.amro.ahmed",
+      "file": "app/Services/Landlord/BusinessServices/InsuranceInvoices/FinalRejectInsuranceItemService.php",
+      "line": 111,
+      "summary": "Major An item final reject can change a statement that already took money",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "The item final reject is refused when the claim's statement, or a statement holding any return row of the claim, is partially collected or collected. The refusal runs in `canFinalReject()` and again under the claim lock in `finalRejectUnderClaimLock()`, with the statements locked. That covers the two gaps the reviewer left open: other lines' return rows and the unlocked read. The author added tests for both statuses and for the other-line case.",
+      "what_changed": "The took-money check covers every return row of the claim and runs again under the claim lock with the statements locked.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 3,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T10"
+    },
+    {
+      "thread": "115253",
+      "pr": "17174",
+      "host": "azure",
+      "ours": false,
+      "author": "rami.amro.ahmed",
+      "file": "app/Listeners/Tenants/Wallet/RejectActivatedBalance.php",
+      "line": 64,
+      "summary": "Major Should the landlord wallet balance stay unchanged when an item final reject happens after payout?",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "disputed",
+      "reason": "The author says the landlord insurance company wallet `balance` is a legacy column that no sync, final approval or payout raises, so the item path should not decrement it. In `RejectActivatedBalance`, the decrement is skipped with `! $fromItemFinalReject`, and a comment says so. The feature doc records this as decision 6 with the reason. The author also changed a test to assert the balance stays 0 before and after the item reject. The argument holds against the code. The reviewer's request to confirm with the product owner is still open and I could not check it.",
+      "what_changed": "",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "The landlord wallet balance is legacy and never raised, so the item path must not decrement it; the doc gives the reason and a test pins it.",
+      "holds": true,
+      "answer": "Agreed. The decision is documented with its reason and a test pins the column at 0 before and after. Please still note the product owner's confirmation on the work item if you have it.",
+      "replies": 1,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T11"
+    },
+    {
+      "thread": "115255",
+      "pr": "17174",
+      "host": "azure",
+      "ours": false,
+      "author": "rami.amro.ahmed",
+      "file": "app/Services/Tenant/BusinessServices/Insurance/SyncInsuranceWalletInvoiceToLandlordService.php",
+      "line": 208,
+      "summary": "Minor The return-cancellation branches can't run today, and this one changes an existing path untested",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "The author kept the return-cancellation branches and added a comment at each spot saying cancelling a return on an insurance sale is refused today in `InvoiceReturnService::delete()`, so the branch waits for that feature. I saw it at `rejectedReturnAmount()` and at the `rejected_items_amount` decrement. The author also added test R16 for a line rejected in review. That is exactly the second option the thread offered.",
+      "what_changed": "A one-line comment now marks each cancellation branch as waiting for the feature. Test R16 covers cancelling the return of a line rejected in review.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 1,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T12"
+    },
+    {
+      "thread": "115425",
+      "pr": "17174",
+      "host": "azure",
+      "ours": false,
+      "author": "rami.amro.ahmed",
+      "file": "app/Services/Landlord/BusinessServices/InsuranceInvoices/FinalRejectInsuranceItemService.php",
+      "line": 249,
+      "summary": "Major \u00b7 TX The \"statement took money\" check reads the statement without a lock, so a payment that commits dur\u2026",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "`statementTookMoney()` in `FinalRejectInsuranceItemService` now takes a `lockForUpdate` flag and passes it as `should_lock_for_update` to `findByIds()` for the statements. `finalRejectUnderClaimLock()` calls it with the flag set. The screen check in `canFinalReject()` keeps the unlocked read, as the thread asked. A payment that commits during the reject now waits or is seen. The author says test C15 covers it.",
+      "what_changed": "The check under the claim lock now reads the statements with a row lock. The screen check stays unlocked.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 1,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T13"
+    },
+    {
+      "thread": "115426",
+      "pr": "17174",
+      "host": "azure",
+      "ours": false,
+      "author": "rami.amro.ahmed",
+      "file": "app/Services/Landlord/BusinessServices/InsuranceInvoices/FinalRejectInsuranceItemService.php",
+      "line": 219,
+      "summary": "Major A last-item final reject while a return of the sale has not synced yet leaves rejectedbalance above 0 a\u2026",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "In `finalRejectUnderClaimLock()`, the last-item branch loads the sale's insurance company return rows. It throws `IllegalInsuranceItemTransitionException` if any row has `payout_eligible_at` null, which means its landlord sync has not committed. The same rows are passed to `lastItemPharmacyShare()`, so the share and the check use one list. The Livewire action turns the exception into a 403. The author added test S14 for the order of events.",
+      "what_changed": "A last-item final reject is refused while any insurance company return row of the sale has not synced to the landlord.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 1,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T14"
+    },
+    {
+      "thread": "115427",
+      "pr": "17174",
+      "host": "azure",
+      "ours": false,
+      "author": "rami.amro.ahmed",
+      "file": "app/Services/Tenant/BusinessServices/Insurance/SyncInsuranceWalletInvoiceToLandlordService.php",
+      "line": 394,
+      "summary": "Major Returning a final-rejected line after its claim's statement took money still lowers the claim's rejecte\u2026",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "In the return sync in `SyncInsuranceWalletInvoiceToLandlordService`, the landlord give-back of `rejected_items_amount` is now set to 0 when `$landlordParent->statement?->hasTakenMoney()` is true. The pharmacy side (`rejected_balance` and wallets) still gets its share back. Where the landlord books the reversal later is recorded as an open product owner question in the feature doc (\u00a77, decision 9), which is what the thread asked for. The author added test R18.",
+      "what_changed": "The landlord claim's `rejected_items_amount` is left alone when its statement took money. The pharmacy share is still given back. The open question is in the doc.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 1,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (1 of 2)"
+      },
+      "id": "T15"
+    },
+    {
+      "thread": "115635",
+      "pr": "17174",
+      "host": "azure",
+      "ours": false,
+      "author": "rami.amro.ahmed",
+      "file": "app/Services/Tenant/BusinessServices/WalletInvoice/InsuranceWalletInvoiceService.php",
+      "line": 428,
+      "summary": "Major The F27 fix only reaches claims priced after this deploy: contractedrxcommissionrate is added nullable\u2026",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "partly fixed",
+      "reason": "The migration `2026_12_13_100000_add_contracted_rx_commission_rate_to_invoice_items_table` still only adds the nullable column. It has no backfill. `rxRate()` in `InsuranceWalletInvoiceService` still falls back to today's RX rate when the stored rate is NULL. So an open claim sold before this deploy is still re-priced at today's rate when an item final reject moves the capped part of another line. The only change is in `docs/feature/insurance-final-reject-item.md` (row 8). It now says a line priced before the column existed has no stored rate and takes the current rate. That records the behaviour. It does not call it an accepted limit, and it does not mention the landlord-share error a rate change causes. I did not find evidence of a test with the column nulled; I did not check the test files.",
+      "what_changed": "The feature doc now says a line priced before the column existed takes the current rate.",
+      "missing": "Either backfill `contracted_rx_commission_rate` for lines of claims still at Final Approval, or derive the sold rate in `rxRate()` when the stored rate is NULL. Then add a test with the column nulled. If neither is wanted, state in the doc that this is an accepted limit and say what it costs.",
+      "why_it_matters": "For a claim sold before the deploy, a rate change since the sale ends up in the rejected line's landlord share. In the thread's example (limit 80, lines 60 and 2x40, sold at RX 5%, rate now 15%), rejecting the 60 line books 52 instead of 60.",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (2 of 2)"
+      },
+      "id": "T16"
+    },
+    {
+      "thread": "115636",
+      "pr": "17174",
+      "host": "azure",
+      "ours": false,
+      "author": "rami.amro.ahmed",
+      "file": "app/Services/Landlord/BusinessServices/InsuranceInvoices/InsuranceWalletInvoicesActionsService.php",
+      "line": 110,
+      "summary": "Major A last-item final reject recalculates only the claim's own statement, so a return row on a later statem\u2026",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "not fixed",
+      "reason": "`approveAndSync` in `InsuranceWalletInvoicesActionsService` still dispatches `RecalculateInsuranceStatementTotalsJob` for one statement only. `approveAndSyncUnderClaimLock` returns `$walletInvoice->insurance_statement_id`, which is the claim's own statement (line 179). The code does not collect the `insurance_statement_id`s of the return rows. A last-item final reject turns the whole claim into a final reject. A return row on a later statement keeps counting there as approved until that statement is recalculated by something else.",
+      "what_changed": "",
+      "missing": "Return the return rows' statement ids from `approveAndSyncUnderClaimLock`. In `approveAndSync`, dispatch the totals job for each uncollected one, the way `FinalRejectInsuranceItemService` does on the item path. Add a test with a last-item reject and a return row on a second statement, asserting both statements' balances.",
+      "why_it_matters": "If the second statement is submitted before it is recalculated, its approved total is too high and its rejected total is too low. In the thread's example that is 30 short.",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "judged_at": "3ad7b4dd191df608b30536120f4b714aedbb7cb9",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads (2 of 2)"
+      },
+      "id": "T17"
+    }
+  ]
+}

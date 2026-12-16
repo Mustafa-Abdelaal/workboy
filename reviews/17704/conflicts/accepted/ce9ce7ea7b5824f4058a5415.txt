@@ -1,0 +1,228 @@
+{
+    "$schema": "https://getcomposer.org/schema.json",
+    "name": "laravel/laravel",
+    "type": "project",
+    "description": "The skeleton application for the Laravel framework.",
+    "keywords": [
+        "laravel",
+        "framework"
+    ],
+    "license": "MIT",
+    "require": {
+        "php": "^8.5",
+        "ext-redis": "*",
+        "brian2694/laravel-toastr": "^5.61",
+        "carlos-meneses/laravel-mpdf": "^2.1.13",
+        "dedoc/scramble": "^0.13.49",
+        "guzzlehttp/guzzle": "^8.6",
+        "kalnoy/nestedset": "^7.0",
+        "laravel/framework": "^13.0",
+        "laravel/helpers": "^1.8.3",
+        "laravel/horizon": "^5.50.1",
+        "laravel/laravel-fcm": "dev-main",
+        "laravel/octane": "^2.27",
+        "laravel/sanctum": "^4.0",
+        "laravel/scout": "^11.11",
+        "laravel/tinker": "^3.0",
+        "laravel/ui": "^4.6.3",
+        "league/flysystem-aws-s3-v3": "^3.35.3",
+        "livewire/livewire": "^4.4.11",
+        "maatwebsite/excel": "^4.0.7",
+        "mateusjunges/laravel-kafka": "^v2.11.3",
+        "meilisearch/meilisearch-php": "^1.16.1",
+        "milon/barcode": "^13.6",
+        "mpdf/mpdf": "^8.3.1",
+        "opcodesio/log-viewer": "^3.24.0",
+        "openspout/openspout": "^5.15",
+        "owen-it/laravel-auditing": "^14.0",
+        "prwnr/laravel-streamer": "^5.0",
+        "rdx/laravelcollective-html": "^6.0",
+        "simplesoftwareio/simple-qrcode": "^4.2",
+        "spatie/laravel-medialibrary": "^11.23",
+        "spatie/laravel-multitenancy": "^4.0",
+        "spatie/laravel-permission": "^8.5",
+        "spatie/laravel-sluggable": "^6.0",
+        "spatie/laravel-translatable": "^6.15",
+        "yajra/laravel-datatables": "^13.0",
+        "yajra/laravel-datatables-oracle": "^13.3"
+    },
+    "require-dev": {
+        "barryvdh/laravel-debugbar": "^4.4",
+        "barryvdh/laravel-ide-helper": "^3.1",
+        "brianium/paratest": "^7.31",
+        "fakerphp/faker": "^1.24.1",
+        "larastan/larastan": "^3.0",
+        "laravel/boost": "^2.0",
+        "laravel/pail": "^1.2.5",
+        "laravel/pint": "^1.30.4",
+        "laravel/sail": "^1.69.0",
+        "mockery/mockery": "^1.6.15",
+        "nunomaduro/collision": "^8.6",
+        "phpunit/phpunit": "^13.5",
+        "spatie/laravel-ignition": "^2.9.1",
+        "spatie/laravel-ray": "^1.43.9"
+    },
+    "autoload": {
+        "files": [
+            "app/Helpers/helpers.php",
+            "app/Helpers/Responses.php"
+        ],
+        "psr-4": {
+            "App\\": "app/",
+            "Database\\Factories\\": "database/factories/",
+            "Database\\Seeders\\": "database/seeders/",
+            "Database\\Factories\\Landlord\\": "database/factories/landlord",
+            "Database\\Factories\\Tenant\\": "database/factories/tenant",
+            "Database\\Seeders\\Landlord\\": "database/seeders/landlord",
+            "Database\\Seeders\\Tenant\\": "database/seeders/tenant"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "dev": [
+            "Composer\\Config::disableProcessTimeout",
+            "npx concurrently -c \"#93c5fd,#c4b5fd,#fb7185,#fdba74\" \"php artisan serve\" \"php artisan queue:listen --tries=1 --timeout=0\" \"php artisan pail --timeout=0\" \"npm run dev\" --names=server,queue,logs,vite --kill-others"
+        ],
+        "post-autoload-dump": [
+            "Illuminate\\Foundation\\ComposerScripts::postAutoloadDump",
+            "@php artisan package:discover --ansi",
+            "@php artisan vendor:publish --force --tag=livewire:assets --ansi"
+        ],
+        "post-install-cmd": [
+            "@php scripts/setup-ai-symlinks.php"
+        ],
+        "post-update-cmd": [
+            "@php artisan vendor:publish --tag=laravel-assets --ansi --force",
+            "@php scripts/setup-ai-symlinks.php"
+        ],
+        "post-root-package-install": [
+            "@php -r \"file_exists('.env') || copy('.env.example', '.env');\""
+        ],
+        "post-create-project-cmd": [
+            "@php artisan key:generate --ansi",
+            "@php -r \"file_exists('database/database.sqlite') || touch('database/database.sqlite');\"",
+            "@php artisan migrate --graceful --ansi"
+        ],
+        "pre-package-uninstall": [
+            "Illuminate\\Foundation\\ComposerScripts::prePackageUninstall"
+        ],
+        "review-pint": [
+            "vendor/bin/pint app/ config/ database/ lang/ routes/ tests/ --test --parallel -v --config pint.json --cache-file=./pint-cache.json"
+        ],
+        "pint": [
+            "vendor/bin/pint app/ config/ database/ lang/ routes/ tests/ --config pint.json --dirty"
+        ],
+        "test:landlord": "@php -d memory_limit=-1 artisan test --stop-on-defect --testsuite=Landlord",
+        "test:tenant": "@php   -d memory_limit=-1 artisan test --stop-on-defect --testsuite=Tenant",
+        "test:unit": "@php     -d memory_limit=-1 artisan test --stop-on-defect --testsuite=Unit",
+        "test:all": "@php      -d memory_limit=-1 artisan test --stop-on-defect",
+        "test:parallel": [
+            "Composer\\Config::disableProcessTimeout",
+            "@php -d memory_limit=-1 artisan test --parallel --stop-on-defect --no-coverage"
+        ],
+        "test:frontend": "npm test",
+        "phpunit:landlord": "vendor/bin/phpunit -d memory_limit=-1 --stop-on-defect --testdox --testsuite=Landlord",
+        "phpunit:tenant": "vendor/bin/phpunit   -d memory_limit=-1 --stop-on-defect --testdox --testsuite=Tenant",
+        "phpunit:unit": "vendor/bin/phpunit     -d memory_limit=-1 --stop-on-defect --testdox --testsuite=Unit",
+        "phpunit": "vendor/bin/phpunit          -d memory_limit=-1 --stop-on-defect --testdox",
+        "analyse": "vendor/bin/phpstan analyse -c phpstan.neon --memory-limit=1G -vv",
+        "review-audit": [
+            "composer audit --no-dev --locked"
+        ],
+        "review": [
+            "composer review-pint",
+            "composer review-audit",
+            "composer test:frontend",
+            "composer test:parallel"
+        ],
+        "migrate": [
+            "@php artisan migrate                                             --path=database/migrations/landlord --database=landlord --force --no-interaction --ansi",
+            "@php artisan tenants:artisan 'migrate --database=tenant --force' --no-interaction --ansi"
+        ],
+        "seed": [
+            "@php artisan db:seed --class=\"Database\\Seeders\\Landlord\\LandlordPermissionsTableSeeder\" --force --no-interaction --ansi",
+            "@php artisan tenants:artisan 'app:sync-permissions-command'      --no-interaction --ansi"
+        ],
+        "deploy": [
+            "composer install                                                 --optimize-autoloader --no-interaction --no-progress",
+            "@php artisan optimize:clear                                      --no-interaction --ansi",
+            "@php artisan optimize                                            --no-interaction --ansi",
+            "@php scripts/deploy-octane.php binary",
+            "@php artisan tenants:artisan queue:restart                       --no-interaction --ansi",
+            "composer migrate",
+            "composer seed",
+            "@php artisan horizon:terminate                                    --no-interaction --ansi",
+            "@php scripts/deploy-octane.php reload",
+            "@php artisan kafka:publish-consumables",
+            "@php artisan kafka:restart-consumers                             --no-interaction --ansi",
+            "@php artisan postboy:sync --sha=$(git rev-parse HEAD 2>/dev/null) || echo 'Postboy sync failed; the deploy carries on'"
+        ]
+    },
+    "extra": {
+        "laravel": {
+            "dont-discover": []
+        }
+    },
+    "config": {
+        "optimize-autoloader": true,
+        "preferred-install": "auto",
+        "sort-packages": true,
+        "process-timeout": 2000,
+        "allow-plugins": {
+            "composer/package-versions-deprecated": true,
+            "pestphp/pest-plugin": true,
+            "php-http/discovery": true
+        },
+        "audit": {
+            "block-insecure": false,
+            "abandoned": "report",
+            "ignore": {
+                "CVE-2026-48019": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x",
+                "PKSA-b41t-wbzk-9q51": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x. App does not use TokenGuard",
+                "PKSA-d5tc-s1qs-h781": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x. Debug page is off in production",
+                "PKSA-m5cs-t1y6-qpcs": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x",
+                "PKSA-3r5d-mb8f-1qw9": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x",
+                "PKSA-yxbx-3c9s-cjt9": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x. Concurrency component does not exist in Laravel 10",
+                "PKSA-273f-gxck-7gpy": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x",
+                "PKSA-nbbk-znnv-3y2b": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x",
+                "PKSA-xggw-63vc-6cjz": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x. Email validation DoS with oversized Unicode domains; applies to our email rules until the upgrade",
+                "PKSA-gzfy-jkc7-87gz": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x. PostgreSQL grammar only; the app runs on MySQL",
+                "PKSA-2jm5-zg8t-gmsk": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x. Forge/Vapor proxy auto-detection; the app is not hosted on Forge or Vapor",
+                "PKSA-zz6c-99qn-3hnd": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x. Only affects Markdown::withSecuredEncoding(), which the app does not use",
+                "PKSA-qvhs-ry2j-51w5": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x. Only affects models with a $guarded list; every model uses $fillable",
+                "PKSA-ckqv-7yzv-gvdp": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x. Sanctum routes resolve the user in auth:sanctum middleware first, and no relation definition calls the sanctum guard",
+                "PKSA-ttj4-387d-f4dg": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x. The only signed route is email verification",
+                "PKSA-z7tc-rpn4-1cc2": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x. The only signed route is email verification",
+                "PKSA-3x2y-3rbt-8qtd": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x. Only affects <x-dynamic-component>, which the app does not use",
+                "PKSA-4wqj-2k6d-zyg3": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x. Laravel 10 has no local-disk signed storage route, and the app registers none",
+                "PKSA-4zx3-v5y3-4kd2": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x",
+                "PKSA-c3qv-pyjx-rn63": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x",
+                "PKSA-zqv1-wb2k-m778": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x. Illuminate\\JsonSchema does not exist in Laravel 10",
+                "PKSA-6gnv-zb3x-x4nv": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x",
+                "PKSA-nrwf-drgv-dtyn": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x",
+                "PKSA-7fhc-d1t3-wccc": "Laravel 10 is end-of-life; fix only ships in 12.x/13.x",
+                "PKSA-f7y1-63y2-26n7": "Carbon 2.x has no fix; it ships in 3.15.2, which Laravel 10 cannot install. Every isoFormat()/translatedFormat() call uses a fixed format string from our code",
+                "PKSA-4m8w-st5d-6d84": "Carbon 2.x has no fix; it ships in 3.15.2, which Laravel 10 cannot install. The app never calls CarbonInterval::fromString()",
+                "laravel/framework": "Laravel 10 is end-of-life and gets no security releases; every advisory is fixed only in 12.x/13.x. Remove this line when the app moves to Laravel 12, and audit the individual IDs again",
+                "PKSA-4hy6-m98j-dz9f": "Fixed in 13.27.0 (GHSA-5wcm-3v2w-8362); Packagist's range '>=12.45.0|<13.27.0' wrongly matches every 13.x. Remove once Packagist corrects it.",
+                "PKSA-8qx3-n5y5-vvnd": "Fixed in 12.1.1 (GHSA-78fx-h6xr-vch4); Packagist's range '<11.44.1|>=12|<12.1.1' wrongly matches every 13.x. Remove once Packagist corrects it."
+            },
+            "abandoned": "report"
+        }
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true,
+    "repositories": [
+        {
+            "type": "path",
+            "url": "packages/isupply/laravel-fcm/",
+            "options": {
+                "symlink": true
+            }
+        }
+    ]
+}

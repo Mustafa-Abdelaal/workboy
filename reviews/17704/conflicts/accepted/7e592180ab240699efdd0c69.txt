@@ -1,0 +1,347 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\Tenant\CrudServices;
+
+use App\DataTransferObjects\Tenants\Customer\CreateCustomerDTO;
+use App\DataTransferObjects\Tenants\Wallet\WalletDTO;
+use App\DataTransferObjects\Tenants\WalletInvoice\WalletInvoiceDTO;
+use App\Enum\ShiftCalculationAttributes;
+use App\Enum\WalletInvoicesExternalTypesEnum;
+use App\Models\Tenant\Customer;
+use App\Models\Tenant\Filters\Customer\CustomersFilter;
+use App\Models\Tenant\Invoice;
+use App\Models\Tenant\InvoiceReturn;
+use App\Models\Tenant\Wallet;
+use App\Services\Tenant\BaseTenantService;
+use App\Services\Tenant\BusinessServices\ShiftCalculations\ShiftCalculationClasses\TotalPostPaidAmountHandler;
+use App\Services\Tenant\BusinessServices\ShiftCalculations\ShiftCalculationsService;
+use App\Traits\UsesScoutSearch;
+use Illuminate\Contracts\Pagination\CursorPaginator;
+use Illuminate\Contracts\Pagination\LengthAwarePaginator;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\MorphOne;
+use Illuminate\Database\Eloquent\Relations\Relation;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+
+class CustomersService extends BaseTenantService
+{
+    use UsesScoutSearch;
+
+    public function __construct(
+        protected Customer $customer,
+        protected readonly WalletInvoicesService $walletInvoicesService,
+        protected readonly InvoiceService $invoiceService,
+        private ShiftCalculationsService $shiftCalculationsService,
+    ) {}
+
+    public function getModel(): Customer|Model
+    {
+        return $this->customer;
+    }
+
+    public function getQuery(?array $filters = []): ?Builder
+    {
+        return parent::getQuery($filters)
+            ->when(! empty($filters), fn (Builder $builder) => $builder->filter(new CustomersFilter($filters)));
+    }
+
+    public function datatable(array $filters = []): ?Builder
+    {
+        return $this
+            ->getQuery(filters: $filters)
+            ->with(['wallet', 'pharmacy:id,name']);
+    }
+
+    public function exportQuery(?array $filters = []): Builder
+    {
+        $should_separate_wallets = Arr::get($filters, 'should_separate_wallets', true);
+        $should_separate_customers = Arr::get($filters, 'should_separate_customers', false);
+        $pharmacy_id = Arr::get($filters, 'pharmacy_id');
+
+        $filters = Arr::except($filters, ['should_separate_wallets', 'should_separate_customers', 'pharmacy_id']);
+
+        return $this
+            ->getQuery(filters: $filters)
+            ->select(['id', 'name', 'phone_number', 'pharmacy_id'])
+            ->with(
+                [
+                    'wallet' => function (Relation $wallet) use ($should_separate_wallets, $pharmacy_id) {
+                        /** @var MorphOne<Wallet, Customer> $wallet */
+                        return $wallet->when($should_separate_wallets, fn (Builder $builder) => $builder
+                            ->select(['walletable_id', 'walletable_type', 'balance', 'pharmacy_id'])
+                            ->where('pharmacy_id', $pharmacy_id));
+                    },
+                    'pharmacy:id,name',
+                ]
+            )
+            ->when($should_separate_customers, fn (Builder $builder) => $builder->where('pharmacy_id', $pharmacy_id));
+    }
+
+    public function cursorPaginate(array $filters = [], array $withRelation = []): CursorPaginator
+    {
+        return $this
+            ->getQuery(filters: $filters)
+            ->with($withRelation)
+            ->cursorPaginate();
+    }
+
+    /**
+     * @throws ValidationException
+     */
+    public function create(CreateCustomerDTO $dto): Customer
+    {
+        return DB::connection('tenant')->transaction(function () use ($dto): Customer {
+            if (is_null($dto->code)) {
+                $max_code = $this->getMaxCode(pharmacy_id: $dto->pharmacy_id);
+                $dto->code = (string) $max_code;
+            }
+            $this->validateBeforeCreate($dto);
+
+            if (! is_null($dto->id)) {
+                // accept ulid from desktop instead of web ulid
+                $data = $dto->toArrayExcept(['id']);
+                $customer = new Customer($data);
+                $customer->id = $dto->id; // force assign
+                $customer->save();
+            } else {
+                $customer = $this->getQuery()->create($dto->toArrayExcept(['id']));
+            }
+
+            //  event(new CustomerCreated(customer: $customer));
+
+            /** @var Customer $customer */
+            return $customer;
+        });
+    }
+
+    /**
+     * @throws ValidationException
+     */
+    public function update(Customer|string $customer, CreateCustomerDTO $dto): Customer
+    {
+        if (Str::isUlid($customer)) {
+            $customer = parent::findById($customer);
+        }
+
+        $this->validateBeforeUpdate($customer, $dto);
+        $customerData = $dto->toFilteredArrayExcept(['id']);
+
+        $customer->update($customerData);
+        $customer->load('wallet');
+
+        return $customer;
+    }
+
+    public function upsert(array $data, array $uniqueBy, array $updateColumns, bool $withoutGlobalScopes = false): void
+    {
+        $this->getQuery()->upsert($data, $uniqueBy, $updateColumns);
+    }
+
+    /**
+     * @throws ValidationException
+     */
+    private function validateBeforeCreate(CreateCustomerDTO $dto): void
+    {
+        $dto->validate();
+        Validator::validate($dto->toArray(), [
+            'code' => [
+                Rule::unique('tenant.customers')->where(function ($query) use ($dto) {
+                    return $query->where('pharmacy_id', $dto->pharmacy_id ?? auth()->user()->pharmacy_id);
+                }),
+            ],
+        ], [
+            'code.unique' => __('app.customers.code_already_exists'),
+        ]);
+    }
+
+    /**
+     * @throws ValidationException
+     */
+    private function validateBeforeUpdate(Customer $customer, CreateCustomerDTO $dto): void
+    {
+        $dto->validate();
+        Validator::validate($dto->toArray(), [
+            'code' => [
+                Rule::unique('tenant.customers')->where(function ($query) use ($dto) {
+                    return $query->where('pharmacy_id', $dto->pharmacy_id ?? auth()->user()->pharmacy_id);
+                })->ignore($customer->id),
+            ],
+        ], [
+            'code.unique' => __('app.customers.code_already_exists'),
+        ]);
+    }
+
+    public function search(array $filters, array $withRelation = [], ?int $page = null): LengthAwarePaginator
+    {
+        $keyword = $filters['keyword'] ?? null;
+        unset($filters['keyword']);
+
+        if (! is_null($keyword)) {
+            $filters['id_in'] = $this->searchAndGetColumn(search: $keyword, filters: $filters);
+        }
+
+        return $this
+            ->getQuery($filters)
+            ->with($withRelation)
+            ->paginate(page: $page);
+    }
+
+    public function getCustomerForPOS(int|string $customer_id): Model|Collection|array
+    {
+        return $this->findById(
+            id: $customer_id,
+            withRelation: [
+                'default_address.location:id,title',
+                'default_address.location_delivery_fees',
+                'wallet:id,walletable_id,walletable_type,balance',
+            ]);
+    }
+
+    public function getAllCustomersQuery($columns = ['*'], $with = []): Builder
+    {
+        return $this->getQuery()->with($with)->select($columns);
+    }
+
+    public function getCustomersByIds(array $ids, array $columns = ['*']): Collection
+    {
+        return $this->getQuery()->whereIn('id', $ids)->get($columns)->keyBy('id');
+    }
+
+    public function getMaxCode(?string $pharmacy_id = null)
+    {
+        if ($this->getModel()->scopeOn()) {
+            $filters = ['pharmacy_id' => $pharmacy_id ?? auth()->user()->pharmacy_id];
+        } else {
+            $filters = [];
+        }
+
+        return $this->getQuery($filters)
+            ->when(DB::connection('tenant')->transactionLevel() > 0, fn (Builder $query) => $query->lockForUpdate())
+            ->max('code') + 1;
+    }
+
+    /**
+     * @throws ValidationException
+     */
+    public function delete(Customer|int|string $customer): ?bool
+    {
+        if (is_int($customer) || is_string($customer)) {
+            $customer = parent::findById($customer);
+        }
+        $this->validateBeforeDelete($customer);
+
+        return $customer->delete();
+    }
+
+    /**
+     * @throws ValidationException
+     */
+    public function validateBeforeDelete(Customer $customer): void
+    {
+        $hasInvoices = $this->invoiceService->getQuery(['customer_id' => $customer->id])->exists();
+        if ($hasInvoices) {
+            throw ValidationException::withMessages([
+                'customer_id' => __('app.pos.exceptions.cannot_delete_customer_with_invoices'),
+            ]);
+        }
+    }
+
+    /**
+     * @throws \Exception
+     */
+    public function createWalletInvoiceForCustomerPostpaidInvoice(Invoice $invoice): void
+    {
+        $wallet = $invoice->customer->wallet;
+        if (is_null($wallet)) {
+            $wallet = app(WalletService::class)->create(new WalletDTO(
+                walletable_id: $invoice->customer->id,
+                walletable_type: $invoice->customer->getMorphClass(),
+                // the wallet invoice will trigger wallet update with real balance
+                balance: 0,
+                pharmacy_id: $invoice->pharmacy_id,
+            ));
+        }
+        $grand_total = $invoice->grand_total * -1; // to get negative value for withdrawal always negative as it make order postpaid
+        $walletInvoiceDTO = new WalletInvoiceDTO(
+            invoiceable_id: $invoice->id,
+            invoiceable_type: $invoice->getMorphClass(),
+            wallet_id: $wallet->id,
+            amount: $grand_total,
+            current_balance: $wallet?->balance + $grand_total,
+            commission_on_order: 0,
+            external_type: WalletInvoicesExternalTypesEnum::CUSTOMER->value,
+            pharmacy_id: $invoice->pharmacy_id,
+        );
+
+        // check if wallet invoice is already created due to some old logic
+        if ($this->walletInvoicesService->isWalletInvoiceDuplicated(walletInvoiceDTO: $walletInvoiceDTO)) {
+            return;
+        }
+
+        $this->walletInvoicesService->create(walletDTO: $walletInvoiceDTO);
+
+        $attribute = ShiftCalculationAttributes::TOTAL_POST_PAID_AMOUNT;
+        /** @var TotalPostPaidAmountHandler $handler */
+        $handler = $this->shiftCalculationsService->resolveHandler($attribute);
+        $handler->handlePostPaidInvoice(invoice: $invoice);
+    }
+
+    /**
+     * ST-11: reverse a canceled InvoiceReturn's postpaid customer wallet effect.
+     *
+     * Unlike insurance/order-source, the return-time WalletInvoice
+     * (CreateInvoiceReturnWalletInvoice::handlePostPaidReturnAffectInWallet()) is keyed by the
+     * parent Invoice, not the InvoiceReturn itself — every return on the same postpaid invoice
+     * shares that invoiceable_id, so there's no single original row to look up and negate.
+     * Instead, this recomputes the exact negation of that method's own formula
+     * (-abs($invoiceReturn->amount + $deliveryFee)) directly from the return.
+     *
+     * @throws \Exception
+     */
+    public function createReversalWalletInvoiceForCanceledReturn(InvoiceReturn $invoiceReturn): void
+    {
+        $invoice = $invoiceReturn->invoice;
+        $wallet = $invoice->customer->wallet;
+
+        // Nothing was ever credited back for this return against the customer wallet (e.g. the
+        // wallet didn't exist yet) — nothing to reverse.
+        if (is_null($wallet)) {
+            return;
+        }
+
+        $deliveryFee = $invoiceReturn->lastInvoice ? ($invoice->delivery_fees ?? 0) : 0;
+        $amount = -abs($invoiceReturn->amount + $deliveryFee);
+
+        $walletInvoiceDTO = new WalletInvoiceDTO(
+            invoiceable_id: $invoice->id,
+            invoiceable_type: $invoice->getMorphClass(),
+            wallet_id: $wallet->id,
+            amount: $amount,
+            current_balance: $wallet->balance + $amount,
+            external_type: WalletInvoicesExternalTypesEnum::CUSTOMER->value,
+            notes: __('app.invoices.returns.wallet_invoice_return_cancellation_note'),
+            pharmacy_id: $invoice->pharmacy_id,
+            is_return_cancellation_reversal: true,
+        );
+
+        $this->walletInvoicesService->create(walletDTO: $walletInvoiceDTO);
+
+        $attribute = ShiftCalculationAttributes::TOTAL_POST_PAID_AMOUNT;
+        /** @var TotalPostPaidAmountHandler $handler */
+        $handler = $this->shiftCalculationsService->resolveHandler($attribute);
+        if ($invoice->is_home_delivery && ! $invoice->is_insurance) {
+            $handler->handleHomeDeliveryPostPaidInvoiceReturnCanceled(invoiceReturn: $invoiceReturn);
+        } else {
+            $handler->handlePostPaidInvoiceReturnCanceled(invoiceReturn: $invoiceReturn);
+        }
+    }
+}

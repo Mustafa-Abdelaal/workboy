@@ -15,10 +15,10 @@ Rule files (read them): docs/rules/general.md, docs/rules/php-layers.md, docs/ru
 
 The diff:
 
-### app/Http/Resources/Landlord/Api/V1/PharmacyResource.php (+24 -0)
+### app/Http/Resources/Landlord/Api/V1/PharmacyResource.php (+25 -0)
 ```diff
 diff --git a/app/Http/Resources/Landlord/Api/V1/PharmacyResource.php b/app/Http/Resources/Landlord/Api/V1/PharmacyResource.php
-index b090a1d57..04959bceb 100644
+index b090a1d57..f35ececd8 100644
 --- a/app/Http/Resources/Landlord/Api/V1/PharmacyResource.php
 +++ b/app/Http/Resources/Landlord/Api/V1/PharmacyResource.php
 @@ -4,8 +4,10 @@
@@ -32,7 +32,7 @@ index b090a1d57..04959bceb 100644
  use Illuminate\Http\Request;
  use Illuminate\Http\Resources\Json\JsonResource;
  
-@@ -34,6 +36,28 @@ public function toArray(Request $request): array
+@@ -34,6 +36,29 @@ public function toArray(Request $request): array
              'delivery_fee' => $this->whenLoaded('deliveryFee', fn (PharmacyLocationFee $fee) => PharmacyLocationFeeResource::make($fee), null),
              'logo' => MediaResource::make($logo),
              'banner' => MediaResource::make($banner),
@@ -42,7 +42,7 @@ index b090a1d57..04959bceb 100644
 +    }
 +
 +    /**
-+     * @return array{available_items_count: int, requested_items_count: int, missing_items: list<array{product_id: string, name: string}>}
++     * @return array{available_items_count: int, requested_items_count: int, missing_items: list<array{id: string, product_id: string|null, name: string}>}
 +     */
 +    private function stock(): array
 +    {
@@ -55,7 +55,8 @@ index b090a1d57..04959bceb 100644
 +            'available_items_count' => $availableItems->count(),
 +            'requested_items_count' => $availableItems->count() + $missingItems->count(),
 +            'missing_items' => $missingItems->map(fn (OrderRequestItem $item): array => [
-+                'product_id' => (string) $item->product_masterfile_id,
++                'id' => $item->id,
++                'product_id' => $item->product?->id,
 +                'name' => (string) ($item->product?->name ?? $item->product_masterfile_id),
 +            ])->all(),
          ];
@@ -600,7 +601,7 @@ index 573c488bf..2e45da3e5 100644
 ```diff
 diff --git a/docs/feature/customer-pharmacy-stock-validation.md b/docs/feature/customer-pharmacy-stock-validation.md
 new file mode 100644
-index 000000000..734dff0e3
+index 000000000..9dc48dbfa
 --- /dev/null
 +++ b/docs/feature/customer-pharmacy-stock-validation.md
 @@ -0,0 +1,87 @@
@@ -653,7 +654,7 @@ index 000000000..734dff0e3
 +  "stock": {
 +    "available_items_count": 2,
 +    "requested_items_count": 3,
-+    "missing_items": [{ "product_id": "<product masterfile id>", "name": "Panadol 500" }]
++    "missing_items": [{ "id": "<order request item id>", "product_id": "<product id>", "name": "Panadol 500" }]
 +  }
 +  ```
 +
@@ -727,11 +728,11 @@ index 730d39ddb..6f231f31c 100644
          'pharmacy_unavailable' => 'The selected pharmacy is not available. Choose another pharmacy.',
 ```
 
-### tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php (+377 -28)
+### tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php (+381 -28)
 ```diff
-(diff of 523 lines cut: 14 changed places; the first 100 lines, then the hunk headers)
+(diff of 541 lines cut: 16 changed places; the first 100 lines, then the hunk headers)
 diff --git a/tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php b/tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php
-index 5adadf6e0..3f23f78b8 100644
+index 5adadf6e0..f8bc3fd11 100644
 --- a/tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php
 +++ b/tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php
 @@ -56,6 +56,7 @@
@@ -840,11 +841,13 @@ index 5adadf6e0..3f23f78b8 100644
 @@ -849,6 +1169,10 @@ public static function ineligibleOrderRequestStates(): array
 @@ -859,7 +1183,17 @@ public function test_catalog_is_fetched_before_the_order_request_lock_for_item_m
 @@ -881,6 +1215,14 @@ public function test_catalog_is_fetched_before_the_order_request_lock_for_item_m
-@@ -3416,10 +3758,13 @@ private function createOtherCustomer(): Customer
-@@ -3438,7 +3783,11 @@ private function createPharmacy(bool $isActive = true, int $deliveryFee = 0): Ph
-@@ -3459,7 +3808,7 @@ private function createPharmacy(bool $isActive = true, int $deliveryFee = 0): Ph
-@@ -3472,25 +3821,12 @@ private function createPharmacy(bool $isActive = true, int $deliveryFee = 0): Ph
-@@ -3525,6 +3861,19 @@ private function setPharmacyInsuranceMode(InsuranceCalculationModes $mode): void
+@@ -1284,6 +1626,7 @@ public function test_unavailable_pharmacy_item_is_excluded_and_blocks_submission
+@@ -1295,6 +1638,9 @@ public function test_unavailable_pharmacy_item_is_excluded_and_blocks_submission
+@@ -3416,10 +3762,13 @@ private function createOtherCustomer(): Customer
+@@ -3438,7 +3787,11 @@ private function createPharmacy(bool $isActive = true, int $deliveryFee = 0): Ph
+@@ -3459,7 +3812,7 @@ private function createPharmacy(bool $isActive = true, int $deliveryFee = 0): Ph
+@@ -3472,25 +3825,12 @@ private function createPharmacy(bool $isActive = true, int $deliveryFee = 0): Ph
+@@ -3525,6 +3865,19 @@ private function setPharmacyInsuranceMode(InsuranceCalculationModes $mode): void
 ```
 
 ### tests/Landlord/Http/Api/V1/CustomerPharmacyListTest.php (+54 -0)
@@ -921,15 +924,15 @@ index f1a40eb1f..cd0c506d4 100644
  }
 ```
 
-### tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php (+359 -0)
+### tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php (+369 -0)
 ```diff
-(diff of 365 lines cut: 1 changed places; the first 100 lines, then the hunk headers)
+(diff of 375 lines cut: 1 changed places; the first 100 lines, then the hunk headers)
 diff --git a/tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php b/tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php
 new file mode 100644
-index 000000000..5b0c66f1a
+index 000000000..1d0be84d4
 --- /dev/null
 +++ b/tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,369 @@
 +<?php
 +
 +declare(strict_types=1);
@@ -1025,7 +1028,7 @@ index 000000000..5b0c66f1a
 +     */
 +    public function test_customer_list_shows_each_pharmacys_stock_and_drops_pharmacies_that_fill_no_line(): void
 ...
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,369 @@
 ```
 
 ### tests/Landlord/Traits/CreatesOrderRequests.php (+49 -0)

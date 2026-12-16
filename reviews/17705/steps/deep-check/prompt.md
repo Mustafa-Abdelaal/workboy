@@ -4,7 +4,7 @@ migrations, every spot a reviewer flagged, and every Critical or Major finding, 
 reject.
 
 You may read anything in the worktree (the current directory) and run read-only git commands. You may not change any
-file. The change is `git diff 7663c9618fd3110dcadb9e2689c110d528292087...a3ce4bcaa148cb882d5026882a301c7bd402e09b`.
+file. The change is `git diff 7663c9618fd3110dcadb9e2689c110d528292087...b2d51d3b65ed7e7e75670256fdb1500448cc0891`.
 
 ## How to write (every sentence you write is read by the owner)
 
@@ -79,71 +79,285 @@ Acceptance Criteria
 
 - Ensure stock availability is consistent between the pharmacy listing, cart, and order placement.
 
+The owner's spec and what to look at:
+So update the changes doc and check the current comments on the PR as author should have fixed them, check them to see what's fixed and what's still open then review the new changes to make sure they don't cause any new issues, and ofc check if something from the original review is still open
+
 ## The change map
 
 # What changed: Consumer App [17705] |  Customer pharmacy stock validation (STG)
 
-> **Read this first.** The map of PR 17173 (pivot/stg/17705-customer-pharmacy-stock-validation into staging): 15 files, 1334 lines added and 102 removed, up to commit `a3ce4bcaa1`.
+> **Read this first.** The map of PR 17173 (pivot/stg/17705-customer-pharmacy-stock-validation into staging): 15 files, 1349 lines added and 102 removed, up to commit `b2d51d3b65`.
 > Drafted by claude-haiku-5-5 from the diff. Entries marked *corrected* were fixed by a reviewer or the deep check after reading the code.
 
 ## What this PR does
 
-The customer app now checks pharmacy stock in two places. The pharmacy list keeps only the pharmacies that can fill at least one line of the customer's open order request, and shows how many lines each one fills and which lines are missing. Adding a new line, or raising a line's quantity, is refused when the selected pharmacy (or, with none selected, every pharmacy serving the area) can't hold that quantity. The fill rule now lives in one new service, which checkout also uses.
+Adding an order request item, or raising its quantity, is now refused when no pharmacy that can fill it at that quantity is available (the selected pharmacy, or any serving pharmacy if none is selected). The customer's pharmacy list keeps only pharmacies that fill at least one line of the open request, and each shows how many lines it fills and which it misses. This map is built from the diff alone; I did not read the PR comment threads or the original review.
+
+## Top things to look at
+
+- `PharmacyStockAvailabilityService.php`: fillableItemsByPharmacy() swallows errors, so an unreachable tenant looks like no stock.
+- `ListServingPharmaciesForCustomerService.php`: requestProducts() reads Item rows without the soft-delete filter.
+- `CalculateOrderRequestCheckoutService.php`: Checkout now also treats soft-deleted products as unfillable, which the doc says is not a change.
+- `CreateOrderRequestItemService.php`: With no default address and no open request, the location is empty and every add is refused.
+- `StocksPharmacyItems.php`: Stock fixtures are written to the shared test tenant and rely on rollback.
 
 ## Files, by layer
 
 ### Resources
 
-- `app/Http/Resources/Landlord/Api/V1/PharmacyResource.php` (changed): Adds a `stock` key, built by the new private method `stock()`. It holds `available_items_count`, `requested_items_count` and `missing_items` (each with `product_id` and `name`). The key only appears when the list has loaded the `availableItems` relation, so other callers of this resource don't get it. Why: The customer's pharmacy list needs to show, per pharmacy, which order lines it can fill, without showing stock quantities. **Unusual:** A missing product name falls back to the product's masterfile id, so the customer could see an id. On the general pharmacy list the `stock` key is left out entirely, not sent as null.
+#### `PharmacyResource.php` · changed · +25 / -0 lines
+`app/Http/Resources/Landlord/Api/V1/`
+
+Turns a landlord pharmacy into the JSON the app reads. It adds a `stock` block only when the customer pharmacy list has loaded the pharmacy's available and missing lines, so the general pharmacy list gets no change.
+
+- `toArray()`: builds the pharmacy JSON and adds `stock` when the stock relations are loaded
+- `stock()`: counts the lines the pharmacy fills and lists the missing lines with their id, product id and name
+
+**Why:** So the customer can see, for each pharmacy, how many requested lines it can fill and which lines it cannot.
+
+**Watch out:**
+
+- When a product row is gone, a missing line's name falls back to the product's masterfile id, a long internal code, so the customer would see that code as the product name.
+- The `stock` block relies on the list service loading both `availableItems` and `missingItems`. A caller that loads only one gets an error, not a missing block.
 
 ### Services
 
-- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php` (changed): Removes its private `availableItems()` method and the `PharmacyItemService` dependency. `pharmacyPrices()` now reads stock through `PharmacyStockAvailabilityService`, and `handle()` and `loadAvailability()` call that service's `availableItems()`. Why: Checkout, the item writes and the pharmacy list must all apply the same fill rule, so the rule now has one owner. **Unusual:** The moved rule also refuses trashed products. Checkout already drops trashed products before this point, so its results shouldn't change. The feature doc calls this a no-behavior-change move, and that only holds because of that earlier filter.
-- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php` (changed): Adds the private `validateStock()` method, which runs after `validateProduct()` and before the order request lock. It refuses a new line, or a quantity above the saved one, when the fill check fails. The message names the product and says whether the selected pharmacy or any serving pharmacy was checked. Why: A line that no pharmacy can fill should be refused when it is added, not when the customer submits. **Unusual:** If there is no open request and no default address, the location id becomes an empty string. The refusal then says no pharmacy delivers to the area, instead of saying the address is missing. The diff also doesn't show whether the ownership check runs before this method.
-- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php` (new): New service, 162 lines, and the one owner of the fill rule. `pharmacyItems()` reads the stock rows (`PharmacyItem`, one per pharmacy and landlord item) for several tenant pharmacies in one query. `availableItems()` is the rule itself: the item is active, not on stop-selling, priced above 0, and its stock in large units covers the quantity. `fillableItemsByPharmacy()` visits one tenant, checks it supports the insurance company, reads the stock, and returns the fillable lines per pharmacy, or null if the tenant is missing, unsupported or unreachable. `handle()` walks the serving tenants one by one and stops at the first that can fill the line. Why: The list, the item writes and checkout must agree. A pharmacy shown as able to fill a line must also pass when the customer picks it. **Unusual:** `handle()` carries a TODO: a refusal visits every serving tenant in turn, so its wait grows with the number of tenants in the area. The stock is read before the save and nothing locks it, so stock can fall before submit (submit re-checks). `fillableItemsByPharmacy()` catches any error from a tenant visit and treats that tenant as unable to fill anything. Only a log line records it, so a broken tenant quietly disappears from the list.
-- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php` (changed): Adds the private `validateStock()` method, which runs before the database transaction. It only checks when the quantity goes up on an open request, for a product that exists and isn't trashed. It uses the request's selected pharmacy, or all serving pharmacies when none is selected. Why: Raising a quantity must not leave a line that no pharmacy can fill. Lowering a quantity is never refused, so a customer can't get stuck with an item. **Unusual:** The open-status check happens before the lock. If the request is submitted in between, the 404 under the lock is the only guard. Note that this method's status check is what makes non-open requests skip the stock check.
-- `app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php` (changed): The constructor drops `InsuranceCompanyService` and `TenantService` and adds `ProductService` and `PharmacyStockAvailabilityService`. `handle()` loads the open request's lines and their products first. On the first meeting with a tenant, it reads that tenant's serving pharmacies and their fill results in one visit. It keeps a pharmacy only when it fills at least one line, and attaches `availableItems` and `missingItems` to each pharmacy on the page. The private `tenantSupportsInsurance()` is replaced by the new private `requestProducts()`, which also loads deleted products so a missing line still has a name. Why: The customer should see only pharmacies that can help with the open request, and see which lines each one is missing. **Unusual:** The lines and products are loaded even when insurance support is inactive, which adds queries to every call. When the request has no lines, the list is unchanged, with no stock filter and no `stock` block. An unreachable tenant's pharmacies are dropped from the list without any error for the customer.
+#### `CalculateOrderRequestCheckoutService.php` · changed · +4 / -32 lines
+`app/Services/Landlord/BusinessServices/Customer/OrderRequest/`
 
-### Config
+Prices a customer's order request at checkout and blocks submission when a line can't be filled. The fill rule moved out to the new stock service, and this class now calls it. Its private `availableItems()` method was removed.
 
-- `lang/ar/app.php` (changed): Adds two Arabic refusal messages under the order request errors: `product_out_of_stock` (no serving pharmacy can fill this quantity) and `product_out_of_stock_at_selected_pharmacy` (the selected pharmacy can't fill it). Why: The customer app shows these to Arabic-speaking customers when a line is refused.
-- `lang/en/app.php` (changed): Adds the same two refusal messages in English, with the product name as a placeholder. Why: The customer app shows these to English-speaking customers when a line is refused.
+- `handle()`: prices the request and blocks submission when a line can't be filled by the selected pharmacy
+- `loadAvailability()`: re-reads which lines each pharmacy can fill for an open request
+- `pharmacyPrices()`: reads one pharmacy's stock through the new stock service
+- `availableItems() (removed)`: used to hold the fill rule before it moved to the new stock service
+
+**Why:** One fill rule for the list, the item writes and checkout, so a pharmacy shown as able to fill a line also passes checkout.
+
+**Watch out:**
+
+- The moved rule also treats a soft-deleted product as unfillable. The doc says checkout has no behavior change, which only holds if `availableCatalogItems()` already drops soft-deleted products before `availableItems()` runs. I did not confirm the call order.
+
+#### `CreateOrderRequestItemService.php` · changed · +25 / -0 lines
+`app/Services/Landlord/BusinessServices/Customer/OrderRequest/`
+
+Adds a line to the customer's open order request, or creates the request with that line. A new `validateStock()` step refuses the line when no pharmacy can fill it at that quantity. It runs before the order request lock is taken, so no tenant database is read while the lock is held.
+
+- `handle()`: adds the line after the product and coverage checks
+- `validateStock()`: refuses a new line, or a higher quantity than saved, that the selected pharmacy or any serving pharmacy can't fill
+
+**Why:** Stops a customer from saving a line that would only fail later at submit.
+
+**Watch out:**
+
+- When there is no open request yet and no default address, the location passed to the check is an empty string, so every add is refused with the 'any pharmacy' message. I did not confirm that an earlier step already requires an address.
+- Stock is read before the lock, so it can drop between this check and the save. Submit's own check is the final one, as the doc says.
+
+#### `PharmacyStockAvailabilityService.php` · new · 162 lines
+`app/Services/Landlord/BusinessServices/Customer/OrderRequest/`
+
+New service and the only place that decides whether a pharmacy can fill an order request line. It reads stock from each tenant and applies the fill rule. The list, the item writes and checkout all call it, so they cannot drift apart.
+
+- `pharmacyItems()`: reads the stock rows of several pharmacies of one tenant in one query, grouped by pharmacy
+- `availableItems()`: keeps the lines one pharmacy can fill: the item exists and is active, not stopped, priced above zero, and its stock in large units covers the quantity
+- `fillableItemsByPharmacy()`: visits one tenant, checks that it supports the insurance company, and returns each pharmacy's fillable lines; returns null if the tenant can't be used
+- `handle()`: answers yes or no for one product and quantity by walking the serving tenants one at a time and stopping at the first that can fill it
+
+**Why:** The list, the item writes and checkout must agree on what 'can fill' means, or a pharmacy shown to the customer would fail at submit.
+
+**Watch out:**
+
+- fillableItemsByPharmacy() catches every error, logs it and returns null. Its callers then treat the tenant as holding no stock, so a database outage looks exactly like an out-of-stock product to the customer.
+- A refusal visits every serving tenant: one database switch, one insurance check and one stock query each. The TODO in handle() marks the cap or cache still to be decided.
+- The `item` relation is read inside the tenant switch (`$products->pluck('item.id')`). If it is not loaded before the switch, it loads during the switch.
+
+#### `UpdateOrderRequestItemService.php` · changed · +24 / -0 lines
+`app/Services/Landlord/BusinessServices/Customer/OrderRequest/`
+
+Changes the quantity of a line in the open order request. A new `validateStock()` step refuses a raise that the pharmacy can't fill. Lowering or keeping a quantity is never refused, and a request that isn't open is left to the existing 404.
+
+- `handle()`: changes the line quantity under the lock, after the stock check
+- `validateStock()`: refuses a quantity above the saved one that the selected pharmacy, or any serving pharmacy, can't fill
+
+**Why:** Stops a customer from raising a line past what the pharmacy holds.
+
+**Watch out:**
+
+- The saved quantity used in the 'raise only' comparison is read before the lock, so it can be stale if the same line changes at the same moment.
+
+#### `ListServingPharmaciesForCustomerService.php` · changed · +46 / -40 lines
+`app/Services/Landlord/BusinessServices/Customer/Pharmacy/`
+
+Builds one page of the customer's pharmacy list. Serving pharmacies are scanned until the page is full. A pharmacy is kept only if its tenant supports the insurance company and, when the open request has lines, it can fill at least one. Each tenant is visited once per request, and stock for all its serving pharmacies is read in that visit. Its insurance and tenant constructor dependencies moved to the stock service.
+
+- `handle()`: returns one cursor page of pharmacies and attaches the available and missing lines to each one when the request has lines
+- `requestProducts()`: loads the request's products keyed by masterfile id, including deleted ones so a missing line keeps its name, with each product's Item row read without the soft-delete filter
+
+**Why:** So the list only offers pharmacies that can fill something in the customer's request.
+
+**Watch out:**
+
+- requestProducts() reads Item rows without the soft-delete filter. The item writes may read them with it. If so, a soft-deleted Item is fillable in the list but refused when added. I did not check the item-write relations.
+- A pharmacy whose tenant failed is dropped from the page through `?? []`. Its absence looks the same as having no stock.
 
 ### Tests
 
-- `tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php` (changed): Uses the new `StocksPharmacyItems` trait. `setUp()` now creates a background pharmacy that stocks every covered product, so existing item-write tests still pass. New tests cover the quantity limit (with 50 small units and 20 per large unit, 2.5 is accepted and 2.51 is refused), the order of checks (coverage before stock), and the English and Arabic refusal messages. Why: Item writes now depend on stock, so the tests have to set stock up. **Unusual:** The background pharmacy is created for every test in the class, so older tests now depend on it. The diff is cut short, so I only saw the first part of the new tests.
-- `tests/Landlord/Http/Api/V1/CustomerPharmacyListTest.php` (changed): Adds two tests. The first checks that a list with lines, where every serving tenant's database is unreachable, returns an empty last page with a 200 and logs the tenant id. The second checks that adding an item is refused as out of stock in the same setup, and logs the tenant id. Why: An unreachable tenant must not turn into a server error for the customer. **Unusual:** The unreachable case depends on a tenant database that doesn't exist.
-- `tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php` (new): New, 359 lines. It covers the pharmacy list and the `stock` block across the scenarios. The fixture is three pharmacies of one tenant serving Smouha, with different delivery fees, and a customer with an open request there. Why: It proves the list's filter, counts and ordering against real stock rows. **Unusual:** The fixture stores its stock in the shared test tenant database, so it depends on the rollback to clean up. I did not open `WithTenantDatabase` to confirm that rollback. The group tags such as `pharmacy-stock-l11` and `pharmacy-stock-w1` point at a scenario list that is not in this PR, so a reader can't look them up.
-- `tests/Landlord/Traits/CreatesOrderRequests.php` (changed): Adds three helpers. `createCatalogProduct()` makes an active global product with English and Arabic names and a set number of small units per large unit. `coverProductFor()` puts a product in a contracted category of the request's insurance company. `addOrderRequestLine()` writes a line to a request. Why: The stock tests need products that are covered and priced in the same way.
-- `tests/Landlord/Traits/SetsUpCustomerPharmacyPool.php` (changed): `setUpCustomerPharmacyPool()` takes an optional existing tenant. When one is given, the helper uses it instead of creating a new one. Why: Tenants must have unique database names, so the stock tests reuse the shared test tenant's database. **Unusual:** When an existing tenant is passed, the `name` and `type` attributes are not applied to it. The helper does not check that the tenant is the right type for a serving pool.
-- `tests/Landlord/Traits/StocksPharmacyItems.php` (new): New trait with four helpers. `stockPharmacyItem()` and `changePharmacyItemStock()` write stock rows. `linkTenantPharmacy()` creates a tenant pharmacy and points a landlord pharmacy at it. `countPharmacyItemQueries()` counts the queries that read `pharmacy_items`. Every write runs inside its tenant, and `runInTenant()` asserts it is inside the rollback transaction. Why: Stock tests need real tenant stock rows, and the query counter checks that the tenant is visited once. **Unusual:** `countPharmacyItemQueries()` adds a query listener that is never removed, so later queries in the same process are counted too (the method's own comment says so). When no tenant was current, `runInTenant()` calls `DB::setDefaultConnection('landlord')`, which is a global change.
+#### `CustomerOrderRequestTest.php` · changed · +381 / -28 lines
+`tests/Landlord/Http/Api/V1/`
+
+SetUp() now creates a background pharmacy that holds every covered product, so the existing item-write tests pass the new check. New tests cover the quantity limit (2.5 large units accepted, 2.51 refused), the order of coverage and stock checks, and the English and Arabic messages.
+
+- `setUp()`: creates the background pharmacy that the other tests rely on for stock
+- `test_add_item_accepts_a_quantity_up_to_the_stock_in_large_units_and_refuses_above_it()`: checks the boundary at 2.5 and 2.51 large units
+- `test_add_item_checks_coverage_before_stock_and_names_the_product_that_is_out_of_stock_in_both_languages()`: checks that an uncovered product is refused for coverage before stock is read
+
+**Why:** Shows that the stock rule is enforced on the real add and quantity paths.
+
+**Watch out:**
+
+- Many older tests now depend on a stock fixture in the shared tenant database. If that fixture is missing, or its rollback fails, those tests fail or leak state.
+
+#### `CustomerPharmacyListTest.php` · changed · +54 / -0 lines
+`tests/Landlord/Http/Api/V1/`
+
+Adds two tests. One checks that the list returns an empty last page and logs the tenant id when the tenant database can't be reached. The other checks that an add is refused as out of stock, with the same log.
+
+**Why:** Shows that an unreachable tenant does not turn into a 500 error.
+
+**Watch out:**
+
+- Log::spy() replaces the logger for the whole test, so the assertions can't see other log lines written in that test.
+
+#### `CustomerPharmacyStockTest.php` · new · 369 lines
+`tests/Landlord/Http/Api/V1/`
+
+New test file for the stock rule. It covers the stock block on each pharmacy, dropping pharmacies that fill no line, and the add and checkout paths agreeing on the same pharmacy.
+
+**Why:** The main proof that the list and the writes apply one rule.
+
+**Watch out:**
+
+- Stock rows are written into the shared test tenant and rely on the open transaction to roll them back. A committed write would leak stock into later tests, which CLAUDE.md treats as a stop-and-escalate case. The fixture helper asserts that a transaction is open, which guards this.
+
+#### `CreatesOrderRequests.php` · changed · +49 / -0 lines
+`tests/Landlord/Traits/`
+
+Adds three helpers: one creates a global product priced 50 with a set number of small units per large unit, one covers a product for the request's insurance company, and one adds a line to a request.
+
+- `createCatalogProduct()`: creates a priced product with English and Arabic names
+- `coverProductFor()`: puts the product in a contracted category that the request's insurance company covers
+- `addOrderRequestLine()`: adds a line to a request at a fixed unit price of 50
+
+**Why:** Shared setup so the stock tests read clearly.
+
+**Watch out:**
+
+- addOrderRequestLine() writes a fixed unit price of 50 rather than the product's own price, so any test asserting totals must use that number.
+
+#### `SetsUpCustomerPharmacyPool.php` · changed · +5 / -2 lines
+`tests/Landlord/Traits/`
+
+SetUpCustomerPharmacyPool() can now reuse an existing tenant row, so the pharmacy pool can sit on the shared test tenant. Without this, a second tenant row would need a second database name, and that name is unique.
+
+- `setUpCustomerPharmacyPool()`: builds the tenant, template tenant and pool pharmacies, reusing a given tenant when one is passed
+
+**Why:** The stock fixtures must live in the test tenant's rolled-back database.
+
+**Watch out:**
+
+- The pool's pharmacies now point at the shared test tenant database. A test that passes a tenant must not also create another tenant on the same database.
+
+#### `StocksPharmacyItems.php` · new · 114 lines
+`tests/Landlord/Traits/`
+
+New trait that writes pharmacy stock and links landlord pharmacies to tenant pharmacies for the tests. It also counts the queries that read the pharmacy_items table.
+
+- `stockPharmacyItem()`: creates an active, on-sale pharmacy item with a given stock in small units
+- `changePharmacyItemStock()`: changes the stock of an existing pharmacy item, as a sale or purchase would
+- `linkTenantPharmacy()`: creates the tenant's own pharmacy and points the landlord pharmacy at it
+- `countPharmacyItemQueries()`: runs a callback and counts the pharmacy_items queries it sends to the tenant connection
+- `runInTenant()`: runs a callback inside a tenant and checks a transaction is open first
+
+**Why:** Keeps the stock fixtures in one place, and lets tests check how many tenant visits happen.
+
+**Watch out:**
+
+- countPharmacyItemQueries() adds a database listener that can't be removed, so it keeps counting for the rest of that test.
+- runInTenant() resets the default connection to landlord when no tenant was current before.
 
 ### Other
 
-- `docs/feature/customer-pharmacy-stock-validation.md` (new): New feature doc for story 17705. It covers the fill rule, the pharmacy list, the item-write refusals, the walk cost, the out-of-scope items and the file map. Why: It is the design record that the code and tests follow. **Unusual:** Its status line says 'shipped' and is dated 2026-12-10, but this PR is still open into staging. It also says checkout has no behavior change, which holds only because of the earlier trashed-product filter.
+#### `customer-pharmacy-stock-validation.md` · new · 87 lines
+`docs/feature/`
+
+Design doc for story 17705. It sets out the fill rule, the list filter, the item-write refusals, what is out of scope, and the file list.
+
+**Why:** Records the decisions so the next reviewer can see why the rule is shaped this way.
+
+**Watch out:**
+
+- It says checkout has no behavior change. That stops being true if the soft-deleted product rule in availableItems() stays.
+- It accepts the walk cost for a handful of tenants. That is a decision for the owner, and it is not tested.
+
+#### `app.php` · changed · +2 / -0 lines
+`lang/ar/`
+
+Adds two Arabic messages: one for a line that no serving pharmacy can fill at that quantity, and one for a line that the selected pharmacy can't fill at that quantity.
+
+**Why:** So the refusal shows in Arabic as well as English.
+
+#### `app.php` · changed · +2 / -0 lines
+`lang/en/`
+
+Adds the same two English messages: one for no serving pharmacy, one for the selected pharmacy. Both name the product and say 'in this quantity'.
+
+**Why:** The English side of the refusal messages.
 
 ## Routes and screens affected
 
-| Route or screen | What changed | How risky | What QC should test |
-|---|---|---|---|
-| GET /api/v1/customer/pharmacies (Customer > Pharmacies list) | When the open order request has lines, the list keeps only pharmacies that fill at least one line. Each pharmacy gets a `stock` block with the number of lines it fills, the number requested, and the missing lines. With no lines, the list is the same as before. | medium: The list decides which pharmacy the customer can pick. A wrong filter hides a valid pharmacy or shows one that can't fill the request. Submit still checks stock, so a wrong result shows up as a failed submit. | 1) Open request with 3 lines, where one pharmacy fills 2 of them: the pharmacy appears with available_items_count 2, requested_items_count 3, and one missing item. 2) A pharmacy that fills none of the lines is not in the list. 3) A request with no lines returns the list with no `stock` key. 4) Stock 50 small units, 20 per large unit: the pharmacy fills 2.5 large units, so it is listed for a 2.5 line and dropped for a 2.51 line. 5) Make one tenant's database unreachable: the list returns 200 with no pharmacies from that tenant, and the error is logged. 6) Page through the list with the cursor: no duplicates and no gaps. 7) Arabic and English product names follow the request language. |
-| POST /api/v1/customer/order-requests/items (Customer > Add item to order request) | A new line, or a quantity above the saved one, is refused with a 422 on `quantity` when the selected pharmacy (or no serving pharmacy, if none is selected) can't fill it in that quantity. Coverage is still checked first. | medium: A wrong refusal stops a valid line from being added. A missed refusal lets an unfillable line into the request, where submit then fails. | 1) Add 2.5 large units of a product held at 50 small units with 20 per large unit: accepted. Add 2.51: refused on `quantity` with the message in the request's language. 2) With a pharmacy selected, a line only that pharmacy would fill is refused when a different pharmacy is selected. 3) A product with no pharmacy item is refused as out of stock. 4) A product the insurance company doesn't cover is refused for coverage, not stock. 5) With no default address, the refusal text should be checked; it currently says no pharmacy delivers to the area. 6) Make a tenant unreachable: the add is refused as out of stock, not a 500, and the error is logged. |
-| PATCH /api/v1/customer/order-requests/items/{item} (Customer > Change item quantity) | A quantity increase on an open request is refused with the same stock messages. Lowering a quantity, or keeping it the same, is never refused. A request that isn't open still returns 404. | medium: Raising a quantity that can't be filled gets through if the check is wrong. Blocking a decrease would leave the customer stuck with an item. | 1) Raise a 2.5 line to 2.5 with stock of 2.5: accepted. Raise it to 2.51: refused. 2) Lower a line from 2.51 to 1: accepted, even if no pharmacy holds 2.51. 3) Raise a quantity on a submitted request: 404, with no stock check error. 4) Raise a quantity for a product that was deleted from the catalog: no stock refusal here, and the request is left as it was. |
-| Order request checkout totals and availability (called from OrderRequestController, CustomerAddressController and CustomerInsuranceCardController) | Checkout's fill rule now comes from `PharmacyStockAvailabilityService`. The rule is unchanged, apart from the trashed-product check, which checkout already applies earlier. | medium: Checkout decides which lines count toward the total and which block submit. A change in the rule would change prices or availability. | 1) Compare the totals and availability of a request before and after this change for a mix of available, out-of-stock and deleted products. They should match. 2) Submit with a line whose stock was reduced after it was added: submit is refused with `pharmacy_item_unavailable`. |
-| GET /api/v1/pharmacies (general pharmacy list, out of scope) | Nothing for users. `PharmacyResource` gets a `stock` key, but it only appears when the list has loaded the relation, which this list does not do. | low: Shared resource, so a change in the key logic could leak into this list. | Compare the JSON of this list before and after: there should be no `stock` key anywhere. |
+| Route or screen | Risk |
+|---|---|
+| GET /api/v1/customer/pharmacies (Customer app > Pharmacies list) | medium |
+| POST /api/v1/customer/order-requests/items (Customer app > Add item to cart) | medium |
+| PATCH /api/v1/customer/order-requests/items/{item} (Customer app > Change item quantity) | medium |
 
-## Unusual things worth a look
+### GET /api/v1/customer/pharmacies (Customer app > Pharmacies list)
 
-- The stock check on item writes visits every serving tenant one at a time, before the order request lock, and a refusal means all of them are visited. The wait grows with the number of tenants in the area. The TODO in `PharmacyStockAvailabilityService::handle()` is the known gap.
-- Stock is read before the save and nothing locks it, so stock can fall between the add and the submit. Submit re-checks stock, which is why this is accepted. The feature doc says so.
-- `fillableItemsByPharmacy()` catches every error from a tenant visit and treats that tenant as unable to fill. A broken tenant disappears from the list and the refusals with only a log line, so the customer sees no sign of it.
-- With no open request and no default address, the add-item refusal names the product as not available in any pharmacy that delivers to the area. The real cause is the missing address, which the message doesn't say.
-- The ownership check in `UpdateOrderRequestItemService` is not in the diff. The reviewer should confirm that ownership is checked before `validateStock()` runs, so a user who doesn't own the request never gets a stock answer.
-- The customer list now loads order request lines and products even when insurance support is inactive, so every call makes extra queries.
-- Tests store stock in the shared test tenant database and depend on the rollback to clean it up. Passing an existing tenant to `setUpCustomerPharmacyPool()` skips its name and type. I did not open `WithTenantDatabase` to confirm the rollback, and per the repo rules any test data that persists between tests is an escalation.
-- Two helpers change global test state: `countPharmacyItemQueries()` leaves a query listener running, and `runInTenant()` can call `DB::setDefaultConnection('landlord')`.
-- Group tags such as `pharmacy-stock-l11` and `pharmacy-stock-w1` point to a scenario list outside this PR, so the reader can't look them up.
-- The feature doc says the status is 'shipped' (dated 2026-12-10), but this PR is still open into staging.
+**What changed:** The list keeps only pharmacies that can fill at least one line of the open request, and each shows a stock block with its fillable count and missing lines. With no lines in the request, the list is unchanged. A pharmacy whose tenant can't be reached disappears, and a request that nothing can fill returns an empty page, not an error.
+
+**Risk: medium.** A wrong filter hides pharmacies that could fill the order, or shows ones that can't, and the customer only finds out at submit.
+
+**QC should test:**
+
+1. Setup: an open request with 2 Panadol 500. One serving pharmacy holds 50 small units, which is 2.5 large units at 20 per large unit. Action: GET the list. Expect that pharmacy with stock.available_items_count 1, requested_items_count 1 and missing_items empty.
+2. Setup: two serving pharmacies. One holds the product and the other has no pharmacy item for it. Action: GET the list. Expect only the one that holds it.
+3. Setup: a serving tenant's database can't be reached. Action: GET the list. Expect 200 with an empty data array, and the tenant id in the error log.
+4. Setup: an open request with no lines. Action: GET the list. Expect the same pharmacies as before, and no stock key on any pharmacy.
+
+### POST /api/v1/customer/order-requests/items (Customer app > Add item to cart)
+
+**What changed:** Adding a product is refused with a 422 on quantity when no pharmacy can fill it at that quantity. When a pharmacy is selected, only that pharmacy counts. Worked example: a pharmacy holds 50 small units of Panadol 500, and 20 small units make one large unit, so 2.5 large units are in stock. A quantity of 2.5 is saved at a unit price of 50, a subtotal of 125. A quantity of 2.51 is refused.
+
+**Risk: medium.** A line saved for a pharmacy that can't fill it fails later at submit, and a customer with no other pharmacy is stuck with it.
+
+**QC should test:**
+
+1. Setup: Panadol 500 with 50 small units at the only serving pharmacy. Action: POST quantity 2.51. Expect a 422 on quantity with the 'any pharmacy' message, and no line saved.
+2. Setup: same stock. Action: POST quantity 2.5. Expect a 201, line quantity 2.5, subtotal 125.
+3. Setup: an open request with a selected pharmacy that holds none of the product, while another serving pharmacy holds it. Action: POST the product. Expect a 422 with the 'selected pharmacy' message.
+4. Setup: the product's tenant database can't be reached. Action: POST the product. Expect a 422 out-of-stock message, not a 500, and the error in the log.
+
+### PATCH /api/v1/customer/order-requests/items/{item} (Customer app > Change item quantity)
+
+**What changed:** Raising a line's quantity is refused when the pharmacy can't fill the higher quantity. Lowering or keeping the quantity is never refused. A request that isn't open still returns 404.
+
+**Risk: medium.** A raise that passes the check but fails at submit wastes the customer's time, and a refused lowering would trap them with a line they can't reduce.
+
+**QC should test:**
+
+1. Setup: a line of 2 Panadol 500, with stock that covers 2.5 large units. Action: PATCH quantity 2.6. Expect a 422 on quantity.
+2. Setup: the same line. Action: PATCH quantity 1. Expect a 200 and the line at quantity 1.
+3. Setup: a submitted request with one line. Action: PATCH quantity 5. Expect a 404.
 
 The diff of 2 large file(s) was cut short for the draft: `tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php`, `tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php`.
 
@@ -156,10 +370,14 @@ The diff of 2 large file(s) was cut short for the draft: `tests/Landlord/Http/Ap
 
 ## Changed places in money, permission, sync and migration code (check every one, flagged or not)
 
-- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php:112-112` (money)
-- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php:222-222` (money)
-- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php:250-250` (money)
-- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php:260-261` (money)
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php:19-20` (high risk)
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php:29-30` (high risk)
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php:43-44` (high risk)
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php:51-51` (high risk)
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php:112-112` (high risk, money)
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php:222-222` (high risk, money)
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php:250-250` (high risk, money)
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php:260-261` (high risk, money)
 - `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php:183-205` (money)
 - `app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php:1-162` (high risk, money)
 - `app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php:122-143` (money)
@@ -174,12 +392,50 @@ The diff of 2 large file(s) was cut short for the draft: `tests/Landlord/Http/Ap
 
 ## Spots reviewers flagged
 
-- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php:53`: The add-item path loads the product's landlord Item with the soft-delete scope on ('item:id,itemable_id,itemable_type'). The pharmacy list (ListServingPharmaciesForCustomerService::requestProducts()) and UpdateOrderRequestItemService load it with soft-deleted Items included. If a product can stay active while its Item row is soft-deleted, the list shows a pharmacy as able to fill that product, but adding it is refused as out of stock. That breaks the story's 'consistent between the pharmacy listing, cart and order placement'. I couldn't tell whether that state happens in production.
-- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php:98`: fillableItemsByPharmacy() switches the current tenant and puts back the previous one in finally. Every caller I traced (both item writes and the list) calls it outside a transaction, with no tenant current. If a future caller uses it inside a tenant context or a landlord transaction, the catch-all Throwable would hide connection errors.
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php:119`: fillableItemsByPharmacy() catches every Throwable and returns null, so a tenant outage looks like out of stock to the customer. It is logged with the tenant id and covered by tests, and the doc accepts it. The owner should still confirm that is intended.
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php:141`: A refusal walks every serving tenant one at a time while the request waits. The TODO marks this and no cap or test exists. Latency grows with the number of tenants in the area.
+- `app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php:133`: The quantity the new value is compared against is read before the lock and can be stale under concurrent edits of the same line. It only affects whether the stock check is skipped, and submit re-checks.
 
 ## Findings to rule on (each has a `ref` number you use in `rulings`)
 
-None.
+ref 1:
+```json
+{
+  "title": "The pharmacy list counts a line as fillable when its Item is soft-deleted, but checkout and the item writes treat it as unfillable",
+  "severity": "Major",
+  "severity_reason": "The list and checkout apply different rules for the same line. The story asks for stock to be consistent between the list, the cart and order placement, and the customer only finds out at submit.",
+  "rule": null,
+  "where": {
+    "file": "app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php",
+    "line": 143,
+    "line_end": 158,
+    "class_method": "ListServingPharmaciesForCustomerService::requestProducts()",
+    "responsibility": "The class builds one page of the customer's pharmacy list. requestProducts() loads the open request's products, with their Item rows, so the stock rule can run on them.",
+    "entry": "GET /api/v1/customer/pharmacies (Customer app > Pharmacies list)"
+  },
+  "whats_wrong": "requestProducts() loads each product's `item` relation with `withoutGlobalScope(SoftDeletingScope::class)`. A soft-deleted Item row is therefore still found, and `PharmacyStockAvailabilityService::availableItems()` then matches it to the pharmacy's `pharmacy_items` row. `CalculateOrderRequestCheckoutService::handle()` and `loadAvailability()` load `item:id,itemable_id,itemable_type` with the default soft-delete scope. `CreateOrderRequestItemService` and `UpdateOrderRequestItemService` load it the same way for the product being checked. For a soft-deleted Item, `$product->item` is null in those paths, so the same shared rule marks the line unfillable. The list has two different outcomes for one line, depending on which caller loaded the product. The design doc says the list, the item writes and checkout 'must agree', and this breaks that.",
+  "why_it_matters": "A customer has Panadol 500 in the open request and Panadol's landlord Item was soft-deleted. The list shows a pharmacy with `available_items_count` 1 and nothing missing. The customer picks it, and checkout or submit then fails with `pharmacy_item_unavailable`. The product also looks available in the list while a new add of the same product is refused.",
+  "likelihood": "needs unusual but possible steps in the UI",
+  "path_traced": true,
+  "steps": [
+    "Soft-delete the landlord Item of a product, keeping the tenant's pharmacy_items row with stock.",
+    "As a customer, keep that product in the open order request.",
+    "GET /api/v1/customer/pharmacies. The pharmacy appears with the line counted as available.",
+    "PATCH the order request with that pharmacy_id, or submit it. Checkout answers `pharmacy_item_unavailable` for the line."
+  ],
+  "origin": "introduced",
+  "fix": {
+    "text": "Load the `item` relation in requestProducts() with the default soft-delete scope, like checkout does. Deleted products stay included through `withTrashed: true`, so missing lines keep their names.",
+    "code": "'item:id,itemable_id,itemable_type'",
+    "exact": false
+  },
+  "confidence": "traced and confirmed",
+  "written_by": {
+    "model": "sonnet",
+    "stage": "reviewer (pharmacy stock validation)"
+  }
+}
+```
 
 ## The finding format (a script checks every field; a finding missing one is sent back)
 
@@ -236,8 +492,19 @@ When you are done, reply with one JSON object and nothing else (a ```json block 
 {
   "rulings": [{"ref": 1, "ruling": "confirm | downgrade | reject", "severity": "the new severity when downgraded", "reason": "why"}],
   "findings": [ <new finding objects the reviewers missed, in the format above> ],
-  "corrections": [ <corrections to the change map, same shapes as the reviewers use: {"file", "what", "why", "unusual"}, {"route", ...} or {"summary"}> ],
+  "corrections": [ <corrections to the change map: {"file", "what", "why", "methods", "watch_out", "dropped"}, {"route", "what_changed", "risk", "risk_reason", "qc"} or {"summary"}> ],
   "cleared": ["file:lines · why it is safe, one line each"],
   "not_verified": ["what you could not settle and what would settle it"]
 }
 ```
+
+## How to write a correction to the change map
+
+- Write the corrected text as the final, correct description, for a reader who never saw the draft. Never write
+  about the draft or the earlier text: no "the draft says", "this concern is wrong", "remove the note", "drop QC
+  step 5", "no change needed".
+- Give the full new list for `watch_out` (an empty list when nothing unusual is left) and for a route's `qc`.
+- Put every point the map got wrong in `dropped`, a few words each, so the script takes it out of every place that
+  repeats it (the top list, other routes' QC tests). Leave out what you only confirmed: a correction is only for an
+  entry that is wrong or shallow.
+- Keep it short: one or two sentences for `what`, one for `why`, one sentence per list item.

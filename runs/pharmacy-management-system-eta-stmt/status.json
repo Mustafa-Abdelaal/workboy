@@ -12,10 +12,10 @@
   "park_reason": "stage 'implement' visit 1 is INCOMPLETE (no valid report); report: /home/mustafa/Projects/pharmacy-management-system/.git/workboy/runs/eta-stmt/artifacts/reports/implement-1.md",
   "waiting_question": null,
   "started": "2026-12-08T18:58:57+02:00",
-  "updated": "2026-12-10T23:27:55+02:00",
+  "updated": "2026-12-13T14:20:31+02:00",
   "cost_usd": 11.4605,
   "worktree": "/home/mustafa/Projects/pms-run-eta-stmt",
   "log": "/home/mustafa/Projects/pharmacy-management-system/.git/workboy/runs/eta-stmt/steps/implement-1/log",
   "resume_command": "workboy run resume eta-stmt --repo /home/mustafa/Projects/pharmacy-management-system",
-  "closed": false
+  "closed": true
 }

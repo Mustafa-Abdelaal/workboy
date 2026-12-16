@@ -1,0 +1,1458 @@
+{
+  "summary": "Adds a final reject for one line of a claim that already passed Final Approval. The line's share leaves pending (or the paid balance, if the payout ran) and goes into rejected figures on both wallets, the claim and the statement. A later return of that line takes back exactly the booked share. The action is refused once the claim's statement, or a statement holding one of its return rows, took money. Payout activation now locks the claim and recalculates the amount under the lock. The Marketplace sync is queued after commit. Since the last review, three changes landed: a backfill of the sold RX rate on lines of claims at Final Approval, recalculation of the return rows' statements when the last line's reject rejects the whole claim, and test fixes for PHPUnit 13. One open comment remains: the return sync reads the statement's status without a lock. The customer stock-check files in this diff came from PR 17173 through the staging merge and are reviewed there. Tests were not run for this review.",
+  "files": [
+    {
+      "path": "app/DataTransferObjects/Landlord/WalletInvoiceReview/WalletInvoiceReviewDetailsDTO.php",
+      "status": "changed",
+      "layer": "other",
+      "added": 1,
+      "deleted": 1,
+      "what": "Review details data object. The docblock now lists `final_rejected`.",
+      "why": "Keeps the docs in step with the shape.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "app/Enum/InsuranceItemStatusEnum.php",
+      "status": "changed",
+      "layer": "other",
+      "added": 7,
+      "deleted": 2,
+      "what": "Line status values. Adds final rejected.",
+      "why": "The state machine must allow only the new move.",
+      "methods": [
+        "Changed `legalPredecessorsOf()`: Final rejected can only follow pending.",
+        "Changed `isTerminal()`: Final rejected is terminal, like returned."
+      ],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Enum/InsuranceStatementStatus.php",
+      "status": "changed",
+      "layer": "other",
+      "added": 10,
+      "deleted": 0,
+      "what": "Statement status values.",
+      "why": "The statement checks need one list.",
+      "methods": [
+        "Added `moneyTakenValues()`: Lists the statuses that mean money was taken."
+      ],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "app/Enum/LandlordInsuranceInvoiceActions.php",
+      "status": "changed",
+      "layer": "other",
+      "added": 5,
+      "deleted": 0,
+      "what": "Claim action types. Adds the item final reject as action 27.",
+      "why": "The history must record the new action.",
+      "methods": [
+        "Changed `label()`: Gives the new action its translated label."
+      ],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "app/Enum/LandlordPermissionEnum.php",
+      "status": "changed",
+      "layer": "other",
+      "added": 1,
+      "deleted": 0,
+      "what": "Landlord permission names. Adds the item final reject permission.",
+      "why": "The action needs its own permission.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "app/Events/Landlord/WalletInvoice/InsurancePayoutActivated.php",
+      "status": "changed",
+      "layer": "other",
+      "added": 21,
+      "deleted": 3,
+      "what": "Event fired when a claim's payout is activated.",
+      "why": "The Marketplace must be told the amount that really moved.",
+      "methods": [
+        "Added `settleAmount()`: Stores the amount worked out under the lock.",
+        "Added `markAlreadyPaidOut() and isAlreadyPaidOut()`: Record that the claim was already paid, so the Marketplace copy is skipped."
+      ],
+      "watch_out": [
+        "The amount was `readonly` and is now mutable. Check that nothing else changes it after the event is built."
+      ],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "app/Events/Landlord/WalletInvoice/LandlordInsuranceWalletInvoiceFinalRejected.php",
+      "status": "changed",
+      "layer": "other",
+      "added": 29,
+      "deleted": 1,
+      "what": "Event fired when a whole claim is final rejected.",
+      "why": "The Marketplace copy must report the amount that really moved.",
+      "methods": [
+        "Added `settle() and getAmount() and isPaidOut()`: Store and read the amount and the paid state, set by the reject listener.",
+        "Added `isFromItemFinalReject()`: Says whether the event came from a last-line item reject."
+      ],
+      "watch_out": [],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "app/Events/Tenants/WalletInvoice/InsuranceItemFinalRejectedFromBalance.php",
+      "status": "new",
+      "layer": "other",
+      "added": 50,
+      "deleted": 0,
+      "what": "New event for a paid claim whose line was final rejected. The Marketplace is told to take the amount back.",
+      "why": "The Marketplace must take back the paid share of a rejected line.",
+      "methods": [
+        "Added `__construct()`: Holds the claim and the amount that left the paid balance."
+      ],
+      "watch_out": [
+        "`broadcastOn()` returns a placeholder channel named `channel-name`. Check whether the copied pattern is meant to stay."
+      ],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Http/Controllers/Tenants/RxCreditInsuranceInvoicesController.php",
+      "status": "changed",
+      "layer": "controllers",
+      "added": 1,
+      "deleted": 1,
+      "what": "Returns the approval history of a claim.",
+      "why": "The history must show the new action.",
+      "methods": [
+        "Changed `insuranceApprovalActionsHistory()`: Adds the item final reject to the default action types."
+      ],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
+      "status": "changed",
+      "layer": "resources",
+      "added": 25,
+      "deleted": 0,
+      "what": "API resource for a pharmacy. Adds a stock block when the request has lines.",
+      "why": "The customer must see what is missing.",
+      "methods": [
+        "Added `stock()`: Gives the available and requested line counts and the missing lines."
+      ],
+      "watch_out": [
+        "Quantities are kept back from the customer, as the design doc says."
+      ],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "app/Http/Resources/Landlord/Api/V1/WalletInvoiceDetailsResource.php",
+      "status": "changed",
+      "layer": "resources",
+      "added": 1,
+      "deleted": 0,
+      "what": "API resource for claim details.",
+      "why": "API clients must see the flag.",
+      "methods": [
+        "Changed `toArray()`: Adds the `final_rejected` flag to each line."
+      ],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "app/Listeners/Tenants/Wallet/ActivatePendingBalance.php",
+      "status": "changed",
+      "layer": "jobs",
+      "added": 44,
+      "deleted": 4,
+      "what": "Changed handle(). It locks the pharmacy's claim, reads it fresh, and recalculates the payout amount under the lock. A final-rejected claim whose lines are all flagged or returned is stamped paid out with no money move.",
+      "why": "The amount must count an item final reject that committed while the payout waited.",
+      "methods": [
+        "Changed handle(): Locks the claim, recalculates the amount, moves it, then settles it on the event for the Marketplace listener."
+      ],
+      "watch_out": [],
+      "risk": "high",
+      "corrected": "deep check"
+    },
+    {
+      "path": "app/Listeners/Tenants/Wallet/RejectActivatedBalance.php",
+      "status": "changed",
+      "layer": "jobs",
+      "added": 14,
+      "deleted": 4,
+      "what": "Takes a rejected claim's money out of the balance it sits in.",
+      "why": "An item reject must not lower the landlord insurance company's balance.",
+      "methods": [
+        "Changed `handle()`: For an item final reject, reads the paid state from the pharmacy claim and settles the amount before the line is flagged. It skips the landlord balance decrement for item rejects."
+      ],
+      "watch_out": [
+        "The paid state comes from the pharmacy claim for item rejects and from the landlord batch for whole-claim rejects. The two can disagree for a moment, as the code comment says."
+      ],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "app/Listeners/Tenants/WalletInvoice/SyncInsuranceWalletBalanceToMarketplace.php",
+      "status": "changed",
+      "layer": "jobs",
+      "added": 22,
+      "deleted": 6,
+      "what": "Changed shouldQueue() and handle() for the new item event, and set `$afterCommit = true`. The listener is registered for four events: InsuranceReturnDeductedFromBalance, InsuranceItemFinalRejectedFromBalance, LandlordInsuranceWalletInvoiceFinalRejected and InsurancePayoutActivated.",
+      "why": "The Marketplace must hear only about money that really moved and committed.",
+      "methods": [
+        "Changed shouldQueue(): Skips a payout already paid out, and a final reject that was not paid out. Also accepts the new item event.",
+        "Changed handle(): Treats an item final reject as a reversal and reports the amount the reject listener settled."
+      ],
+      "watch_out": [],
+      "risk": "high",
+      "corrected": "deep check"
+    },
+    {
+      "path": "app/Livewire/Landlord/InsuranceInvoiceReview.php",
+      "status": "changed",
+      "layer": "livewire",
+      "added": 53,
+      "deleted": 1,
+      "what": "Review screen for one claim. Now has a final reject action per line.",
+      "why": "The reviewer needs a button on the screen.",
+      "methods": [
+        "Added `finalRejectItem()`: Checks permission, the claim's live status and the reason, then calls the service and refuses on a lock conflict.",
+        "Changed `mount()`: Also loads the lines that cannot be final rejected, when the claim is at Final Approval.",
+        "Changed `prepareInvoiceItems()`: Copies the `final_rejected` flag into each line's state."
+      ],
+      "watch_out": [
+        "Any Livewire exception other than the three listed is logged and shown as a generic failure. Check that the message is right for a second tab that acted first."
+      ],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "app/Models/Landlord/InsuranceStatement.php",
+      "status": "changed",
+      "layer": "models",
+      "added": 8,
+      "deleted": 0,
+      "what": "Landlord insurance statement model.",
+      "why": "Once money is taken, the statement's figures must not change.",
+      "methods": [
+        "Added `hasTakenMoney()`: Says whether the statement is partially collected or collected."
+      ],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Models/Landlord/WalletInvoice.php",
+      "status": "changed",
+      "layer": "models",
+      "added": 1,
+      "deleted": 0,
+      "what": "Landlord claim model. Adds `rejected_items_amount` to the fillable list.",
+      "why": "The new column must be writable.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "app/Models/Tenant/Invoice.php",
+      "status": "changed",
+      "layer": "models",
+      "added": 8,
+      "deleted": 2,
+      "what": "Tenant sale invoice model.",
+      "why": "A final rejected line that left the claim must not block a fully returned claim.",
+      "methods": [
+        "Changed `areInsuredItemsFullyReturned()`: Now takes the sale line ids. A final rejected line counts only while its share still sits in the claim."
+      ],
+      "watch_out": [
+        "The method now needs an argument. Any caller that does not pass the list is broken. I only saw the one in `WalletInvoiceService`."
+      ],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Models/Tenant/InvoiceItem.php",
+      "status": "changed",
+      "layer": "models",
+      "added": 4,
+      "deleted": 2,
+      "what": "Tenant sale line model. Adds the stored share columns and the rate column.",
+      "why": "Returns need the booked shares and the rate the line was sold at.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Policies/Landlord/WalletInvoicePolicy.php",
+      "status": "changed",
+      "layer": "other",
+      "added": 8,
+      "deleted": 0,
+      "what": "Landlord claim policy.",
+      "why": "The screen and the action must check the same permission.",
+      "methods": [
+        "Added `finalRejectItem()`: Needs view access to the claim and the new permission."
+      ],
+      "watch_out": [],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "app/Providers/EventServiceProvider.php",
+      "status": "changed",
+      "layer": "config",
+      "added": 4,
+      "deleted": 0,
+      "what": "Registers the event-to-listener map.",
+      "why": "The new event must reach the Marketplace listener.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 4,
+      "deleted": 32,
+      "what": "Checkout calculation. Now uses the shared stock rule instead of its own copy.",
+      "why": "One rule for checkout and the list.",
+      "methods": [
+        "Changed `pharmacyPrices() and loadAvailability()`: Read stock through the shared service."
+      ],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 25,
+      "deleted": 0,
+      "what": "Adds a line to the customer's order request.",
+      "why": "A line that no pharmacy can fill must not be saved.",
+      "methods": [
+        "Added `validateStock()`: Refuses a new line or a higher quantity that no pharmacy can fill."
+      ],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php",
+      "status": "new",
+      "layer": "services",
+      "added": 162,
+      "deleted": 0,
+      "what": "Came in from PR 17173 (customer pharmacy stock validation, work item 17705) through the staging merge. It is not part of this feature and is reviewed in that PR.",
+      "why": "The branch merged staging after PR 17173 landed there, so the diff against main carries it.",
+      "methods": [
+        "Added `handle()`: Walks serving pharmacies tenant by tenant and stops at the first that can fill the line.",
+        "Added `availableItems()`: Checks that the pharmacy item is active, sold at a price, and holds enough stock.",
+        "Added `pharmacyItems()`: Reads stock for several pharmacies of one tenant in one query.",
+        "Added `fillableItemsByPharmacy()`: Visits one tenant, checks its insurance support, and returns the fillable lines per pharmacy."
+      ],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": "deep check"
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 24,
+      "deleted": 0,
+      "what": "Changes a line's quantity on the customer's order request.",
+      "why": "The same rule as adding a line.",
+      "methods": [
+        "Added `validateStock()`: Refuses a raised quantity that no pharmacy can fill. Lowering is never refused."
+      ],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 46,
+      "deleted": 40,
+      "what": "Lists pharmacies for the customer. Now keeps only pharmacies that can fill a line of the open request.",
+      "why": "Customers must see only pharmacies that can fill their request.",
+      "methods": [
+        "Changed `handle()`: Visits each tenant once and attaches the lines each pharmacy can fill.",
+        "Added `requestProducts()`: Loads the request's products, deleted ones included, keyed by masterfile id."
+      ],
+      "watch_out": [
+        "A deleted product's name falls back to its masterfile id, which customers can see."
+      ],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/InsuranceInvoices/FinalRejectInsuranceItemService.php",
+      "status": "new",
+      "layer": "services",
+      "added": 310,
+      "deleted": 0,
+      "what": "Added the item final reject. It locks the pharmacy's claim and checks the claim is still at Final Approval. It locks the statements and refuses when one took money. Then it rejects the whole claim for the last line, or moves only the line's share.",
+      "why": "The owner asked for an item-level final reject on an approved claim, with the wallets and statement kept in step.",
+      "methods": [
+        "Added canFinalReject(): Says whether the line is still pending, not returned, and no statement holding the claim or its return rows took money. Reads only.",
+        "Added itemIdsOnStatementsThatTookMoney(): Returns every line id when a statement took money, so the screen shows no button. Reads only.",
+        "Added handle(): Runs the reject under the claim lock, then queues statement recalculations and the Marketplace withdrawal after commit."
+      ],
+      "watch_out": [
+        "The PR description still lists the statement-took-money refusal as a follow-up, but this file already does it."
+      ],
+      "risk": "high",
+      "corrected": "deep check"
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/InsuranceInvoices/InsuranceWalletInvoicesActionsService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 34,
+      "deleted": 17,
+      "what": "Changed finalReject() to pass a flag when the reject comes from the last line's item final reject. Changed approveAndSync() to also queue a totals recalculation for each statement holding the claim's return rows, skipping statements that took money.",
+      "why": "A whole-claim action changes the return rows' status too, and those rows can sit on later statements.",
+      "methods": [
+        "Changed finalReject(): Passes fromItemFinalReject down to the reject listener.",
+        "Changed approveAndSync(): Queues recalculation for the claim's statement and for its return rows' statements that have not taken money.",
+        "Changed approveAndSyncUnderClaimLock(): Returns the claim's statement and its return rows' statements."
+      ],
+      "watch_out": [
+        "The return-statement recalculation runs on every whole-claim action, not only the item path. That fixes a gap that already existed on main."
+      ],
+      "risk": "high",
+      "corrected": "deep check"
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/UpdateInsuranceInvoiceService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 218,
+      "deleted": 50,
+      "what": "Recalculates a claim and both wallets after an edit. Now also handles an item final reject.",
+      "why": "One place moves the money for any claim edit, so the item reject goes through the same lock.",
+      "methods": [
+        "Changed `update()`: Runs the edit inside both database transactions and returns the item's booked share when it was an item final reject.",
+        "Changed `updateUnderClaimLock()`: Reads the claim's booked figures before the edit, then the figures after it, and works out the moves.",
+        "Added `bookedBeforeItemFinalReject()`: Reads the claim's figures before the line is flagged.",
+        "Added `loadTenantClaim()`: Loads the pharmacy's claim with its sale, returns and line relations."
+      ],
+      "watch_out": [
+        "The claim-loading query was moved into `loadTenantClaim()`. Check that nothing else still uses the old inline version."
+      ],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Landlord/BusinessServices/WalletInvoiceReview/GetWalletInvoiceReviewDetailsService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 4,
+      "deleted": 1,
+      "what": "Builds the review screen's data for a claim. Each line now says whether it was final rejected.",
+      "why": "The screen needs to tell a final reject apart from a review reject.",
+      "methods": [
+        "Changed `itemDetails()`: Adds a `final_rejected` flag. It is true only when the line's status is final rejected."
+      ],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Landlord/CrudServices/InsuranceInvoiceService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 12,
+      "deleted": 0,
+      "what": "Reads the claim's sale lines.",
+      "why": "The return path needs to know where the share sits.",
+      "methods": [
+        "Added `hasSaleLineForItem()`: Says whether the claim still holds its own sale line for the item. That line means the share is still in the claim's amount."
+      ],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Landlord/CrudServices/InsuranceStatementService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 29,
+      "deleted": 2,
+      "what": "Changed recalculateBalance() to add every claim's rejected_items_amount to the statement's rejected balance. Changed moveWalletInvoiceToAnotherStatement() to queue a totals recalculation for both statements after commit. Added getUncollectedIds().",
+      "why": "Item final rejects change the rejected figure, so the statement total must include them.",
+      "methods": [
+        "Changed recalculateBalance(): Adds the claims' rejected_items_amount to the rejected balance, whatever the claim's status.",
+        "Changed moveWalletInvoiceToAnotherStatement(): Queues a recalculation for both statements after commit. Both statements are already locked and refused when they took money.",
+        "Added getUncollectedIds(): Returns the statements that have not taken money yet."
+      ],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": "deep check"
+    },
+    {
+      "path": "app/Services/Landlord/CrudServices/WalletInvoiceService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 11,
+      "deleted": 2,
+      "what": "Landlord claim service. Its fully-returned check now reads the claim's own sale lines.",
+      "why": "A final-rejected line that left the claim must not block the claim being marked fully returned.",
+      "methods": [
+        "Changed `isFullyReturned()`: Passes the claim's sale line ids into the invoice's fully-returned check. It also loads each line's status."
+      ],
+      "watch_out": [
+        "`isFullyReturned()` calls `app(InsuranceInvoiceService::class)` inline, not through the constructor. This is a service locator; the file has no constructor injection for it."
+      ],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Tenant/BusinessServices/Insurance/InsuranceAmountCalculatorService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 108,
+      "deleted": 4,
+      "what": "Works out insurance amounts for claims and return rows, the one place for these figures.",
+      "why": "The same share must be given back on a return that was taken out on the item reject.",
+      "methods": [
+        "Added `calculateReturnRowsPending()`: Adds up the pending amount of the given return rows.",
+        "Added `calculateReturnRowsLandlordAmounts()`: Gives each return row's landlord amount, rounded to 2 decimals.",
+        "Added `calculateFinalRejectedItemPharmacyShare()`: Gives the pharmacy share as the drop in the claim's pending plus the drop in the return rows.",
+        "Added `calculateFinalRejectedItemLandlordShare()`: Gives the landlord share from the claim's amount and the return amounts before and after.",
+        "Added `calculateReturnedQuantity()`: Gives the units a return row gives back. A cancellation reversal counts as minus.",
+        "Added `scaleShareToWholeLine()`: Stretches a share booked for the sold units up to the whole line. Returns null when nothing is left sold.",
+        "Added `calculateReturnedFinalRejectedPharmacyShare()`: Gives back the stored pharmacy share for a returned final rejected line, scaled to the units returned.",
+        "Added `calculateReturnedFinalRejectedLandlordShare()`: Landlord counterpart of the pharmacy share above.",
+        "Changed `calculatePendingInsuranceBalanceAmount()`: Used by the return-row sums. Its formula is not changed in the diff."
+      ],
+      "watch_out": [
+        "`scaleShareToWholeLine()` returns null when every unit was returned. Check that every caller handles null before using the result.",
+        "Pharmacy and landlord shares come from different formulas. A line can be worth 0 to one side and not the other, so each side is handled on its own."
+      ],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Tenant/BusinessServices/Insurance/InsuranceItemStatusService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 69,
+      "deleted": 6,
+      "what": "Owns the per-line status changes (pending, rejected, returned, final rejected).",
+      "why": "The status must change before the claim's amount is worked out, and the flag after.",
+      "methods": [
+        "Added `markItemFinalRejected()`: Changes the line to final rejected and sets its rejected flag.",
+        "Added `claimItemForFinalReject()`: Changes only the status first, so a second tab is refused.",
+        "Added `flagItemFinalRejected()`: Sets the rejected flag and stores the pharmacy share. It runs after the claim has worked out its amount.",
+        "Added `isLastApprovedItem()`: Says whether every other line is already rejected or returned.",
+        "Changed `isReturnedLine()`: Made public. It is true for a returned status or a fully returned line.",
+        "Changed `recomputeItemComposition()`: Counts final rejected lines as rejected."
+      ],
+      "watch_out": [
+        "The order is status first, flag later. A reorder in a caller would count the line twice or not at all."
+      ],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Tenant/BusinessServices/Insurance/SyncInsuranceWalletInvoiceToLandlordService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 110,
+      "deleted": 17,
+      "what": "Changed the return sync. It reads the return's amounts under the claim lock. A returned final-rejected line gives back its stored share on the wallets, the pharmacy claim and the landlord claim's rejected_items_amount.",
+      "why": "A return of a final-rejected line must give back the same share the reject booked.",
+      "methods": [
+        "Added readAmountsUnderClaimLock(): Re-reads the return's line under the claim lock, then works out the amounts.",
+        "Added rejectedReturnAmount(): A final-rejected line gives back its stored share. A line rejected in review gives back its own value.",
+        "Changed reverseReturn(): Takes the share off the claim's rejected figures. It leaves the landlord figure alone when the claim's statement took money.",
+        "Added finalRejectedShareStaysInClaim(): Says whether the line's sale line is still on the landlord claim."
+      ],
+      "watch_out": [
+        "reverseReturn() reads the claim's statement status without a lock, so a statement payment committing at the same moment is not waited for. This comment is still open."
+      ],
+      "risk": "high",
+      "corrected": "deep check"
+    },
+    {
+      "path": "app/Services/Tenant/BusinessServices/WalletInvoice/InsuranceWalletInvoiceService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 77,
+      "deleted": 14,
+      "what": "Prices insurance invoice lines and the RX commission rate.",
+      "why": "An item final reject must not re-price the other lines at today's rate.",
+      "methods": [
+        "Added `soldRxRate()`: Works back the rate a line was sold at, from its stored money, by pricing it at 0% and 100%.",
+        "Added `rxRate()`: Gives the rate to price with. An item final reject keeps the rate the line was last priced at.",
+        "Changed `updateInvoiceItemAndRecalculate()`: Routes the `final_rejected` input to the final reject marker.",
+        "Changed `recalculateInvoiceItemsInsurance()`: With the flag set, re-prices only the lines whose capped part moved.",
+        "Changed `calculateCommission() and calculateItemValues()`: Stores the RX commission rate used on each line."
+      ],
+      "watch_out": [
+        "`soldRxRate()` works the rate back out of rounded money, so it can be off by a rounding step. The backfill migration stores its result."
+      ],
+      "risk": "high",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Tenant/CrudServices/CartService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 8,
+      "deleted": 1,
+      "what": "POS cart service. Eager-loads product prices. Not part of the insurance final reject.",
+      "why": "",
+      "methods": [
+        "Changed `firstOrCreateCart()`: Also loads each line's product consumer price."
+      ],
+      "watch_out": [
+        "This is an unrelated performance change in a feature PR. Consider moving it to its own PR."
+      ],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Tenant/CrudServices/InvoiceItemsService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 13,
+      "deleted": 0,
+      "what": "Tenant invoice line service.",
+      "why": "The item reject must find the line from any pharmacy.",
+      "methods": [
+        "Added `findOfInvoice()`: Gives one line of the invoice, whichever pharmacy sold it, or null."
+      ],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "app/Services/Tenant/CrudServices/WalletInvoicesService.php",
+      "status": "changed",
+      "layer": "services",
+      "added": 5,
+      "deleted": 4,
+      "what": "Tenant wallet invoice service. Passes the item-reject flag into the final reject and loads more relations for payout.",
+      "why": "The payout and the reject listeners need to know the source of the reject.",
+      "methods": [
+        "Changed `finalReject()`: Takes the item flag and passes it on to the landlord final reject event.",
+        "Changed `findManyPayoutActivationTargets()`: Also loads each sale line's returns and catalog product, so the payout can tell a fully returned line."
+      ],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "config/landlordPermissionList.php",
+      "status": "changed",
+      "layer": "config",
+      "added": 1,
+      "deleted": 0,
+      "what": "Adds the item final reject permission to the landlord permission list. `SyncPermissionsCommand` creates it in each environment.",
+      "why": "Acceptance criterion 4 asks for a dedicated permission.",
+      "methods": [],
+      "watch_out": [
+        "Only super admins pass it after deploy. Every other role must be granted it by hand."
+      ],
+      "risk": "high",
+      "corrected": "deep check"
+    },
+    {
+      "path": "database/migrations/2026_12_08_110000_add_final_rejected_shares_to_invoice_items_table.php",
+      "status": "new",
+      "layer": "migrations",
+      "added": 44,
+      "deleted": 0,
+      "what": "Adds `final_rejected_pharmacy_share` and `final_rejected_landlord_share` (decimal 10,2, nullable) to the tenant `invoice_items` table. They keep the share booked at the item reject.",
+      "why": "A later return must give back exactly what the reject booked.",
+      "methods": [],
+      "watch_out": [
+        "Additive and nullable. Lines without a value fall back to their own figures in the calculator."
+      ],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "database/migrations/2026_12_13_100000_add_contracted_rx_commission_rate_to_invoice_items_table.php",
+      "status": "new",
+      "layer": "migrations",
+      "added": 36,
+      "deleted": 0,
+      "what": "Adds `contracted_rx_commission_rate` (decimal 5,2, nullable) to `invoice_items`. It keeps the RX commission rate each line was priced at.",
+      "why": "An item final reject re-prices other lines only when their cap moved, so the rate must be kept.",
+      "methods": [],
+      "watch_out": [
+        "Additive. Lines priced before this migration stay empty until the backfill runs."
+      ],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "database/migrations/2026_12_14_100000_backfill_contracted_rx_commission_rate_on_final_approval_invoice_items.php",
+      "status": "new",
+      "layer": "migrations",
+      "added": 60,
+      "deleted": 0,
+      "what": "Added a one-off tenant backfill. It fills contracted_rx_commission_rate on lines of claims at Final Approval by working the rate back from each line's stored RX money.",
+      "why": "Lines priced before the column existed would otherwise be re-priced at today's RX rate on an item final reject.",
+      "methods": [
+        "Added `up()`: chunks lines with an empty rate whose claim is at Final Approval and writes `InsuranceWalletInvoiceService::soldRxRate()`. It counts filled and skipped lines."
+      ],
+      "watch_out": [
+        "Claims still in review at deploy are skipped, so their lines take today's rate once they reach Final Approval.",
+        "The migration calls live app services, so a later change to InsuranceWalletInvoiceService changes what it does on a fresh database.",
+        "Lines whose rate cannot be read stay empty. Check the logged counts on staging.",
+        "The read-back rate can differ from the true rate by a rounding step, worth at most about one cent on the line."
+      ],
+      "risk": "high",
+      "corrected": "deep check"
+    },
+    {
+      "path": "database/migrations/landlord/2026_12_08_100000_add_rejected_items_amount_to_wallet_invoices_table.php",
+      "status": "new",
+      "layer": "migrations",
+      "added": 37,
+      "deleted": 0,
+      "what": "Adds `rejected_items_amount` (decimal 10,2, default 0) to the landlord `wallet_invoices` table. It holds the share item final rejects took out of an approved claim.",
+      "why": "The statement totals need the item share kept apart from the claim's amount.",
+      "methods": [],
+      "watch_out": [
+        "Additive and safe to deploy. The default 0 is what keeps old code working during the deploy."
+      ],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "docs/feature/customer-pharmacy-stock-validation.md",
+      "status": "new",
+      "layer": "other",
+      "added": 87,
+      "deleted": 0,
+      "what": "Design doc for the customer stock check. It says the feature is shipped, but it is in this PR.",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "docs/feature/insurance-final-reject-item.md",
+      "status": "new",
+      "layer": "other",
+      "added": 115,
+      "deleted": 0,
+      "what": "Design doc for the item final reject: decisions, money paths, payout race, Marketplace and statement rules. It matches the code, including the paid-statement refusal, the unsynced-return refusal and the sold RX rate backfill.",
+      "why": "It is the feature doc that ships with the code.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": "deep check"
+    },
+    {
+      "path": "docs/rules/php-layers.md",
+      "status": "changed",
+      "layer": "other",
+      "added": 1,
+      "deleted": 0,
+      "what": "Adds rule L28 on CrudService reads and on working out money figures in the calculator. It sits on the 17703 feature branch.",
+      "why": "The rule was written while building the amount calculator.",
+      "methods": [],
+      "watch_out": [
+        "CLAUDE.md says general rule changes go in their own PR off main."
+      ],
+      "risk": "low",
+      "corrected": "deep check"
+    },
+    {
+      "path": "lang/ar/app.php",
+      "status": "changed",
+      "layer": "views",
+      "added": 14,
+      "deleted": 0,
+      "what": "Arabic strings for the item final reject, its statuses and messages.",
+      "why": "The screen needs its text in Arabic.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "lang/en/app.php",
+      "status": "changed",
+      "layer": "views",
+      "added": 14,
+      "deleted": 0,
+      "what": "English strings for the item final reject, its statuses and messages.",
+      "why": "The screen needs its text in English.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "resources/views/livewire/Landlord/insurance-invoice-review.blade.php",
+      "status": "changed",
+      "layer": "views",
+      "added": 40,
+      "deleted": 1,
+      "what": "Review screen markup. Adds the final reject button and its reason dialog for each line.",
+      "why": "The reviewer needs a control on the screen.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "medium",
+      "corrected": false
+    },
+    {
+      "path": "resources/views/rx-credit-insurance-invoices/index.blade.php",
+      "status": "changed",
+      "layer": "views",
+      "added": 8,
+      "deleted": 2,
+      "what": "Claims list. Adds the badge for the new action.",
+      "why": "The history needs a label.",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 381,
+      "deleted": 28,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Http/Api/V1/CustomerPharmacyListTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 54,
+      "deleted": 0,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php",
+      "status": "new",
+      "layer": "tests",
+      "added": 369,
+      "deleted": 0,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Http/Api/V1/WalletInvoiceReviewApiTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 27,
+      "deleted": 1,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Http/InsuranceStatementControllerTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 1,
+      "deleted": 1,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Http/WalletInvoiceControllerTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 1,
+      "deleted": 1,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Livewire/InsuranceInvoiceReviewPrescriptionDetailsTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 2,
+      "deleted": 1,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Models/InsuranceStatementTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 1,
+      "deleted": 1,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Services/MedicalInsuranceCompanyServiceTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 1,
+      "deleted": 1,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Services/WalletInvoiceServiceZeroClaimFullyReturnedTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 1,
+      "deleted": 1,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/StatementChargeBases/CompanyChargeSettingsFormTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 1,
+      "deleted": 1,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/StatementChargeBases/SettledStatementChargesTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 1,
+      "deleted": 1,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/StatementChargeBases/StatementChargeCalculationTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 1,
+      "deleted": 1,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/StatementChargeBases/StatementChargeScreensTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 1,
+      "deleted": 1,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Traits/CreatesOrderRequests.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 49,
+      "deleted": 0,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Traits/SetsUpCustomerPharmacyPool.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 5,
+      "deleted": 2,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Landlord/Traits/StocksPharmacyItems.php",
+      "status": "new",
+      "layer": "tests",
+      "added": 114,
+      "deleted": 0,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Support/AssertsMatchingNumbers.php",
+      "status": "renamed",
+      "layer": "tests",
+      "added": 1,
+      "deleted": 1,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Tenant/InsurancePayout/InsuranceFinalRejectItemRaceConditionsTest.php",
+      "status": "new",
+      "layer": "tests",
+      "added": 710,
+      "deleted": 0,
+      "what": "Race tests for the item final reject and the payout lock.",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "tests/Tenant/InsurancePayout/InsuranceFinalRejectItemTest.php",
+      "status": "new",
+      "layer": "tests",
+      "added": 2083,
+      "deleted": 0,
+      "what": "Tests for the item final reject, paid and unpaid claims.",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": "low",
+      "corrected": false
+    },
+    {
+      "path": "tests/Tenant/Listeners/Wallet/ActivatePendingBalanceTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 3,
+      "deleted": 1,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Tenant/Traits/FinalRejectsInsuranceItems.php",
+      "status": "new",
+      "layer": "tests",
+      "added": 197,
+      "deleted": 0,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Tenant/Traits/InsurancePayoutClaimActions.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 2,
+      "deleted": 1,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Tenant/Traits/InsurancePayoutLifecycle.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 7,
+      "deleted": 5,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    },
+    {
+      "path": "tests/Unit/Enum/InsuranceItemStatusEnumTest.php",
+      "status": "changed",
+      "layer": "tests",
+      "added": 33,
+      "deleted": 2,
+      "what": "(no summary from the change map)",
+      "why": "",
+      "methods": [],
+      "watch_out": [],
+      "risk": null,
+      "corrected": false
+    }
+  ],
+  "routes": [
+    {
+      "screen": "Landlord > Insurance invoice review (Livewire component `InsuranceInvoiceReview`, route file not opened)",
+      "route": "Landlord > Insurance invoice review (Livewire component `InsuranceInvoiceReview`, route file not opened)",
+      "method": "POST",
+      "uri": "Livewire action `finalRejectItem` (sent through the Livewire update endpoint)",
+      "what_changed": "Added a final reject button on each line of a claim at Final Approval. It asks for a reason and moves only that line's share. On the last remaining line it final-rejects the whole claim.",
+      "risk": "high",
+      "risk_reason": "It moves pharmacy credit wallet and landlord money on approved claims, paid out or not.",
+      "qc": [
+        {
+          "title": "Final reject one line before payout",
+          "setup": "A claim is at Final Approval on a delayed payout plan, and its payout has not run. The user has the Final reject insurance invoice item permission.",
+          "do": "Open the claim, click Final reject on one line, type a reason and confirm.",
+          "expect": "The line shows Final rejected. The claim total drops by the line's share. The pharmacy credit wallet's pending balance drops and its rejected balance rises by the same amount."
+        },
+        {
+          "title": "Final reject one line after payout",
+          "setup": "A claim at Final Approval whose payout already ran.",
+          "do": "Final-reject one line with a reason.",
+          "expect": "The share leaves the pharmacy credit wallet's balance, not pending. The Marketplace wallet shows one withdrawal of that share."
+        },
+        {
+          "title": "Last remaining line rejects the whole claim",
+          "setup": "A claim at Final Approval where every other line is already rejected or returned.",
+          "do": "Final-reject the last line with a reason.",
+          "expect": "The claim becomes Final rejected. The money moves once, and the history shows both the item reject and the claim reject with the same reason."
+        },
+        {
+          "title": "Reason is required",
+          "setup": "A claim at Final Approval and a user with the permission.",
+          "do": "Open the final reject dialog, leave the reason empty and confirm.",
+          "expect": "The screen asks for a reason and nothing changes."
+        },
+        {
+          "title": "No button without the permission",
+          "setup": "A user who has the whole-claim final reject permission but not the item one.",
+          "do": "Open a claim at Final Approval.",
+          "expect": "No final reject button shows on any line."
+        },
+        {
+          "title": "No button on a statement that took money",
+          "setup": "A claim, or one of its returns, sits on a statement that is Partially collected or Collected.",
+          "do": "Open the claim.",
+          "expect": "No final reject button shows on any line."
+        },
+        {
+          "title": "Returning a final-rejected line",
+          "setup": "A line was final-rejected and its statement has not taken money.",
+          "do": "Return that line from the pharmacy POS.",
+          "expect": "The pharmacy credit wallet's rejected balance drops by the line's share. The statement's rejected total drops by the same landlord share after a short delay."
+        },
+        {
+          "title": "Arabic screen",
+          "setup": "Switch the landlord to Arabic.",
+          "do": "Open the final reject dialog and complete a reject.",
+          "expect": "The button, dialog, badge, messages and history label all show in Arabic."
+        }
+      ],
+      "corrected": "deep check"
+    },
+    {
+      "screen": "Landlord > Rx credit insurance invoices (action history for a claim)",
+      "route": "Landlord > Rx credit insurance invoices (action history for a claim)",
+      "method": "GET",
+      "uri": "rx-credit-insurance-invoices/{wallet_invoice}/approval-actions-history/{action_type?}",
+      "what_changed": "Added the new action type to the default history list. The history now includes item final rejects.",
+      "risk": "medium",
+      "risk_reason": "",
+      "qc": [
+        {
+          "title": "History shows the item final reject",
+          "setup": "A line on a claim was final rejected with a reason.",
+          "do": "Open the approval history for that claim.",
+          "expect": "An entry for the item final reject appears, with the reason, the user and the date."
+        }
+      ],
+      "corrected": false
+    },
+    {
+      "screen": "Landlord > Rx credit insurance invoices (index list)",
+      "route": "Landlord > Rx credit insurance invoices (index list)",
+      "method": "GET",
+      "uri": "rx-credit-insurance-invoices",
+      "what_changed": "Added a badge label and colour for the new action. Changed the action badge text in the index view.",
+      "risk": "low",
+      "risk_reason": "",
+      "qc": [
+        {
+          "title": "Action badge reads correctly",
+          "setup": "A claim has an item final reject in its history.",
+          "do": "Open the rx credit insurance invoices list.",
+          "expect": "The action badge shows the English label for the item final reject."
+        }
+      ],
+      "corrected": false
+    },
+    {
+      "screen": "Scheduled insurance payout run (no screen)",
+      "route": "Scheduled insurance payout run (no screen)",
+      "method": "CLI",
+      "uri": "insurance-payouts:activate (command `ActivateEligibleInsurancePayouts`)",
+      "what_changed": "Payout activation now locks the claim and recalculates the amount under the lock. A claim whose every line is rejected is stamped paid without moving money.",
+      "risk": "high",
+      "risk_reason": "",
+      "qc": [
+        {
+          "title": "Payout after a line was final rejected",
+          "setup": "A claim at Final Approval with a payout plan that is due. One line was final rejected before the payout date.",
+          "do": "Run the scheduled payout run.",
+          "expect": "The pharmacy receives only the remaining lines' share. The pending balance falls to zero for that claim, with no second deduction."
+        }
+      ],
+      "corrected": false
+    },
+    {
+      "screen": "Customer app > Pharmacy list",
+      "route": "Customer app > Pharmacy list",
+      "method": "GET",
+      "uri": "/customer/pharmacies",
+      "what_changed": "Changed the list. When the open request has lines, only pharmacies that can fill at least one line are listed. Each one gets a stock block.",
+      "risk": "low",
+      "risk_reason": "",
+      "qc": [
+        {
+          "title": "List only pharmacies that can fill the request",
+          "setup": "An open order request has three lines. One pharmacy holds all three, another holds none.",
+          "do": "Open the pharmacy list in the customer app.",
+          "expect": "Only the pharmacy that holds stock is listed. Its stock block shows 3 of 3 available."
+        }
+      ],
+      "corrected": false
+    },
+    {
+      "screen": "Customer app > Add item to order request",
+      "route": "Customer app > Add item to order request",
+      "method": "POST",
+      "uri": "/customer/order-requests/items",
+      "what_changed": "Added a stock check. A new line or a higher quantity is refused when the chosen pharmacy, or any serving pharmacy, cannot fill it.",
+      "risk": "low",
+      "risk_reason": "",
+      "qc": [
+        {
+          "title": "Refuse a quantity the pharmacy cannot fill",
+          "setup": "A pharmacy holds 1 large unit of a product.",
+          "do": "Add that product with quantity 2 in the customer app.",
+          "expect": "The app shows the out-of-stock message with the product name. The line is not added."
+        }
+      ],
+      "corrected": false
+    },
+    {
+      "screen": "Customer app > Change item quantity on order request",
+      "route": "Customer app > Change item quantity on order request",
+      "method": "PATCH",
+      "uri": "/customer/order-requests/items/{item}",
+      "what_changed": "Added the same stock check for a raised quantity. Lowering a quantity is never refused.",
+      "risk": "low",
+      "risk_reason": "",
+      "qc": [
+        {
+          "title": "Lowering a quantity still works",
+          "setup": "An open order request has a line of quantity 3, and the pharmacy can fill only 1.",
+          "do": "Change that line to quantity 1.",
+          "expect": "The change saves with no error."
+        }
+      ],
+      "corrected": false
+    }
+  ],
+  "flows": [
+    {
+      "name": "Reviewer final-rejects one line after final approval",
+      "steps": [
+        "Entry point. Added `finalRejectItem()` in `InsuranceInvoiceReview`. It checks the item permission, that the claim is still at Final Approval, and that the reason is filled in. Then it calls the new service.",
+        "Service. Added `FinalRejectInsuranceItemService::handle()`, which runs inside the pharmacy's claim lock. It moves the line's status to final rejected and books its share into the rejected figures.",
+        "Money move, pharmacy side. Changed `InsuranceWalletInvoicesActionsService` and `UpdateInsuranceInvoiceService::update()`. A paid claim's share comes out of the paid balance. An unpaid claim's share comes out of pending.",
+        "Money move, landlord side. Changed `SyncInsuranceWalletInvoiceToLandlordService`. A later return of the line takes back the booked share on both claims and the statement.",
+        "Marketplace. `RejectActivatedBalance` settles the amount before the line is flagged. `SyncInsuranceWalletBalanceToMarketplace` then reports it, only after commit."
+      ],
+      "small": "New permission in `LandlordPermissionEnum` and `landlordPermissionList`, a policy method in `WalletInvoicePolicy`, action label in `LandlordInsuranceInvoiceActions`, and lang strings.",
+      "files": [
+        "app/Livewire/Landlord/InsuranceInvoiceReview.php",
+        "app/Services/Landlord/BusinessServices/InsuranceInvoices/FinalRejectInsuranceItemService.php",
+        "app/Services/Landlord/BusinessServices/InsuranceInvoices/InsuranceWalletInvoicesActionsService.php",
+        "app/Services/Landlord/BusinessServices/UpdateInsuranceInvoiceService.php",
+        "app/Services/Landlord/CrudServices/InsuranceStatementService.php",
+        "app/Services/Landlord/CrudServices/WalletInvoiceService.php",
+        "app/Services/Landlord/CrudServices/InsuranceInvoiceService.php",
+        "app/Services/Landlord/BusinessServices/WalletInvoiceReview/GetWalletInvoiceReviewDetailsService.php",
+        "app/Services/Tenant/BusinessServices/Insurance/InsuranceItemStatusService.php",
+        "app/Services/Tenant/BusinessServices/Insurance/InsuranceAmountCalculatorService.php",
+        "app/Services/Tenant/BusinessServices/Insurance/SyncInsuranceWalletInvoiceToLandlordService.php",
+        "app/Services/Tenant/BusinessServices/WalletInvoice/InsuranceWalletInvoiceService.php",
+        "app/Services/Tenant/CrudServices/WalletInvoicesService.php",
+        "app/Services/Tenant/CrudServices/InvoiceItemsService.php",
+        "app/Listeners/Tenants/Wallet/ActivatePendingBalance.php",
+        "app/Listeners/Tenants/Wallet/RejectActivatedBalance.php",
+        "app/Listeners/Tenants/WalletInvoice/SyncInsuranceWalletBalanceToMarketplace.php",
+        "app/Events/Landlord/WalletInvoice/InsurancePayoutActivated.php",
+        "app/Events/Landlord/WalletInvoice/LandlordInsuranceWalletInvoiceFinalRejected.php",
+        "app/Events/Tenants/WalletInvoice/InsuranceItemFinalRejectedFromBalance.php",
+        "app/Providers/EventServiceProvider.php",
+        "app/Models/Tenant/Invoice.php",
+        "app/Models/Tenant/InvoiceItem.php",
+        "app/Models/Landlord/InsuranceStatement.php",
+        "app/Models/Landlord/WalletInvoice.php",
+        "app/Enum/InsuranceItemStatusEnum.php",
+        "app/Enum/InsuranceStatementStatus.php",
+        "app/Enum/LandlordInsuranceInvoiceActions.php",
+        "app/Enum/LandlordPermissionEnum.php",
+        "app/Policies/Landlord/WalletInvoicePolicy.php",
+        "app/DataTransferObjects/Landlord/WalletInvoiceReview/WalletInvoiceReviewDetailsDTO.php",
+        "app/Http/Controllers/Tenants/RxCreditInsuranceInvoicesController.php",
+        "app/Http/Resources/Landlord/Api/V1/WalletInvoiceDetailsResource.php",
+        "config/landlordPermissionList.php",
+        "resources/views/livewire/Landlord/insurance-invoice-review.blade.php",
+        "resources/views/rx-credit-insurance-invoices/index.blade.php",
+        "lang/en/app.php",
+        "lang/ar/app.php"
+      ]
+    },
+    {
+      "name": "Not part of this feature",
+      "steps": [
+        "Customer stock check. Added `PharmacyStockAvailabilityService` as the one rule for whether a pharmacy can fill an order line. The customer pharmacy list, the add and change item writes, and checkout now use it.",
+        "POS cart speed-up. `CartService::firstOrCreateCart()` now eager-loads only the product's consumer price. It has no link to insurance final reject."
+      ],
+      "small": "Rule doc change in `docs/rules/php-layers.md` (rule L28) and a 2026-12-10 customer feature doc. Both belong on their own branch under CLAUDE.md.",
+      "files": [
+        "app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php",
+        "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php",
+        "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php",
+        "app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php",
+        "app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php",
+        "app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
+        "app/Services/Tenant/CrudServices/CartService.php",
+        "docs/feature/customer-pharmacy-stock-validation.md",
+        "docs/rules/php-layers.md"
+      ]
+    }
+  ],
+  "top": [
+    {
+      "file": "app/Services/Landlord/BusinessServices/InsuranceInvoices/FinalRejectInsuranceItemService.php",
+      "point": "`canFinalReject()` already refuses a statement that took money, but the PR says that refusal is a follow-up. Check which is the real scope."
+    },
+    {
+      "file": "app/Listeners/Tenants/Wallet/ActivatePendingBalance.php",
+      "point": "The Marketplace copy reads the settled payout amount. Confirm it is serialised after this listener sets the amount."
+    },
+    {
+      "file": "database/migrations/2026_12_14_100000_backfill_contracted_rx_commission_rate_on_final_approval_invoice_items.php",
+      "point": "The migration calls live app services. Check it can run again on staging safely."
+    }
+  ],
+  "summary_corrected": "deep check",
+  "drafted_by": "claude-haiku-5-5",
+  "cut": [
+    "app/Services/Landlord/BusinessServices/InsuranceInvoices/FinalRejectInsuranceItemService.php",
+    "app/Services/Landlord/BusinessServices/UpdateInsuranceInvoiceService.php",
+    "docs/feature/insurance-final-reject-item.md",
+    "lang/ar/app.php",
+    "lang/en/app.php",
+    "resources/views/livewire/Landlord/insurance-invoice-review.blade.php",
+    "resources/views/rx-credit-insurance-invoices/index.blade.php",
+    "tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php",
+    "tests/Landlord/Http/Api/V1/CustomerPharmacyListTest.php",
+    "tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php",
+    "tests/Landlord/Http/Api/V1/WalletInvoiceReviewApiTest.php",
+    "tests/Landlord/Http/InsuranceStatementControllerTest.php",
+    "tests/Landlord/Http/WalletInvoiceControllerTest.php",
+    "tests/Landlord/Livewire/InsuranceInvoiceReviewPrescriptionDetailsTest.php",
+    "tests/Landlord/Models/InsuranceStatementTest.php",
+    "tests/Landlord/Services/MedicalInsuranceCompanyServiceTest.php",
+    "tests/Landlord/Services/WalletInvoiceServiceZeroClaimFullyReturnedTest.php",
+    "tests/Landlord/StatementChargeBases/CompanyChargeSettingsFormTest.php",
+    "tests/Landlord/StatementChargeBases/SettledStatementChargesTest.php",
+    "tests/Landlord/StatementChargeBases/StatementChargeCalculationTest.php",
+    "tests/Landlord/StatementChargeBases/StatementChargeScreensTest.php",
+    "tests/Landlord/Traits/CreatesOrderRequests.php",
+    "tests/Landlord/Traits/SetsUpCustomerPharmacyPool.php",
+    "tests/Landlord/Traits/StocksPharmacyItems.php",
+    "tests/Support/AssertsMatchingNumbers.php",
+    "tests/Tenant/InsurancePayout/InsuranceFinalRejectItemRaceConditionsTest.php",
+    "tests/Tenant/InsurancePayout/InsuranceFinalRejectItemTest.php",
+    "tests/Tenant/Listeners/Wallet/ActivatePendingBalanceTest.php",
+    "tests/Tenant/Traits/FinalRejectsInsuranceItems.php",
+    "tests/Tenant/Traits/InsurancePayoutClaimActions.php",
+    "tests/Tenant/Traits/InsurancePayoutLifecycle.php",
+    "tests/Unit/Enum/InsuranceItemStatusEnumTest.php"
+  ]
+}

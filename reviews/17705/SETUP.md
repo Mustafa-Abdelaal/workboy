@@ -7,7 +7,7 @@ Feature branch `pivot/stg/17705-customer-pharmacy-stock-validation` into `stagin
 - 17705 (User Story): Customer App | Validate Stock Availability and display it in the Pharmacies list
 
 ## Comment threads
-5 threads from people (5 still open).
+6 threads from people (6 still open).
 
 ## Worktree
 - Path: /home/mustafa/Projects/pms-run-rv-17705
@@ -17,7 +17,7 @@ Feature branch `pivot/stg/17705-customer-pharmacy-stock-validation` into `stagin
 - Code graph: updated
 
 ## Changed files
-15 files, +1334 -102 lines.
+15 files, +1349 -102 lines.
 By kind: test 6, service 5, view 2, api 1, other 1.
 Rule files picked: `docs/rules/general.md`, `docs/rules/php-layers.md`, `docs/rules/api.md`, `docs/rules/exemplars.md`, `docs/rules/security.md`, `docs/rules/frontend-blade-livewire.md`, `docs/rules/frontend-react.md`, `docs/rules/tests.md`.
 

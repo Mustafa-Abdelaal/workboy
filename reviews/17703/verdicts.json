@@ -1,0 +1,27 @@
+{
+  "evidence": {},
+  "reviews": {
+    "REVIEW-2026-12-13.md": {
+      "F29": {
+        "verdict": "approve",
+        "reason": ""
+      },
+      "F30": {
+        "verdict": "approve",
+        "reason": ""
+      },
+      "F31": {
+        "verdict": "approve",
+        "reason": ""
+      },
+      "F32": {
+        "verdict": "approve",
+        "reason": ""
+      },
+      "F33": {
+        "verdict": "approve",
+        "reason": ""
+      }
+    }
+  }
+}

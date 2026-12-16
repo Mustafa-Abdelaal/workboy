@@ -1,0 +1,1192 @@
+{
+  "key": "17704",
+  "pr": {
+    "host": "azure",
+    "id": 16914,
+    "org": "milesegyptdt",
+    "project": "RX",
+    "repository": "rx-backend",
+    "url": "https://dev.azure.com/milesegyptdt/RX/_git/rx-backend/pullrequest/16914",
+    "title": "Feature/customer create order rebuilt",
+    "description": "- add insurance support to customer pharmacy list\n- handle tenant insurance checks in pharmacy list\n- filter customer pharmacies by insurance support\n- filter customer pharmacies by insurance support\n- linting\n- exclude pharmacies that don't support customer insurance\n- filter customer pharmacies by insurance eligibility\n- include insurance company and location in order request details\n- fix pharmacy service analysis and stock audit test\n- fix pharmacy service analysis and stock audit test\n- fix customer pharmacy insurance filtering and regression tests\n- fix Pint formatting in customer pharmacy insurance service\n- never set the initial unit price to masterfile price after knowing pharmacy price\n- chore: remove generated LSP file from Git\n- test: remove audit queue override from stock expiration test\n- test: migrate tenant database for landlord insurance tests and clarify paging fixture\n- refactor: move insurance calculation engine to shared services\n- Merge remote-tracking branch 'origin/feature/customer-pharmacy-selection' into feature/customer-checkout-summary\n- refactor: extract insurance subtotal capping into shared service\n- Implement tenant pharmacy pricing and insurance copayment calculations for customer order requests with delivery fees, chronic copayment ceilings, and insurance subtotal limits\n- update order request pricing tests and static analysis\n- prevent customer-controlled insurance subtotal limits\n- fix: resolve customer checkout validation, pricing, and pharmacy selection issues\n- merge: main into customer checkout summary\n- merge: integrate customer pharmacy selection into checkout summary\n- customer order creation with checkout summary",
+    "source_branch": "feature/customer-create-order-rebuilt",
+    "target_branch": "main",
+    "author": "Youssef Alaa",
+    "status": "active",
+    "is_draft": false,
+    "pr_target_branch": "staging"
+  },
+  "reviewed_through": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+  "head": "962e51fcc13238d4996dcf9f27ed90eaed0f9907",
+  "base": "3bf51202f9848edb3b1b1b496527f0876bc4ade1",
+  "findings": [
+    {
+      "title": "A Customer App delivery order from a customer who is new to the pharmacy cannot be published",
+      "severity": "Major",
+      "severity_reason": "Creating the draft works. Publishing it, the next step the PR itself prepares for, fails on the most common path, and no test publishes a draft that the job made.",
+      "rule": null,
+      "where": {
+        "file": "app/Services/Landlord/BusinessServices/Customer/Order/CreateTenantOrderService.php",
+        "line": 108,
+        "line_end": 118,
+        "class_method": "CreateTenantOrderService::createDraft()",
+        "responsibility": "`CreateTenantOrderService` copies a submitted landlord order request into the pharmacy's tenant database. createDraft() finds or creates the tenant customer, fills a cart and saves the insurance draft invoice.",
+        "entry": "Only the queued `CreateTenantOrderJob` reaches this code, after Customer App > Submit order request (`POST /api/v1/customer/order-requests/{id}/submit`). The failure shows later at POS > Publish a draft (route tenant.invoices.publish) and at the Insurance POS checkout.",
+        "code_line": "            ->withoutGlobalScope(BelongsToPharmacyScope::class)",
+        "code_block": {
+          "before": [
+            "        /** @var Customer $customer */",
+            "        $customer = $this->customers->getQuery(['phone_number' => $request->customer->phone_number])"
+          ],
+          "lines": [
+            "            ->withoutGlobalScope(BelongsToPharmacyScope::class)",
+            "            ->where('name', $request->customer->name)",
+            "            ->when(currentTenant()->separate_customers, fn ($query) => $query->where('pharmacy_id', $pharmacyId))",
+            "            ->lockForUpdate()",
+            "            ->first()",
+            "            ?? $this->customers->create(new CreateCustomerDTO(",
+            "                name: $request->customer->name,",
+            "                phone_number: $request->customer->phone_number,",
+            "                pharmacy_id: $pharmacyId,",
+            "            ));",
+            "        /** @var InsuranceCompany|null $company */"
+          ],
+          "after": [
+            "        $company = $this->insuranceCompanies->getQuery(['template_insurance_company_id' => $request->insurance_company_id])->first();",
+            "        if (! $company) {"
+          ]
+        }
+      },
+      "whats_wrong": "createDraft() looks up the tenant customer by phone and name. If there is no match, it creates one with only name, phone_number and pharmacy_id, with no address. The draft is saved with is_home_delivery set to the order's is_delivery, so a delivery order gives a home delivery draft. To publish, PublishInvoiceService::checkoutInsuranceDraft() passes is_home_delivery to `CheckoutInsuranceCartService`, which calls CreateInvoiceService::handle() with status PUBLISHED. createLockedInvoice() then runs validateBeforeCreate(). Its customer_id rule loads the customer with default_address and fails with app.locations.validation.customer_has_no_default_address when there is none. The job never copies the order's delivery location or address into the tenant, so every delivery order from a customer who is new to that pharmacy hits this. The new publish test, test_publishing_an_unassigned_customer_app_draft_assigns_the_acting_user, uses a draft made in the POS that is not a home delivery, so it does not catch this.",
+      "why_it_matters": "A customer orders home delivery for the first time from a pharmacy. The draft appears in the pharmacy's POS. The cashier presses Publish and gets 'customer has no default address'. The order cannot go out until someone finds the customer record and adds an address by hand, and the cashier does not have the customer's address in the tenant to begin with.",
+      "likelihood": "happens in normal use",
+      "path_traced": true,
+      "steps": [
+        "In the Customer App, a customer with no record in the pharmacy's tenant database builds an order, chooses delivery and Cash, and submits.",
+        "The queued job creates the tenant customer (name and phone only) and a draft with home delivery on.",
+        "In the pharmacy, a staff user with publish permission opens the draft from the sales list and presses Publish.",
+        "The publish is refused with the message that the customer has no default address."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "When the job creates or reuses the tenant customer for a delivery order, also give that customer a default address built from the order's delivery location and address. Add a test that runs the job for a delivery order and then publishes the draft through tenant.invoices.publish.",
+        "code": "if ($request->is_delivery && ! $customer->default_address) {\n    $customer->default_address()->create([\n        'is_default' => 1,\n        'location_id' => <tenant location id mapped from $request->location_id>,\n        'address' => <address text from the landlord order or customer address>,\n        'pharmacy_id' => $pharmacyId,\n    ]);\n}",
+        "exact": false
+      },
+      "confidence": "traced and confirmed",
+      "found_by": [
+        "deep check"
+      ],
+      "written_by": {
+        "model": "opus",
+        "stage": "deep check"
+      },
+      "origin_checked": "script",
+      "origin_note": "the file is new in this PR",
+      "id": "F23",
+      "status": "open"
+    },
+    {
+      "title": "The landlord order list, order source column and filter, payment labels and assigned user from the story are not built",
+      "severity": "Major",
+      "severity_reason": "This is not what work item 17704 asks for. Four of the six acceptance criteria have no code in this PR or anywhere else in app/.",
+      "rule": null,
+      "where": {
+        "file": "app/Http/Resources/Landlord/Api/V1/OrderRequestResource.php",
+        "line": 42,
+        "line_end": 43,
+        "class_method": "OrderRequestResource::toArray()",
+        "responsibility": "`OrderRequestResource` shapes a landlord order request for the Customer App API. toArray() lists the fields the app receives.",
+        "entry": "Customer App order request endpoints under `/api/v1/customer/order-requests`.",
+        "code_line": "            'payment_type' => $orderRequest->payment_type,",
+        "code_block": {
+          "before": [
+            "            'pharmacy_id' => $orderRequest->pharmacy_id,",
+            "            'is_chronic' => (bool) $orderRequest->is_chronic,"
+          ],
+          "lines": [
+            "            'payment_type' => $orderRequest->payment_type,",
+            "            'is_delivery' => $orderRequest->is_delivery,"
+          ],
+          "after": [
+            "            'items' => OrderRequestItemResource::collection($this->whenLoaded('items')),",
+            "            'totals' => ["
+          ]
+        }
+      },
+      "whats_wrong": "The story asks for an Order Source column and filter on the orders list behind a new permission, payment type shown as Cash on Delivery or Visa on Delivery, a landlord dashboard list of Customer App order requests with tenant, pharmacy, payment type, status and assigned user, a responsible user recorded from the customer and pharmacy scope settings, and Arabic and English labels for all of these. The PR returns payment_type as a raw number (2 or 3) in this resource and adds source value 4 to `AppSources`. No Filament page, Livewire component or landlord controller references `OrderRequest`. No permission or lang label exists for the order source or payment type. The draft is saved with no user, and a user is only written at publish time from whoever publishes. The customer and pharmacy scope settings are never used to pick one.",
+      "why_it_matters": "Landlord staff have no screen to see Customer App orders or which pharmacy and user they went to. Pharmacy staff cannot filter Customer App orders apart from POS sales. If the story is closed on this PR, those parts are lost.",
+      "likelihood": "happens in normal use",
+      "path_traced": true,
+      "steps": [
+        "Sign in to the landlord dashboard and look for a list of Customer App order requests. There is none.",
+        "In a tenant, open the sales list and look for an Order Source column or filter. There is none."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Either split work item 17704 so this PR covers only the draft handover, and move criteria 2, 3, 5 and 6 and the responsible-user part of 4 to a new item, or build them before merging.",
+        "code": "// Example label for the payment type in the resource:\n'payment_type' => $orderRequest->payment_type,\n'payment_type_label' => $orderRequest->payment_type === null ? null : __('app.payment_types.'.<PaymentType case name>),",
+        "exact": false
+      },
+      "confidence": "read only",
+      "found_by": [
+        "deep check"
+      ],
+      "written_by": {
+        "model": "opus",
+        "stage": "deep check"
+      },
+      "origin_checked": "script",
+      "origin_note": "the lines are among those this PR adds or changes",
+      "id": "F24",
+      "status": "open"
+    },
+    {
+      "title": "Cancelling a submitted Customer App order leaves a live draft at the pharmacy that staff can still publish",
+      "severity": "Major",
+      "severity_reason": "The landlord order request and the tenant draft disagree after a normal customer action. If staff publish the draft, stock goes down and the insurance company gets a claim for an order the customer cancelled. That is a wrong change to money and data integrity, so it is at least Major. It is not Critical because a staff member still has to publish the draft.",
+      "rule": "TN8",
+      "where": {
+        "file": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CancelOrderRequestService.php",
+        "line": 23,
+        "line_end": 35,
+        "class_method": "CancelOrderRequestService::handle()",
+        "responsibility": "`CancelOrderRequestService` lets a customer cancel their own order request. handle() locks the request, checks it can be cancelled, and sets its status to cancelled by customer.",
+        "entry": "`POST /api/v1/customer/order-requests/{id}/cancel` from the Customer App",
+        "code_line": "    public function handle(Customer $customer, OrderRequest $orderRequest): OrderRequest",
+        "code_block": {
+          "before": [
+            "    public function __construct(private readonly OrderRequestService $orderRequestService) {}",
+            ""
+          ],
+          "lines": [
+            "    public function handle(Customer $customer, OrderRequest $orderRequest): OrderRequest",
+            "    {",
+            "        $cancelled = DB::connection('landlord')->transaction(function () use ($customer, $orderRequest): OrderRequest {",
+            "            /** @var OrderRequest $locked */",
+            "            $locked = $this->orderRequestService->findById($orderRequest->id, should_lock_for_update: true);",
+            "            $this->validateBeforeCancel($customer, $locked);",
+            "            $this->orderRequestService->cancel($locked);",
+            "",
+            "            return $locked;",
+            "        });",
+            "",
+            "        return $this->orderRequestService->loadDetails($cancelled);",
+            "    }"
+          ],
+          "after": [
+            "",
+            "    private function validateBeforeCancel(Customer $customer, OrderRequest $orderRequest): void"
+          ]
+        }
+      },
+      "whats_wrong": "This PR makes `SubmitOrderRequestService::handle()` queue `CreateTenantOrderJob` after submit. The job runs within seconds and creates a draft invoice in the pharmacy's tenant database, then writes its id to `tenant_invoice_id`. `CancelOrderRequestService::handle()` still accepts a cancel while the status is awaiting pharmacy acceptance, but it only calls `OrderRequestService::cancel()`, which sets the landlord status and nothing else. Nothing removes or blocks the tenant draft. `OrderRequestService::rejectAwaitingAcceptanceForPharmacy()` has the same gap when a pharmacy's waiting requests are rejected in bulk. Neither `PublishInvoiceService::handle()` nor `checkoutInsuranceDraft()` looks at the landlord request. There is also a smaller race in `CreateTenantOrderService::handle()`: it checks the status on the copy it loaded at line 49, and the landlord write at lines 80-87 locks the row but does not check the status again. A cancel that lands while the job is running still gets a draft.",
+      "why_it_matters": "Take an order with subtotal 100 EGP on a plan where the customer pays 20%. The customer submits, then cancels a minute later. The pharmacy's POS drafts list still shows the draft. A staff member publishes it: stock drops by the ordered quantity, and a claim of 80 EGP goes to the insurance company for an order that was never delivered or paid. The customer's app shows the order as cancelled.",
+      "likelihood": "happens in normal use",
+      "path_traced": true,
+      "steps": [
+        "In the Customer App, submit a complete order (product, pharmacy, payment method, delivery choice).",
+        "Wait for the sync queue to run `CreateTenantOrderJob`. The draft appears in the pharmacy's POS drafts.",
+        "In the Customer App, cancel the order. The status becomes cancelled by customer.",
+        "In the pharmacy POS, open the draft and publish it. Publishing succeeds."
+      ],
+      "origin": "already on main",
+      "fix": {
+        "text": "Decide what a cancel or bulk reject should do to an existing draft. The simplest choice is to delete a draft that has not been published yet. Then queue a single-tenant job from the cancel and reject paths after the landlord commit, which deletes the draft found by its landlord reference while it is still a draft. In `CreateTenantOrderService::handle()`, check the status again under the landlord lock, and delete the new draft if the request is no longer awaiting acceptance. Add a test that cancels after handover.",
+        "code": "// CancelOrderRequestService::handle(), after the landlord transaction\nDB::connection('landlord')->afterCommit(fn () => RemoveTenantOrderDraftJob::dispatch($cancelled->id));\n\n// RemoveTenantOrderDraftJob::handle(): inside $tenant->execute(...)\n$this->invoices->getQuery()\n    ->where('<landlord reference column>', $orderRequestId)\n    ->where('status', InvoiceStatusEnum::DRAFT->value)\n    ->first()?->delete();",
+        "exact": false
+      },
+      "confidence": "traced and confirmed",
+      "found_by": [
+        "deep check"
+      ],
+      "written_by": {
+        "model": "opus",
+        "stage": "deep check"
+      },
+      "origin_checked": "script",
+      "origin_note": "this PR does not change that file",
+      "id": "F25",
+      "status": "open"
+    },
+    {
+      "title": "Tenant migrations use Schema::connection('tenant') instead of plain Schema::",
+      "severity": "Major",
+      "severity_reason": "Rule TN3 forbids this and sets a Major floor. `composer migrate` picks the tenant connection from the file location, so naming it in the file can run against the wrong database.",
+      "rule": "TN3",
+      "where": {
+        "file": "database/migrations/2026_12_09_110000_make_user_id_nullable_on_invoices_table.php",
+        "line": 13,
+        "line_end": 22,
+        "class_method": "anonymous Migration::up() and down()",
+        "responsibility": "The migration makes invoices.user_id nullable so a Customer App draft can be saved with no staff user.",
+        "entry": "Only the migration command reaches it (`composer migrate`).",
+        "code_line": "        Schema::connection('tenant')->table('invoices', function (Blueprint $table): void {",
+        "code_block": {
+          "before": [
+            "    public function up(): void",
+            "    {"
+          ],
+          "lines": [
+            "        Schema::connection('tenant')->table('invoices', function (Blueprint $table): void {",
+            "            $table->ulid('user_id')->nullable()->change();",
+            "        });",
+            "    }",
+            "",
+            "    public function down(): void",
+            "    {",
+            "        Schema::connection('tenant')->table('invoices', function (Blueprint $table): void {",
+            "            $table->ulid('user_id')->nullable(false)->change();",
+            "        });"
+          ],
+          "after": [
+            "    }",
+            "};"
+          ]
+        }
+      },
+      "whats_wrong": "up() and down() call `Schema::connection('tenant')`. The sibling migration `2026_12_09_100000_add_landlord_order_request_id_to_invoices_table.php` does the same at line 16. Tenant migrations in `database/migrations/` must use plain `Schema::`.",
+      "why_it_matters": "If the migration command runs with a different connection bound than the literal 'tenant', the change lands on the wrong database. The nullable column is then missing on a pharmacy's tenant database. Every Customer App draft fails there on the user_id NOT NULL constraint, so the handover job retries five times and then marks the order as failed.",
+      "likelihood": "needs unusual but possible steps in the UI",
+      "path_traced": false,
+      "steps": [
+        "Run the tenant migrate command for a tenant.",
+        "The two migrations name the connection themselves instead of using the one the command set."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Use plain `Schema::table(...)` and `Schema::hasColumn(...)` in both tenant migrations.",
+        "code": "Schema::table('invoices', function (Blueprint $table): void {\n    $table->ulid('user_id')->nullable()->change();\n});",
+        "exact": false
+      },
+      "confidence": "read only",
+      "found_by": [
+        "reviewer (customer order handover to pharmacy draft)",
+        "deep check"
+      ],
+      "written_by": {
+        "model": "sonnet",
+        "stage": "reviewer (customer order handover to pharmacy draft)"
+      },
+      "ruling": "confirmed by the deep check: Both new tenant migrations call `Schema::connection('tenant')`, which rule TN3 forbids, and tenancy-sync.md sets the floor for TN3 at Major. The harm the finding describes does not happen today, though. `composer migrate` runs tenant migrations with `--database=tenant`, so the name in the file points at the same database the command already picked. 38 older tenant migrations do the same thing. Fix it because of the rule, not because a pharmacy would lose the column.",
+      "origin_checked": "script",
+      "origin_note": "the file is new in this PR",
+      "id": "F26",
+      "status": "open"
+    },
+    {
+      "title": "Order whose handover fails for good stays 'awaiting pharmacy acceptance' with nobody told",
+      "severity": "Major",
+      "severity_reason": "The customer's order is stuck with no pharmacy draft and no visible failure. The retry command then skips it forever, so the feature fails silently on that path.",
+      "rule": null,
+      "where": {
+        "file": "app/Jobs/Landlord/CreateTenantOrderJob.php",
+        "line": 54,
+        "line_end": 66,
+        "class_method": "CreateTenantOrderJob::failed() and recordFailure()",
+        "responsibility": "The job copies a submitted order request into the pharmacy's tenant database as a draft. failed() runs when it gives up.",
+        "entry": "Customer App > Submit order request, `POST /api/v1/customer/order-requests/{id}/submit`, which queues the job.",
+        "code_line": "        $this->recordFailure($exception);",
+        "code_block": {
+          "before": [
+            "    public function failed(Throwable $exception): void",
+            "    {"
+          ],
+          "lines": [
+            "        $this->recordFailure($exception);",
+            "        logger()->error(sprintf('%s: %s on file %s line %s', __METHOD__, $exception->getMessage(), $exception->getFile(), $exception->getLine()), [",
+            "            'order_request_id' => $this->orderRequestId,",
+            "        ]);",
+            "    }",
+            "",
+            "    private function recordFailure(Throwable $exception): void",
+            "    {",
+            "        OrderRequest::query()->whereKey($this->orderRequestId)->update([",
+            "            'handover_failed_at' => now(),",
+            "            'handover_failure_reason' => $exception->getMessage(),",
+            "        ]);",
+            "    }"
+          ],
+          "after": [
+            "}"
+          ]
+        }
+      },
+      "whats_wrong": "On final failure, recordFailure() only writes handover_failed_at and the failure reason. The status stays AWAITING_PHARMACY_ACCEPTANCE. `RetryCustomerOrderHandover` filters on `whereNull('handover_failed_at')`, so it never picks the order up again. Nothing tells the customer or the landlord. Nothing moves the order to a state the pharmacy or the customer can act on. A total mismatch (`LogicException`) is not treated as final and burns five tries with 10, 60, 300 and 900 second waits first, although it cannot fix itself. A missing insurance company mapping or an inactive product has the same dead end.",
+      "why_it_matters": "A customer submits a Home Delivery order with a product that was deactivated in the pharmacy's tenant database. The order shows as awaiting acceptance. No draft ever appears in the pharmacy POS. The customer waits and cannot tell the order is dead.",
+      "likelihood": "needs unusual but possible steps in the UI",
+      "path_traced": true,
+      "steps": [
+        "Submit an order whose product has no tenant mapping.",
+        "CreateTenantOrderService throws UnexpectedValueException.",
+        "recordFailure() sets handover_failed_at.",
+        "The scheduled retry excludes it. The status never changes."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "On final failure, also move the request to a visible failed or cancelled state, or notify the customer and landlord. Treat LogicException as final too.",
+        "code": "catch (\\UnexpectedValueException|\\LogicException $exception) { $this->recordFailure($exception); $this->fail($exception); }",
+        "exact": false
+      },
+      "confidence": "traced and confirmed",
+      "found_by": [
+        "reviewer (customer order handover to pharmacy draft)",
+        "deep check"
+      ],
+      "written_by": {
+        "model": "sonnet",
+        "stage": "reviewer (customer order handover to pharmacy draft)"
+      },
+      "ruling": "confirmed by the deep check: Confirmed by reading the code. recordFailure() in `CreateTenantOrderJob` only writes handover_failed_at and handover_failure_reason. Nothing in app or resources reads either column except the `RetryCustomerOrderHandover` filter that skips the order. The status stays AWAITING_PHARMACY_ACCEPTANCE, so the customer sees a waiting order that will never reach the pharmacy. The totals check in `CreateTenantOrderService` throws LogicException, which is not treated as final, so the job uses all five tries (about 21 minutes of waits) on a mismatch that cannot fix itself. One more case: orders already awaiting acceptance before deploy have no payment_type, so the first scheduled run marks them failed in the same silent way.",
+      "origin_checked": "script",
+      "origin_note": "the file is new in this PR",
+      "id": "F27",
+      "status": "open"
+    },
+    {
+      "title": "New tenant column linking to the landlord order request is named landlord_order_request_id instead of order_request_landlord_id",
+      "severity": "Major",
+      "severity_reason": "Rule TN9 sets a Major floor. Nothing breaks at run time, but this is the only tenant column that does not use the `*_landlord_id` suffix every other cross-database link uses. Renaming it is cheap only before the migration reaches any environment.",
+      "rule": "TN9",
+      "where": {
+        "file": "database/migrations/2026_12_09_100000_add_landlord_order_request_id_to_invoices_table.php",
+        "line": 18,
+        "line_end": 28,
+        "class_method": "anonymous Migration::up()",
+        "responsibility": "The migration adds the tenant invoice's link back to the landlord order request it came from, with a unique index so one request gets at most one draft.",
+        "entry": "Only the migration command reaches it (`composer migrate`).",
+        "code_line": "        if (! $schema->hasColumn('invoices', 'landlord_order_request_id')) {",
+        "code_block": {
+          "before": [
+            "        $schema = Schema::connection('tenant');",
+            ""
+          ],
+          "lines": [
+            "        if (! $schema->hasColumn('invoices', 'landlord_order_request_id')) {",
+            "            $schema->table('invoices', function (Blueprint $table): void {",
+            "                $table->ulid('landlord_order_request_id')->nullable();",
+            "            });",
+            "        }",
+            "",
+            "        if (! $this->indexExists('invoices', 'invoices_landlord_order_request_id_unique')) {",
+            "            $schema->table('invoices', function (Blueprint $table): void {",
+            "                $table->unique('landlord_order_request_id');",
+            "            });",
+            "        }"
+          ],
+          "after": [
+            "    }",
+            ""
+          ]
+        }
+      },
+      "whats_wrong": "TN9 says a tenant row points at a landlord row through a `*_landlord_id` ULID column with no foreign key, plus its index. The new column follows the no-foreign-key part and has a unique index. Its name puts `landlord` first. Every other cross-database column in `database/migrations/` ends in `_landlord_id` (`item_landlord_id`, `category_landlord_id`, `active_substance_landlord_id` and others).",
+      "why_it_matters": "Readers and tools find cross-database links by the `_landlord_id` suffix. Backfills and audits that look for that suffix will miss this column. Once the migration runs anywhere, renaming it takes a deploy-day rename migration (DB27, DB28) instead of a text edit.",
+      "likelihood": "only in theory: no path found",
+      "path_traced": true,
+      "steps": [
+        "Search the tenant schema for columns ending in `_landlord_id`.",
+        "`invoices.landlord_order_request_id` does not appear."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Rename the column to `order_request_landlord_id` before merging. That covers the migration (column and index name), `Invoice::$fillable`, the three uses in `CreateTenantOrderService`, and the tests in `CustomerOrderDeliveryTest` and `CreateOrderFromLandlordServiceTest`.",
+        "code": "if (! Schema::hasColumn('invoices', 'order_request_landlord_id')) {\n    Schema::table('invoices', function (Blueprint $table): void {\n        $table->ulid('order_request_landlord_id')->nullable();\n    });\n}\n\nif (! $this->indexExists('invoices', 'invoices_order_request_landlord_id_unique')) {\n    Schema::table('invoices', function (Blueprint $table): void {\n        $table->unique('order_request_landlord_id');\n    });\n}",
+        "exact": false
+      },
+      "confidence": "traced and confirmed",
+      "found_by": [
+        "deep check"
+      ],
+      "written_by": {
+        "model": "opus",
+        "stage": "deep check"
+      },
+      "origin_checked": "script",
+      "origin_note": "the file is new in this PR",
+      "id": "F28",
+      "status": "open"
+    }
+  ],
+  "rejected": [
+    {
+      "title": "Invoice numbers are now per pharmacy for all sales, with no unique index or lock",
+      "severity": "Major",
+      "severity_reason": "This changes numbering of every POS sale, not only Customer App orders, and it is outside the story. I found no unique index on invoice_number, so duplicates across pharmacies are not stopped.",
+      "rule": null,
+      "where": {
+        "file": "app/Services/Tenant/BusinessServices/POSInvoice/CreateInvoiceService.php",
+        "line": 704,
+        "line_end": 707,
+        "class_method": "CreateInvoiceService::getMaxInvoiceNumber()",
+        "responsibility": "The service builds a POS invoice. This method returns the highest invoice number so the next sale gets max+1.",
+        "entry": "POS > checkout or save draft, any sale."
+      },
+      "whats_wrong": "The query now reads `where('pharmacy_id', $pharmacyId)->max('invoice_number')`. Before, it read the maximum across the whole tenant database. The caller now passes `$dto->pharmacy_id`. A tenant with two pharmacies now gets the same invoice number in both. Any tenant-wide lookup or report keyed on invoice_number can match two invoices. Two cashiers in one pharmacy can still read the same max at the same moment, because there is no lock.",
+      "why_it_matters": "Pharmacy A and pharmacy B each have invoices up to 100. Both next sales become 101. A return or search by number 101 across the tenant can open the wrong pharmacy's invoice.",
+      "likelihood": "happens in normal use",
+      "path_traced": false,
+      "steps": [
+        "In a tenant with two pharmacies, sell at both.",
+        "Both invoices get the same number."
+      ],
+      "origin": "introduced",
+      "fix": {
+        "text": "Take this change out of the feature PR unless the owner decided on per-pharmacy numbering. That means restoring the tenant-wide max in getMaxInvoiceNumber() and the call without the pharmacy argument. If per-pharmacy numbering is kept, first check every tenant-wide lookup on invoice_number, then add a unique index on (pharmacy_id, invoice_number) and read the max under a lock.",
+        "code": "private function getMaxInvoiceNumber(): int\n{\n    return (int) $this->invoice->query()->max('invoice_number');\n}\n\n// caller:\n$dto->invoice_number = $this->getMaxInvoiceNumber() + 1;",
+        "exact": false
+      },
+      "confidence": "read only",
+      "found_by": [
+        "reviewer (customer order handover to pharmacy draft)"
+      ],
+      "written_by": {
+        "model": "sonnet",
+        "stage": "reviewer (customer order handover to pharmacy draft)"
+      },
+      "rejected_reason": "The premise is wrong. `Invoice` uses the PharmacyScoped trait, and its `BelongsToPharmacyScope` filters every query to the signed-in tenant user's pharmacy, so for every POS sale the old max('invoice_number') was already per pharmacy. The tenant schema also has UNIQUE KEY invoices_pharmacy_id_invoice_number_unique (pharmacy_id, invoice_number), so per-pharmacy numbering is the existing design and duplicates inside one pharmacy are refused by the database. The change only matters for the Customer App draft job, which runs with nobody signed in. Without it, the draft took the tenant-wide highest number plus one. With it, the draft takes its own pharmacy's next number. test_customer_order_draft_uses_the_selected_pharmacys_next_invoice_number covers this with 100 in one pharmacy and 900 in another, and expects 101."
+    }
+  ],
+  "mechanical": [
+    {
+      "id": "S2",
+      "file": "app/Services/Landlord/BusinessServices/Customer/Order/CreateTenantOrderService.php",
+      "line": 56,
+      "rule": "G32",
+      "quote": "'items.product' => fn ($query) => $query->withTrashed(),",
+      "problem": "arrow function has untyped parameter and no return type",
+      "note": "Closure lacks types; style only"
+    },
+    {
+      "id": "S3",
+      "file": "app/Services/Landlord/BusinessServices/Customer/Order/CreateTenantOrderService.php",
+      "line": 57,
+      "rule": "G32",
+      "quote": "'items.product.item' => fn ($query) => $query->withTrashed(),",
+      "problem": "arrow function has untyped parameter and no return type",
+      "note": "Closure lacks types; style only"
+    },
+    {
+      "id": "S4",
+      "file": "app/Services/Landlord/BusinessServices/Customer/Order/CreateTenantOrderService.php",
+      "line": 110,
+      "rule": "G32",
+      "quote": "->when(currentTenant()->separate_customers, fn ($query) => $query->where('pharmacy_id', $pharmacyId))",
+      "problem": "arrow function has untyped parameter and no return type",
+      "note": "Closure lacks types; style only"
+    },
+    {
+      "id": "S8",
+      "file": "app/Services/Tenant/CrudServices/CustomersService.php",
+      "line": 229,
+      "rule": "G32",
+      "quote": "->when(DB::connection('tenant')->transactionLevel() > 0, fn (Builder $query) => $query->lockForUpdate())",
+      "problem": "arrow function has typed parameter but no return type",
+      "note": "Arrow function has no return type; style only"
+    },
+    {
+      "id": "S9",
+      "file": "app/Services/Tenant/BusinessServices/POSInvoice/CreateInvoiceService.php",
+      "line": 706,
+      "rule": "G3",
+      "quote": "return (int) $this->invoice->query()->where('pharmacy_id', $pharmacyId)->max('invoice_number');",
+      "problem": "queries the model directly with query() instead of the service's getQuery()",
+      "note": "Direct query(); see finding on numbering"
+    },
+    {
+      "id": "S10",
+      "file": "database/migrations/2026_12_09_100000_add_landlord_order_request_id_to_invoices_table.php",
+      "line": 16,
+      "rule": "TN3",
+      "quote": "$schema = Schema::connection('tenant');",
+      "problem": "Schema::connection() used in a tenant migration under database/migrations/",
+      "note": "TN3 breach; see finding"
+    },
+    {
+      "id": "S11",
+      "file": "database/migrations/2026_12_09_110000_make_user_id_nullable_on_invoices_table.php",
+      "line": 13,
+      "rule": "TN3",
+      "quote": "Schema::connection('tenant')->table('invoices', function (Blueprint $table): void {",
+      "problem": "Schema::connection() used in a tenant migration under database/migrations/",
+      "note": "TN3 breach; see finding"
+    },
+    {
+      "id": "S12",
+      "file": "database/migrations/2026_12_09_110000_make_user_id_nullable_on_invoices_table.php",
+      "line": 20,
+      "rule": "TN3",
+      "quote": "Schema::connection('tenant')->table('invoices', function (Blueprint $table): void {",
+      "problem": "Schema::connection() used in a tenant migration under database/migrations/ (down)",
+      "note": "TN3 breach in down(); see finding"
+    },
+    {
+      "id": "S13",
+      "file": "database/migrations/landlord/2026_12_13_000001_add_handover_failure_to_order_requests_table.php",
+      "line": 14,
+      "rule": "G32",
+      "quote": "Schema::connection('landlord')->table('order_requests', function (Blueprint $table) {",
+      "problem": "closure has no return type (void)",
+      "note": "Missing void return type; style only"
+    },
+    {
+      "id": "S14",
+      "file": "database/migrations/landlord/2026_12_13_000001_add_handover_failure_to_order_requests_table.php",
+      "line": 20,
+      "rule": "G32",
+      "quote": "Schema::connection('landlord')->table('order_requests', function (Blueprint $table) {",
+      "problem": "closure has no return type (void)",
+      "note": "Missing void return type; style only"
+    },
+    {
+      "id": "S15",
+      "file": "database/migrations/landlord/2026_12_13_000001_add_handover_failure_to_order_requests_table.php",
+      "line": 29,
+      "rule": "G32",
+      "quote": "Schema::connection('landlord')->table('order_requests', function (Blueprint $table) {",
+      "problem": "closure has no return type (void), in down()",
+      "note": "Missing void return type; style only"
+    },
+    {
+      "id": "S16",
+      "file": "database/migrations/landlord/2026_12_13_000001_add_handover_failure_to_order_requests_table.php",
+      "line": 35,
+      "rule": "G32",
+      "quote": "Schema::connection('landlord')->table('order_requests', function (Blueprint $table) {",
+      "problem": "closure has no return type (void), in down()",
+      "note": "Missing void return type; style only"
+    },
+    {
+      "id": "S17",
+      "file": "app/Http/Requests/Api/V1/Pos/CreateInvoiceRequest.php",
+      "line": 30,
+      "rule": "G10",
+      "quote": "'source' => ['nullable', Rule::notIn([AppSources::RX_CONSUMER_APP->value])],",
+      "problem": "backed enum validated with Rule::notIn on a value instead of Rule::enum(AppSources::class)->except([...])",
+      "note": "G10 wants Rule::enum()->except(); behaviour is the same"
+    },
+    {
+      "id": "S18",
+      "file": "app/Models/Landlord/OrderRequest.php",
+      "line": 44,
+      "rule": "Q29",
+      "quote": "'payment_type' => 'integer',",
+      "problem": "payment_type is a PaymentType enum value, so the cast should name the enum class, not 'integer'",
+      "note": "Q29 says enum casts name the class; 'integer' works but the resource then returns a raw number"
+    },
+    {
+      "id": "S20",
+      "file": "tests/Landlord/Http/Api/V1/CustomerOrderDeliveryTest.php",
+      "line": 42,
+      "rule": "TS16",
+      "quote": "class CustomerOrderDeliveryTest extends BaseLandlordTestCase",
+      "problem": "new test class has no @group tag",
+      "note": "No group tag; maintenance only"
+    },
+    {
+      "id": "S21",
+      "file": "tests/Landlord/Http/Api/V1/CustomerOrderDeliveryTest.php",
+      "line": 83,
+      "rule": "L18",
+      "quote": "$this->assertSame(4, (int) $invoice->source);",
+      "problem": "literal 4 compared against the AppSources enum instead of AppSources::RX_CONSUMER_APP->value",
+      "note": "Literal 4 in test; style only"
+    },
+    {
+      "id": "S23",
+      "file": "tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php",
+      "line": 1824,
+      "rule": "L18",
+      "quote": "$this->patchJson('/api/v1/customer/order-requests/'.$this->orderRequest->id, ['payment_type' => PaymentType::CASH->value])->assertOk()->assertJsonPath('payment_type', 2);",
+      "problem": "literal 2 asserted for payment_type instead of PaymentType::CASH->value",
+      "note": "Literal in test assertion; style only"
+    },
+    {
+      "id": "S24",
+      "file": "tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php",
+      "line": 1829,
+      "rule": "L18",
+      "quote": "->assertJsonPath('payment_type', 3)->assertJsonPath('is_delivery', false)->assertJsonPath('totals.delivery_fees', 0)->assertJsonPath('totals.grand_total', 30);",
+      "problem": "literal 3 asserted for payment_type instead of PaymentType::VISA->value",
+      "note": "Literal in test assertion; style only"
+    },
+    {
+      "id": "S25",
+      "file": "tests/Landlord/Jobs/CreateTenantOrderJobTest.php",
+      "line": 28,
+      "rule": "OB1",
+      "quote": "$log = Log::spy();",
+      "problem": "Log:: facade used in test code where the rule asks for logger() helpers",
+      "note": "Log facade in a test; style only"
+    },
+    {
+      "id": "S26",
+      "file": "tests/Landlord/Services/BusinessServices/Customer/CreateCustomerOrderServiceTest.php",
+      "line": 12,
+      "rule": "TS16",
+      "quote": "class CreateCustomerOrderServiceTest extends BaseLandlordTestCase",
+      "problem": "new test class has no @group tag",
+      "note": "No group tag; maintenance only"
+    },
+    {
+      "id": "S27",
+      "file": "tests/Landlord/Services/BusinessServices/Customer/CreateCustomerOrderServiceTest.php",
+      "line": 14,
+      "rule": "TS18",
+      "quote": "public function test_customer_order_accepts_cash_and_visa_payments(): void",
+      "problem": "test body has no step comments",
+      "note": "No step comments; maintenance only"
+    },
+    {
+      "id": "S28",
+      "file": "tests/Landlord/Services/BusinessServices/Customer/CreateCustomerOrderServiceTest.php",
+      "line": 23,
+      "rule": "TS18",
+      "quote": "public function test_customer_order_rejects_credit_payment(): void",
+      "problem": "test body has no step comments",
+      "note": "No step comments; maintenance only"
+    },
+    {
+      "id": "S29",
+      "file": "tests/Tenant/Services/BusinessServices/CreateOrderFromLandlordServiceTest.php",
+      "line": 47,
+      "rule": "TS18",
+      "quote": "public function test_retries_reuse_existing_draft_and_repair_the_landlord_reference(): void",
+      "problem": "test body has no step comments",
+      "note": "No step comments; maintenance only"
+    },
+    {
+      "id": "S30",
+      "file": "tests/Tenant/Services/BusinessServices/CreateOrderFromLandlordServiceTest.php",
+      "line": 60,
+      "rule": "TS18",
+      "quote": "public function test_non_submitted_request_does_not_create_a_draft(): void",
+      "problem": "test body has no step comments",
+      "note": "No step comments; maintenance only"
+    },
+    {
+      "id": "S31",
+      "file": "tests/Tenant/Services/BusinessServices/CreateOrderFromLandlordServiceTest.php",
+      "line": 70,
+      "rule": "TS18",
+      "quote": "public function test_duplicate_request_reference_is_rejected_by_the_database(): void",
+      "problem": "test body has no step comments",
+      "note": "No step comments; maintenance only"
+    },
+    {
+      "id": "S32",
+      "file": "tests/Tenant/Services/BusinessServices/CreateOrderFromLandlordServiceTest.php",
+      "line": 78,
+      "rule": "TS18",
+      "quote": "public function test_missing_product_mapping_fails_without_creating_an_invoice(): void",
+      "problem": "test body has no step comments",
+      "note": "No step comments; maintenance only"
+    },
+    {
+      "id": "S34",
+      "file": "tests/Tenant/Services/BusinessServices/CreateOrderFromLandlordServiceTest.php",
+      "line": 114,
+      "rule": "L18",
+      "quote": "'type' => 1, 'code' => 'tenant-order-direct', 'status' => 1, 'insurance_company_id' => $company->id,",
+      "problem": "status set as literal 1 instead of an enum case",
+      "note": "Literal status in test fixture; style only"
+    },
+    {
+      "id": "S35",
+      "file": "tests/Tenant/Services/BusinessServices/CreateOrderFromLandlordServiceTest.php",
+      "line": 117,
+      "rule": "L18",
+      "quote": "'title' => ['en' => 'Medicine'], 'percentage' => 20, 'status' => 1, 'insurance_company_id' => $company->id,",
+      "problem": "status set as literal 1 instead of an enum case",
+      "note": "Literal status in test fixture; style only"
+    },
+    {
+      "id": "S36",
+      "file": "tests/Tenant/Services/BusinessServices/CreateOrderFromLandlordServiceTest.php",
+      "line": 129,
+      "rule": "L18",
+      "quote": "'subtotal' => 351, 'co_payment_amount' => 70.2, 'delivery_fees' => 30, 'grand_total' => 100.2, 'status' => 2, 'is_chronic' => false,",
+      "problem": "status set as literal 2 instead of OrderRequestStatus case",
+      "note": "Literal status in test fixture; style only"
+    },
+    {
+      "id": "S37",
+      "file": "tests/Tenant/Http/CustomerControllerTest.php",
+      "line": 107,
+      "rule": "TS18",
+      "quote": "public function test_customers_can_share_a_phone_number_on_create_and_update(): void",
+      "problem": "test body has no step comments",
+      "note": "No step comments; maintenance only"
+    },
+    {
+      "id": "S38",
+      "file": "tests/Tenant/Http/POSDraftTest.php",
+      "line": 405,
+      "rule": "TS18",
+      "quote": "public function test_customer_app_source_is_preserved_on_save_and_publish(): void",
+      "problem": "test body has no step comments",
+      "note": "No step comments; maintenance only"
+    },
+    {
+      "id": "S39",
+      "file": "tests/Tenant/Http/POSDraftTest.php",
+      "line": 733,
+      "rule": "TS18",
+      "quote": "public function test_publishing_an_unassigned_customer_app_draft_assigns_the_acting_user(): void",
+      "problem": "test body has no step comments",
+      "note": "No step comments; maintenance only"
+    }
+  ],
+  "settlements": [
+    {
+      "thread": "114489",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "Mustafa",
+      "file": "app/Services/Tenant/BusinessServices/Order/CreateOrderFromLandlordService.php",
+      "line": 51,
+      "summary": "Critical The confirmed order lands in a new tenant orders table that no screen reads, instead of a draft invo\u2026",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "The tenant `orders` flow is gone. `CreateTenantOrderService` now builds the hand-over in one tenant transaction. It finds or creates the customer, creates a cart and cart items under a new session ULID, and saves a draft invoice through `SaveInsuranceCartDraftService`. The draft has the payment type, the home delivery flag, delivery fees, source `RX_CONSUMER_APP`, type INSURANCE, the mapped insurance company and contribution, the policy number and `is_chronic`. A retry is deduped by `landlord_order_request_id` on the invoice. Afterwards the landlord request gets `tenant_invoice_id`. The tenant id is already set on the request at submit.",
+      "what_changed": "The tenant orders models, services and migrations are removed. The hand-over now creates a real draft invoice and cart that the POS can open. It stores `landlord_order_request_id` on the invoice and writes `tenant_invoice_id` back to the landlord request.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T1"
+    },
+    {
+      "thread": "114490",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "Mustafa",
+      "file": null,
+      "line": null,
+      "summary": "Major Story acceptance criteria 2 to 6 have no code in this PR",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "partly fixed",
+      "reason": "The backend part is done. There is a migration making `invoices.user_id` nullable, and the draft is created with `user_id: null`. `PublishInvoiceService` fills in the user when a draft with source `RX_CONSUMER_APP` is published. The rest has no code. I found no Order Source column or filter, no new permission, no payment type label, no landlord dashboard page for order requests, and no Arabic or English strings for the customer app source. The only place `RX_CONSUMER_APP` is mentioned outside tests and services is the enum itself.",
+      "what_changed": "`invoices.user_id` is now nullable. The draft is created with no user. Publishing a customer app draft sets the user.",
+      "missing": "No Order Source column or filter, no permission for them, no payment type label on the draft, no landlord page listing customer app order requests, and no Arabic or English strings. I also did not confirm that screens and exports reading `$invoice->user` handle null.",
+      "why_it_matters": "Staff cannot find customer app orders by source. The landlord cannot see these requests. Acceptance criteria 2 to 6 stay unmet unless they are built or split into linked follow-up stories.",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T2"
+    },
+    {
+      "thread": "114491",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "Mustafa",
+      "file": "database/migrations/landlord/2026_10_18_115656_create_orders_table.php",
+      "line": 15,
+      "summary": "Major \u00b7 SN7 The landlord orders and orderitems tables are a second copy of orderrequests",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "The landlord `orders` migration is gone. `CreateTenantOrderJob` is dispatched with only the order request id, and `CreateTenantOrderService` reads the `order_requests` row directly. It writes the hand-over state (`tenant_invoice_id`, plus the new `handover_failed_at` and reason) on `order_requests` itself. There is no second order table that could disagree with the request.",
+      "what_changed": "The landlord orders and order items tables and their services are removed. The job takes `order_request_id`. Hand-over state is kept on `order_requests`.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T3"
+    },
+    {
+      "thread": "114492",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "Mustafa",
+      "file": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/SubmitOrderRequestService.php",
+      "line": 49,
+      "summary": "Scope Cancel and reject after submit are out of scope for this story",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "`SubmitOrderRequestService` only submits: it moves the request to AWAITING_PHARMACY_ACCEPTANCE and dispatches `CreateTenantOrderJob`. I found no cancel or reject handling after submit in the customer services. `CancelOrderRequestService` only cancels a request before it is dispatched, and `OrderRequestStatus` has no cancel or reject hand-over value. Nothing carries a cancel or reject to the tenant.",
+      "what_changed": "No post-submit cancel or reject logic remains in the submit and hand-over path.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T4"
+    },
+    {
+      "thread": "114493",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "Mustafa",
+      "file": "app/Services/Landlord/BusinessServices/Customer/OrderRequest/SubmitOrderRequestService.php",
+      "line": 56,
+      "summary": "Major \u00b7 TX9, J1 A failed hand-over is lost, and the customer gets an error for an order that was saved",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "The `afterCommit` callback in `SubmitOrderRequestService` now catches a failed dispatch and only logs it, so the customer no longer gets a 500 for a saved request. `tenant_invoice_id` marks a request as handed over. The new `RetryCustomerOrderHandover` command, scheduled every 5 minutes in `Kernel`, selects awaiting requests with no invoice that are older than 5 minutes (it plucks the ids first, then dispatches). `CreateTenantOrderJob` now has 5 tries with backoff `[10, 60, 300, 900]`. It calls `fail()` straight away on `UnexpectedValueException`, which is what the service throws for errors a retry cannot fix.",
+      "what_changed": "Dispatch errors are logged, not rethrown. A scheduled retry command was added. The job has 5 tries with a longer backoff and fails fast on errors that cannot be retried.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T5"
+    },
+    {
+      "thread": "114494",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "Mustafa",
+      "file": "app/Services/Tenant/BusinessServices/Order/CreateOrderFromLandlordService.php",
+      "line": 45,
+      "summary": "Major \u00b7 DC7 With separate customers on, the phone lookup attaches another pharmacy's customer to this order",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "The old service is gone. In `CreateTenantOrderService::createDraft` the customer lookup removes the pharmacy scope on purpose. When the tenant has `separate_customers` on, it adds `where('pharmacy_id', $pharmacyId)`, so another pharmacy's customer is no longer attached. If nothing matches, it creates a customer in the order's pharmacy. `CustomersService` no longer checks that the phone is unique across the tenant, so the create is not blocked. I did not check the `docs/modules/customer-management.md` rule update or the requested test.",
+      "what_changed": "The lookup is limited to the order's pharmacy when separate customers is on. A new customer is created there if none matches, and the tenant-wide phone uniqueness check is gone.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T6"
+    },
+    {
+      "thread": "114495",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "Mustafa",
+      "file": "app/Services/Tenant/BusinessServices/Order/CreateOrderFromLandlordService.php",
+      "line": 45,
+      "summary": "Major \u00b7 DC7 No templatecustomerid link, so a phone number decides who the customer is",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "not fixed",
+      "reason": "There is no `template_customer_id` column anywhere in the repo. `CreateTenantOrderService::createDraft` still matches the customer by phone number and name. It takes the first match with `lockForUpdate()`, which does not stop two first orders from both missing and both creating a customer. A customer who changes their landlord phone still gets a second tenant customer. It can also be matched to a walk-in who has the new number.",
+      "what_changed": "",
+      "missing": "A `customers.template_customer_id` column (indexed, no foreign key). A match on it inside the order's pharmacy, with the link set on create. A short lock on the landlord customer id around find-or-create.",
+      "why_it_matters": "Without the link, a phone number decides who the customer is. That can duplicate customers or attach the order to the wrong person, and two simultaneous first orders can create two customers.",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T7"
+    },
+    {
+      "thread": "114496",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "Mustafa",
+      "file": "app/DataTransferObjects/Tenants/Orders/OrderItemDTO.php",
+      "line": 26,
+      "summary": "Major \u00b7 DC2 A product replace before delivery crashes the hand-over on every try",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "partly fixed",
+      "reason": "`CreateTenantOrderService` now loads the products and their items with `withTrashed()`. It checks every line before building the draft and throws `UnexpectedValueException`, which `CreateTenantOrderJob` turns into an immediate `fail()` that records `handover_failed_at`. So the crash no longer wastes retries and the failure is visible. Nothing is frozen at submit: no item id or policy number is saved on the request lines. If product P is merged into Q after confirmation, the item is trashed and the hand-over fails for good, and the pharmacy never gets the order. A soft-deleted insurance card is not loaded with `withTrashed()`, so the same applies there. That case is partly covered, because `DeleteCustomerInsuranceCardService` refuses to delete a card used by an in-progress request.",
+      "what_changed": "The product and item loads use `withTrashed()`. An unmappable line throws a typed error that fails the job at once and is recorded on the request.",
+      "missing": "The item id and the policy number are not frozen on the request lines at submit. A trashed or merged product still ends in a permanent hand-over failure.",
+      "why_it_matters": "A product merge between confirmation and delivery still leaves the customer's confirmed order undelivered, with only a failure flag to show for it.",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T8"
+    },
+    {
+      "thread": "114497",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "Mustafa",
+      "file": "app/Enum/AppSources.php",
+      "line": 10,
+      "summary": "Major Source 4 must mean \"created from a landlord order request\" and never change, but POS can both send it a\u2026",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "partly fixed",
+      "reason": "The overwrite problem is fixed. `InvoiceService` (line 235) now checks whether the existing invoice's source is `RX_CONSUMER_APP`, so saving or publishing in the POS keeps source 4. `POSDraftTest` has tests for it. The api `CreateInvoiceRequest` refuses source 4. The two DTO rules named in the thread still use `Rule::in(AppSources::values())`. These are in `CreatePOSInvoiceDTO` (line 288) and `CashRegisterActivityDTO` (line 122), so any client that validates through those DTOs can still post source 4.",
+      "what_changed": "`InvoiceService` keeps source 4 on an existing customer app draft. The api `CreateInvoiceRequest` rejects source 4. Tests cover the draft being saved and published.",
+      "missing": "Remove `RX_CONSUMER_APP` from the allowed values in `CreatePOSInvoiceDTO::rules()` and `CashRegisterActivityDTO::rules()`. The hand-over builds the DTO in code, so it does not need that value to pass validation.",
+      "why_it_matters": "A desktop or other POS client can still create a normal sale labelled as a customer app order, which pollutes the source filter.",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T9"
+    },
+    {
+      "thread": "114498",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "Mustafa",
+      "file": "app/DataTransferObjects/Landlord/OrderRequests/UpdateOrderRequestDTO.php",
+      "line": 95,
+      "summary": "Minor The cash-or-visa rule lives in one place only",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "The extra order DTOs the thread pointed at (landlord and tenant `OrderDTO`) no longer exist. `UpdateOrderRequestDTO` still limits payment type to CASH and VISA. `CreateTenantOrderService::createDraft` rejects any payment type other than CASH or VISA, including null, before building the draft. So every step of the hand-over now enforces the limit. There is no `PaymentType::customerAppCases()` helper, which was only a suggestion. I did not check the per-type tests on both submit and update.",
+      "what_changed": "The order DTOs are removed. The draft builder refuses any payment type except CASH and VISA.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T10"
+    },
+    {
+      "thread": "114499",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "Mustafa",
+      "file": "app/Services/Landlord/BusinessServices/Customer/Order/CreateCustomerOrderService.php",
+      "line": 30,
+      "summary": "Minor The chronic or acute choice is dropped in the hand-over",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "`CreateTenantOrderService::createDraft` passes `is_chronic: $request->is_chronic` into the `CreatePOSInvoiceDTO` for the draft invoice. The chronic choice is no longer dropped, so the copay ceiling is applied the same way as when the customer was quoted.",
+      "what_changed": "`is_chronic` from the order request is carried onto the draft invoice.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T11"
+    },
+    {
+      "thread": "114500",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "Mustafa",
+      "file": "database/migrations/landlord/2026_10_18_115656_create_orders_table.php",
+      "line": 17,
+      "summary": "Minor \u00b7 DB21, DB5, DB1 Schema problems in the new tables",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "The landlord orders migration and the other tables the thread listed were removed together with the tables they created. There is no table left whose schema can have these problems. The only new storage is `landlord_order_request_id` on tenant invoices and the failure columns on `order_requests`.",
+      "what_changed": "The orders tables and their migrations are removed. Hand-over state lives on existing tables.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T12"
+    },
+    {
+      "thread": "115026",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "rami.amro.ahmed",
+      "file": "app/Console/Kernel.php",
+      "line": 47,
+      "summary": "Major \u00b7 J An order request that can never hand over is resent every 5 minutes, forever",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "A new migration adds `handover_failed_at` and `handover_failure_reason` to `order_requests`. `CreateTenantOrderJob` sets them in its catch for unfixable errors and again in `failed()`. The command `RetryCustomerOrderHandover` (scheduled in `Kernel`) adds `whereNull('handover_failed_at')`, so a failed request is not resent. The job implements `ShouldBeUnique` with `uniqueId()` returning the request id, so overlapping chains cannot pile up. The scheduled closure was moved into an artisan command. `CustomerOrderRequestTest` references the new column, but I did not read the test itself.",
+      "what_changed": "Added a failure marker on the request, set by the job. The sweep skips failed requests. The job is unique per request. The sweep is now an artisan command.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T13"
+    },
+    {
+      "thread": "115027",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "rami.amro.ahmed",
+      "file": "app/Services/Landlord/BusinessServices/Customer/Order/CreateTenantOrderService.php",
+      "line": 155,
+      "summary": "Major \u00b7 DC9 The customer-app draft takes the highest invoice number in the whole tenant, so the branch's numb\u2026",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "`CreateInvoiceService::getMaxInvoiceNumber` now takes the pharmacy id and returns the max `invoice_number` where `pharmacy_id` matches. Line 244 calls it with `$dto->pharmacy_id`. The hand-over draft passes the order's pharmacy id in `CreatePOSInvoiceDTO`, so a job with no logged-in user gets its own pharmacy's numbering. I did not look for the two-pharmacy test.",
+      "what_changed": "The max invoice number is now read per pharmacy, using the pharmacy id on the DTO.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T14"
+    },
+    {
+      "thread": "115028",
+      "pr": "16914",
+      "host": "azure",
+      "ours": false,
+      "author": "rami.amro.ahmed",
+      "file": "app/Services/Tenant/CrudServices/CustomersService.php",
+      "line": 97,
+      "summary": "Major \u00b7 TX1 Every customer create now locks the tenant's first pharmacies row, which blocks that pharmacy's w\u2026",
+      "label": null,
+      "title": null,
+      "text": null,
+      "status": "fixed",
+      "reason": "`CustomersService::create` no longer locks the first `pharmacies` row. It computes the next code with `getMaxCode` and validates. The max-code query locks only customer rows (`lockForUpdate` inside a transaction). `CreateTenantOrderService::createDraft` has no `pharmacies` lock either. So customer creation and the hand-over no longer block that pharmacy's other writes through foreign key locking.",
+      "what_changed": "The `pharmacies` row lock is removed from both files. The max-code lock alone serialises code generation.",
+      "missing": "",
+      "why_it_matters": "",
+      "author_point": "",
+      "holds": null,
+      "answer": "",
+      "replies": 0,
+      "folded": [],
+      "raised_again": [],
+      "sha": "c739ac7bf621e286b60f29a168326ef7cd3df7ac",
+      "written_by": {
+        "model": "claude-sonnet-5-5",
+        "stage": "settle threads"
+      },
+      "id": "T15"
+    }
+  ]
+}

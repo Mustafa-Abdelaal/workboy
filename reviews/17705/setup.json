@@ -5,7 +5,7 @@
   "phase": "review written",
   "created": "2026-12-11T02:45:47+02:00",
   "created_epoch": 1796949947.1957848,
-  "updated": "2026-12-11T03:57:56+02:00",
+  "updated": "2026-12-13T09:13:10+02:00",
   "on_conflict": "park",
   "checks_requested": false,
   "pr_ref": "17173",
@@ -25,7 +25,10 @@
     "is_draft": false
   },
   "feature_branch": "pivot/stg/17705-customer-pharmacy-stock-validation",
-  "spec": null,
+  "spec": {
+    "source": "text",
+    "text": "So update the changes doc and check the current comments on the PR as author should have fixed them, check them to see what's fixed and what's still open then review the new changes to make sure they don't cause any new issues, and ofc check if something from the original review is still open"
+  },
   "work_items": [
     {
       "id": 17705,
@@ -90,32 +93,32 @@
     },
     {
       "id": 115162,
-      "status": "active",
+      "status": "closed",
       "author": "rami.amro.ahmed",
       "file": "/app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php",
       "line": 132,
       "text": "**Minor \u00b7 L14** Raising the quantity of a line on a submitted or cancelled request walks every tenant and answers 422 \"out of stock\" instead of 404\n\n`validateStock` (line 69) runs before the OPEN check in `validateBeforeUpdate` (line 147). A PATCH that raises the quantity on an item of a request in AWAITING_PHARMACY_ACCEPTANCE visits every serving tenant database. When none can fill the quantity, the caller gets `product_out_of_stock` instead of the 404 every other path returns for a request that is not open.\n\n```suggestion\n        if ($openRequest->status !== OrderRequestStatus::OPEN || $dto->quantity <= (float) $item->quantity || $product === null || $product->trashed()) {\n```",
-      "replies": 1,
+      "replies": 2,
       "system": false
     },
     {
       "id": 115163,
-      "status": "active",
+      "status": "closed",
       "author": "rami.amro.ahmed",
       "file": "/app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php",
       "line": 197,
       "text": "**Major** Adding or raising a line checks every serving pharmacy instead of the one the customer already picked, so the quantity is accepted and then fails at submit\n\nA customer has pharmacy P1 selected on the open request. P1 holds 1 large unit and P2 holds 5. A POST for quantity 3 succeeds because P2 can fill it. The line comes back `is_available: false` and drops out of the totals. Changing the status to awaiting pharmacy acceptance then fails with `pharmacy_item_unavailable`. AC3 of 17705 asks to stop a quantity over stock at add time with a clear message. Here only the flag signals it, and only after the write.\n\nAlso in `app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php:136`, `app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php:134`, and `test_selected_pharmacy_does_not_narrow_the_stock_check`, which pins the current behaviour, plus the matching line in `docs/feature/customer-pharmacy-stock-validation.md`.\n\nWhen `$openRequest?->pharmacy_id !== null`, check only that pharmacy: call `fillableItemsByPharmacy` for that one pharmacy, or give `anyServingPharmacyCanFill` an optional pharmacy filter. Keep the any-pharmacy walk when no pharmacy is selected. Then flip the test and the doc line.",
-      "replies": 1,
+      "replies": 3,
       "system": false
     },
     {
       "id": 115164,
-      "status": "active",
+      "status": "closed",
       "author": "rami.amro.ahmed",
       "file": "/lang/en/app.php",
       "line": 108,
       "text": "**Minor** The message says \"out of stock\" also when the pharmacy simply holds less than the quantity asked for\n\nThe same key is thrown when a pharmacy has 1 large unit and the customer asks for 2. The customer reads \"out of stock\" and has no way to tell that a lower quantity would go through. AC3 asks for a clear message.\n\n```suggestion\n        'product_out_of_stock' => ':product_name is not available in this quantity at any pharmacy that delivers to your area.',\n```\n\nAlso in `lang/ar/app.php:105`, reworded to match (for example `:product_name \u063a\u064a\u0631 \u0645\u062a\u0648\u0641\u0631 \u0628\u0647\u0630\u0647 \u0627\u0644\u0643\u0645\u064a\u0629 \u0641\u064a \u0623\u064a \u0635\u064a\u062f\u0644\u064a\u0629 \u062a\u0648\u0635\u0644 \u0625\u0644\u0649 \u0645\u0646\u0637\u0642\u062a\u0643.`).",
-      "replies": 1,
+      "replies": 2,
       "system": false
     },
     {
@@ -125,17 +128,17 @@
       "file": "/app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php",
       "line": 134,
       "text": "**Minor** A refused add or raise visits every serving tenant database, one by one, inside the request\n\nOn a miss, the common refusal, `anyServingPharmacyCanFill` switches to each tenant serving the area and runs the insurance check and the stock query before it can answer 422. The early stop only helps when some pharmacy can fill the line, so the latency of a refusal grows with the number of tenants in the area.\n\nNot needed for this merge. When tenants per area grow, cap the walk or cache the `(tenant, insurance company)` support check per request, or note the expected tenant count in the feature doc.",
-      "replies": 1,
+      "replies": 2,
       "system": false
     },
     {
       "id": 115166,
-      "status": "active",
+      "status": "closed",
       "author": "rami.amro.ahmed",
       "file": "/app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php",
       "line": 27,
       "text": "**Minor \u00b7 L7** A BusinessService with four public entry points and no `handle()`\n\n`pharmacyItems`, `availableItems`, `fillableItemsByPharmacy` and `anyServingPharmacyCanFill` are all public. L7 expects a BusinessService to expose one `handle()`. Having one owner for the fill rule is the right decision, but in this shape a future caller can pick the wrong entry point.\n\nMake `anyServingPharmacyCanFill` the `handle()` and keep the others as the narrow shared surface checkout and the list need. Or, if this is an accepted exception to L7, say so in the class docblock.",
-      "replies": 1,
+      "replies": 3,
       "system": false
     },
     {
@@ -189,15 +192,54 @@
       "system": true
     },
     {
-      "id": "115291",
+      "id": 115291,
       "status": "active",
-      "author": "Mustafa via workboy",
+      "author": "Mustafa",
       "file": "/app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
       "line": 57,
-      "text": "**Major** The pharmacy list's missing items carry a product id the customer app has never seen, so it can't match them to cart lines\n\n**What's wrong:** `stock()` writes each missing line as `'product_id' => (string) $item->product_masterfile_id`, which is the product's MasterFile id. Everywhere else in the customer API, a product is identified by its landlord primary key. `ProductResource` (used for each cart line's `product`) exposes only `'id' => $product->id`. `POST /customer/order-requests/items` takes `product_id` and looks it up with `ProductService::findById`, so it also means the primary key. No resource under `app/Http/Resources` exposes a masterfile id anywhere else, so the app has nothing to compare this value against. The block also doesn't include the order request item's own `id`, which `PATCH` and `DELETE /customer/order-requests/items/{item}` need. Only the name is usable.\n**Why it matters:** The story asks that the customer can see which items a pharmacy is missing and can update or remove them. The natural way for the app to do that is to look up `missing_items[].product_id` among the cart's `items[].product.id`, or to call `items/{item}` with it. Both silently find nothing, because the two ids are different values with the same field name. The customer then sees a missing-items list they can't act on, or the app shows every line as available.\n**How likely:** happens in normal use\n**How to fix:** Return the identifiers the app already uses: the order request item `id` (so the app can call `PATCH` or `DELETE items/{item}` directly) and the product primary key as `product_id`. The list already selects the item `id`, and `requestProducts()` loads full product rows, so both values are there. Update the feature doc's JSON example and the tests that assert `product_id` is the masterfile id.\n\nAn example, not meant to be pasted as is: replace the parts in `<...>` with the real values.\n\n```php\n'missing_items' => $missingItems->map(fn (OrderRequestItem $item): array => [\n    'id' => (string) $item->id,\n    'product_id' => $item->product?->id,\n    'name' => (string) ($item->product?->name ?? $item->product_masterfile_id),\n])->all(),\n```\n\n<!-- workboy:8ea2d113dfd79c3f -->\n",
+      "text": "**Major** The pharmacy list's missing items carry a product id the customer app has never seen, so it can't match them to cart lines\n\n**What's wrong:** `stock()` writes each missing line as `'product_id' => (string) $item->product_masterfile_id`, which is the product's MasterFile id. Everywhere else in the customer API, a product is identified by its landlord primary key. `ProductResource` (used for each cart line's `product`) exposes only `'id' => $product->id`. `POST /customer/order-requests/items` takes `product_id` and looks it up with `ProductService::findById`, so it also means the primary key. No resource under `app/Http/Resources` exposes a masterfile id anywhere else, so the app has nothing to compare this value against. The block also doesn't include the order request item's own `id`, which `PATCH` and `DELETE /customer/order-requests/items/{item}` need. Only the name is usable.\n**Why it matters:** The story asks that the customer can see which items a pharmacy is missing and can update or remove them. The natural way for the app to do that is to look up `missing_items[].product_id` among the cart's `items[].product.id`, or to call `items/{item}` with it. Both silently find nothing, because the two ids are different values with the same field name. The customer then sees a missing-items list they can't act on, or the app shows every line as available.\n**How likely:** happens in normal use\n**How to fix:** Return the identifiers the app already uses: the order request item `id` (so the app can call `PATCH` or `DELETE items/{item}` directly) and the product primary key as `product_id`. The list already selects the item `id`, and `requestProducts()` loads full product rows, so both values are there. Update the feature doc's JSON example and the tests that assert `product_id` is the masterfile id.\n\nAn example, not meant to be pasted as is: replace the parts in `<...>` with the real values.\n\n```php\n'missing_items' => $missingItems->map(fn (OrderRequestItem $item): array => [\n    'id' => (string) $item->id,\n    'product_id' => $item->product?->id,\n    'name' => (string) ($item->product?->name ?? $item->product_masterfile_id),\n])->all(),\n```\n\n<!-- workboy:8ea2d113dfd79c3f -->",
+      "replies": 1,
+      "system": false
+    },
+    {
+      "id": 115292,
+      "status": "active",
+      "author": "Microsoft.VisualStudio.Services.TFS",
+      "file": null,
+      "line": null,
+      "text": "The reference refs/heads/pivot/stg/17705-customer-pharmacy-stock-validation was updated.",
       "replies": 0,
-      "system": false,
-      "posted_by_workboy": true
+      "system": true
+    },
+    {
+      "id": 115293,
+      "status": "active",
+      "author": "Microsoft.VisualStudio.Services.TFS",
+      "file": null,
+      "line": null,
+      "text": "The reference refs/heads/pivot/stg/17705-customer-pharmacy-stock-validation was updated.",
+      "replies": 0,
+      "system": true
+    },
+    {
+      "id": "115344",
+      "author": "rami.amro.ahmed",
+      "file": null,
+      "line": null,
+      "text": "rami.amro.ahmed voted 10",
+      "system": true,
+      "status": "active",
+      "replies": 0
+    },
+    {
+      "id": "115345",
+      "author": "Microsoft.VisualStudio.Services.TFS",
+      "file": null,
+      "line": null,
+      "text": "rami.amro.ahmed is changed to be an optional reviewer",
+      "system": true,
+      "status": "active",
+      "replies": 0
     }
   ],
   "repo": {
@@ -214,8 +256,8 @@
   },
   "shas": {
     "target": "7663c9618fd3110dcadb9e2689c110d528292087",
-    "feature": "a3ce4bcaa148cb882d5026882a301c7bd402e09b",
-    "head": "a3ce4bcaa148cb882d5026882a301c7bd402e09b",
+    "feature": "b2d51d3b65ed7e7e75670256fdb1500448cc0891",
+    "head": "b2d51d3b65ed7e7e75670256fdb1500448cc0891",
     "merge_base": "7663c9618fd3110dcadb9e2689c110d528292087"
   },
   "merge": {
@@ -241,14 +283,14 @@
     "status": "updated",
     "how": "update",
     "graph": "/home/mustafa/Projects/pms-run-rv-17705/graphify-out/graph.json",
-    "seconds": 1072.7
+    "seconds": 1024.1
   },
   "changed_files": [
     {
       "path": "app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
       "status": "M",
       "old_path": null,
-      "added": 24,
+      "added": 25,
       "deleted": 0,
       "kinds": [
         "api"
@@ -379,7 +421,7 @@
       "path": "tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php",
       "status": "M",
       "old_path": null,
-      "added": 377,
+      "added": 381,
       "deleted": 28,
       "kinds": [
         "test"
@@ -407,7 +449,7 @@
       "path": "tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php",
       "status": "A",
       "old_path": null,
-      "added": 359,
+      "added": 369,
       "deleted": 0,
       "kinds": [
         "test"
@@ -977,27 +1019,27 @@
   "warnings": [],
   "park_reason": null,
   "park_note": null,
-  "cost_usd": 4.3056,
+  "cost_usd": 6.274,
   "agent_stages": true,
   "stages": {
     "settle threads": {
       "model": "claude-sonnet-5-5",
-      "cost_usd": 0.1926,
+      "cost_usd": 0.0833,
       "status": "done"
     },
     "change map": {
       "model": "claude-haiku-5-5",
-      "cost_usd": 0.019,
+      "cost_usd": 0.0236,
       "status": "done"
     },
     "planner": {
       "model": "claude-sonnet-5-5",
-      "cost_usd": 0.0982,
+      "cost_usd": 0.0957,
       "status": "done"
     },
     "sweep (haiku)": {
       "model": "claude-haiku-5-5",
-      "cost_usd": 0.0746,
+      "cost_usd": 0.1262,
       "status": "done"
     },
     "sweep": {
@@ -1006,31 +1048,31 @@
       "status": "done",
       "note": "Haiku (offload declined or failed): 6 candidate(s), 6 found at the line they named"
     },
-    "reviewer: customer pharmacy stock validation": {
+    "reviewer: pharmacy stock validation": {
       "model": "claude-sonnet-5-5",
-      "cost_usd": 0.3977,
+      "cost_usd": 0.2845,
       "status": "done"
     },
     "deep check": {
       "model": "claude-opus-5-5",
-      "cost_usd": 1.3788,
+      "cost_usd": 1.3551,
       "status": "done"
     }
   },
   "stage_warnings": [],
   "slices": [
     {
-      "name": "customer pharmacy stock validation",
+      "name": "pharmacy stock validation",
       "files": [
-        "app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php",
+        "app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
         "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php",
         "app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php",
+        "app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php",
         "app/Services/Landlord/BusinessServices/Customer/OrderRequest/UpdateOrderRequestItemService.php",
         "app/Services/Landlord/BusinessServices/Customer/Pharmacy/ListServingPharmaciesForCustomerService.php",
-        "app/Http/Resources/Landlord/Api/V1/PharmacyResource.php",
+        "docs/feature/customer-pharmacy-stock-validation.md",
         "lang/ar/app.php",
         "lang/en/app.php",
-        "docs/feature/customer-pharmacy-stock-validation.md",
         "tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php",
         "tests/Landlord/Http/Api/V1/CustomerPharmacyListTest.php",
         "tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php",
@@ -1038,7 +1080,7 @@
         "tests/Landlord/Traits/SetsUpCustomerPharmacyPool.php",
         "tests/Landlord/Traits/StocksPharmacyItems.php"
       ],
-      "why": "This PR has one purpose. The pharmacy list, the item-write refusals and checkout all use the one fill rule in PharmacyStockAvailabilityService, so one reviewer has to read that service and every caller together to check that the list, the cart and submit agree. The tests share the same stock fixtures and the tenant-rollback helpers. Splitting the PR would mean two reviewers each loading the service and the test traits for about 1,400 lines in total.",
+      "why": "One feature with a single shared fill rule used by the pharmacy list, item add and update, and checkout. The pieces depend on each other, so splitting them would make reviewers re-read the same service and pay startup cost twice.",
       "model": "sonnet",
       "rule_files": [
         "docs/rules/api.md",
@@ -1053,9 +1095,9 @@
     }
   ],
   "review": {
-    "file": "REVIEW-2026-12-11-2.md",
+    "file": "REVIEW-2026-12-13.md",
     "findings": 0,
-    "date": "2026-12-11",
+    "date": "2026-12-13",
     "failures": [],
     "unread": []
   }

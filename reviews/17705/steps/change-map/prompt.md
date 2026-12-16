@@ -60,11 +60,14 @@ Acceptance Criteria
 
 - Ensure stock availability is consistent between the pharmacy listing, cart, and order placement.
 
+The owner's spec and what to look at:
+So update the changes doc and check the current comments on the PR as author should have fixed them, check them to see what's fixed and what's still open then review the new changes to make sure they don't cause any new issues, and ofc check if something from the original review is still open
+
 ## Changed files (from git: status, lines added and removed, kinds the script sorted them into)
 
 | File | Status | + | - | Kinds | Rule files |
 |---|---|---|---|---|---|
-| app/Http/Resources/Landlord/Api/V1/PharmacyResource.php | changed | 24 | 0 | api | docs/rules/general.md, docs/rules/php-layers.md, docs/rules/api.md |
+| app/Http/Resources/Landlord/Api/V1/PharmacyResource.php | changed | 25 | 0 | api | docs/rules/general.md, docs/rules/php-layers.md, docs/rules/api.md |
 | app/Services/Landlord/BusinessServices/Customer/OrderRequest/CalculateOrderRequestCheckoutService.php | changed | 4 | 32 | service | docs/rules/general.md, docs/rules/php-layers.md |
 | app/Services/Landlord/BusinessServices/Customer/OrderRequest/CreateOrderRequestItemService.php | changed | 25 | 0 | service | docs/rules/general.md, docs/rules/php-layers.md |
 | app/Services/Landlord/BusinessServices/Customer/OrderRequest/PharmacyStockAvailabilityService.php | new | 162 | 0 | service | docs/rules/general.md, docs/rules/php-layers.md, docs/rules/exemplars.md |
@@ -73,9 +76,9 @@ Acceptance Criteria
 | docs/feature/customer-pharmacy-stock-validation.md | new | 87 | 0 | other | docs/rules/general.md |
 | lang/ar/app.php | changed | 2 | 0 | view | docs/rules/general.md, docs/rules/security.md, docs/rules/frontend-blade-livewire.md, docs/rules/frontend-react.md |
 | lang/en/app.php | changed | 2 | 0 | view | docs/rules/general.md, docs/rules/security.md, docs/rules/frontend-blade-livewire.md, docs/rules/frontend-react.md |
-| tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php | changed | 377 | 28 | test | docs/rules/general.md, docs/rules/tests.md |
+| tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php | changed | 381 | 28 | test | docs/rules/general.md, docs/rules/tests.md |
 | tests/Landlord/Http/Api/V1/CustomerPharmacyListTest.php | changed | 54 | 0 | test | docs/rules/general.md, docs/rules/tests.md |
-| tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php | new | 359 | 0 | test | docs/rules/general.md, docs/rules/tests.md |
+| tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php | new | 369 | 0 | test | docs/rules/general.md, docs/rules/tests.md |
 | tests/Landlord/Traits/CreatesOrderRequests.php | changed | 49 | 0 | test | docs/rules/general.md, docs/rules/tests.md |
 | tests/Landlord/Traits/SetsUpCustomerPharmacyPool.php | changed | 5 | 2 | test | docs/rules/general.md, docs/rules/tests.md |
 | tests/Landlord/Traits/StocksPharmacyItems.php | new | 114 | 0 | test | docs/rules/general.md, docs/rules/tests.md |
@@ -93,10 +96,10 @@ Acceptance Criteria
 Large files are cut short: for those you see their size and the list of changed places (hunk headers) only. You may
 read any file in the worktree (the current directory) if you need more, but keep it short.
 
-### app/Http/Resources/Landlord/Api/V1/PharmacyResource.php (+24 -0)
+### app/Http/Resources/Landlord/Api/V1/PharmacyResource.php (+25 -0)
 ```diff
 diff --git a/app/Http/Resources/Landlord/Api/V1/PharmacyResource.php b/app/Http/Resources/Landlord/Api/V1/PharmacyResource.php
-index b090a1d57..04959bceb 100644
+index b090a1d57..f35ececd8 100644
 --- a/app/Http/Resources/Landlord/Api/V1/PharmacyResource.php
 +++ b/app/Http/Resources/Landlord/Api/V1/PharmacyResource.php
 @@ -4,8 +4,10 @@
@@ -110,7 +113,7 @@ index b090a1d57..04959bceb 100644
  use Illuminate\Http\Request;
  use Illuminate\Http\Resources\Json\JsonResource;
  
-@@ -34,6 +36,28 @@ public function toArray(Request $request): array
+@@ -34,6 +36,29 @@ public function toArray(Request $request): array
              'delivery_fee' => $this->whenLoaded('deliveryFee', fn (PharmacyLocationFee $fee) => PharmacyLocationFeeResource::make($fee), null),
              'logo' => MediaResource::make($logo),
              'banner' => MediaResource::make($banner),
@@ -120,7 +123,7 @@ index b090a1d57..04959bceb 100644
 +    }
 +
 +    /**
-+     * @return array{available_items_count: int, requested_items_count: int, missing_items: list<array{product_id: string, name: string}>}
++     * @return array{available_items_count: int, requested_items_count: int, missing_items: list<array{id: string, product_id: string|null, name: string}>}
 +     */
 +    private function stock(): array
 +    {
@@ -133,7 +136,8 @@ index b090a1d57..04959bceb 100644
 +            'available_items_count' => $availableItems->count(),
 +            'requested_items_count' => $availableItems->count() + $missingItems->count(),
 +            'missing_items' => $missingItems->map(fn (OrderRequestItem $item): array => [
-+                'product_id' => (string) $item->product_masterfile_id,
++                'id' => $item->id,
++                'product_id' => $item->product?->id,
 +                'name' => (string) ($item->product?->name ?? $item->product_masterfile_id),
 +            ])->all(),
          ];
@@ -678,7 +682,7 @@ index 573c488bf..2e45da3e5 100644
 ```diff
 diff --git a/docs/feature/customer-pharmacy-stock-validation.md b/docs/feature/customer-pharmacy-stock-validation.md
 new file mode 100644
-index 000000000..734dff0e3
+index 000000000..9dc48dbfa
 --- /dev/null
 +++ b/docs/feature/customer-pharmacy-stock-validation.md
 @@ -0,0 +1,87 @@
@@ -731,7 +735,7 @@ index 000000000..734dff0e3
 +  "stock": {
 +    "available_items_count": 2,
 +    "requested_items_count": 3,
-+    "missing_items": [{ "product_id": "<product masterfile id>", "name": "Panadol 500" }]
++    "missing_items": [{ "id": "<order request item id>", "product_id": "<product id>", "name": "Panadol 500" }]
 +  }
 +  ```
 +
@@ -805,11 +809,11 @@ index 730d39ddb..6f231f31c 100644
          'pharmacy_unavailable' => 'The selected pharmacy is not available. Choose another pharmacy.',
 ```
 
-### tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php (+377 -28)
+### tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php (+381 -28)
 ```diff
-(diff of 523 lines cut: 14 changed places; the first 100 lines, then the hunk headers)
+(diff of 541 lines cut: 16 changed places; the first 100 lines, then the hunk headers)
 diff --git a/tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php b/tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php
-index 5adadf6e0..3f23f78b8 100644
+index 5adadf6e0..f8bc3fd11 100644
 --- a/tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php
 +++ b/tests/Landlord/Http/Api/V1/CustomerOrderRequestTest.php
 @@ -56,6 +56,7 @@
@@ -918,11 +922,13 @@ index 5adadf6e0..3f23f78b8 100644
 @@ -849,6 +1169,10 @@ public static function ineligibleOrderRequestStates(): array
 @@ -859,7 +1183,17 @@ public function test_catalog_is_fetched_before_the_order_request_lock_for_item_m
 @@ -881,6 +1215,14 @@ public function test_catalog_is_fetched_before_the_order_request_lock_for_item_m
-@@ -3416,10 +3758,13 @@ private function createOtherCustomer(): Customer
-@@ -3438,7 +3783,11 @@ private function createPharmacy(bool $isActive = true, int $deliveryFee = 0): Ph
-@@ -3459,7 +3808,7 @@ private function createPharmacy(bool $isActive = true, int $deliveryFee = 0): Ph
-@@ -3472,25 +3821,12 @@ private function createPharmacy(bool $isActive = true, int $deliveryFee = 0): Ph
-@@ -3525,6 +3861,19 @@ private function setPharmacyInsuranceMode(InsuranceCalculationModes $mode): void
+@@ -1284,6 +1626,7 @@ public function test_unavailable_pharmacy_item_is_excluded_and_blocks_submission
+@@ -1295,6 +1638,9 @@ public function test_unavailable_pharmacy_item_is_excluded_and_blocks_submission
+@@ -3416,10 +3762,13 @@ private function createOtherCustomer(): Customer
+@@ -3438,7 +3787,11 @@ private function createPharmacy(bool $isActive = true, int $deliveryFee = 0): Ph
+@@ -3459,7 +3812,7 @@ private function createPharmacy(bool $isActive = true, int $deliveryFee = 0): Ph
+@@ -3472,25 +3825,12 @@ private function createPharmacy(bool $isActive = true, int $deliveryFee = 0): Ph
+@@ -3525,6 +3865,19 @@ private function setPharmacyInsuranceMode(InsuranceCalculationModes $mode): void
 ```
 
 ### tests/Landlord/Http/Api/V1/CustomerPharmacyListTest.php (+54 -0)
@@ -999,15 +1005,15 @@ index f1a40eb1f..cd0c506d4 100644
  }
 ```
 
-### tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php (+359 -0)
+### tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php (+369 -0)
 ```diff
-(diff of 365 lines cut: 1 changed places; the first 100 lines, then the hunk headers)
+(diff of 375 lines cut: 1 changed places; the first 100 lines, then the hunk headers)
 diff --git a/tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php b/tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php
 new file mode 100644
-index 000000000..5b0c66f1a
+index 000000000..1d0be84d4
 --- /dev/null
 +++ b/tests/Landlord/Http/Api/V1/CustomerPharmacyStockTest.php
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,369 @@
 +<?php
 +
 +declare(strict_types=1);
@@ -1103,7 +1109,7 @@ index 000000000..5b0c66f1a
 +     */
 +    public function test_customer_list_shows_each_pharmacys_stock_and_drops_pharmacies_that_fill_no_line(): void
 ...
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,369 @@
 ```
 
 ### tests/Landlord/Traits/CreatesOrderRequests.php (+49 -0)
@@ -1341,25 +1347,33 @@ Reply with one JSON object and nothing else (a ```json block is fine):
 
 ```json
 {
-  "summary": "what this PR does, in a few plain sentences at feature level",
+  "summary": "what this PR does, in two to four plain sentences at feature level",
   "files": [
     {"path": "app/Services/OrderService.php", "layer": "services",
-     "what": "what changed in it: methods added, changed or removed",
-     "why": "why, as far as the diff and the PR text show it",
-     "unusual": "unusual code worth a look in this file (like a status check skipped for drafts), or null",
+     "what": "one or two short sentences: what the file does now, or what changed in it",
+     "methods": [{"name": "create()", "does": "what it does now, in a few words"}],
+     "why": "one sentence: why, as far as the diff and the PR text show it, or null",
+     "watch_out": ["one unusual thing worth a look in this file, one short sentence each (like a status check skipped for drafts)"],
      "risk": "high | medium | low: high when a mistake here could lose money, leak data or let the wrong user act"}
   ],
   "routes": [
-    {"route": "the route or screen (like POST /api/orders, or the Orders > New order screen)",
-     "what_changed": "what changed for a user there",
+    {"route": "the method and route, then the screen in brackets (like POST /api/orders (Orders > New order))",
+     "what_changed": "one or two short sentences: what changed for a user there",
      "risk": "high | medium | low",
-     "risk_reason": "why that risk",
-     "qc": "what QC should test there, as concrete test hints"}
+     "risk_reason": "one sentence: why that risk",
+     "qc": ["one concrete test per item: the setup, the action, what should happen"]}
   ],
-  "unusual": ["unusual things worth a look across the PR, even when they are not bugs"]
+  "top": [{"file": "path of the file it is in", "point": "one line: the thing most worth a look"}]
 }
 ```
 
 - `files`: one entry for every changed file above, with its exact path.
 - `layer`: one of routes, controllers, requests, resources, livewire, views, services, models, jobs, migrations,
   config, tests, other.
+- `methods`: the methods added, changed or removed that matter, one per item; an empty list for a file with none
+  (config, translations, docs).
+- `watch_out`: an empty list when nothing in the file is unusual. Never pad it: each point once, in one sentence.
+- `qc`: a list, one test per item; never number tests inside one string.
+- `top`: at most five items, the most important watch-out points across the PR, each pointing at its file. Do not
+  repeat the whole watch-out text; one short line each.
+- No filler: do not restate the file's status or size ("New service, 162 lines"): the script adds those.
