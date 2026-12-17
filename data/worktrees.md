@@ -1068,3 +1068,7 @@ One block per worktree, in the same order as above. "Unpushed" commits are on no
 - Uncommitted work: 5 files (`docs/backlog/tickets/300-staff-users-and-roles.md`, `fixtures/userFactory.ts`, `pages/RolesPage.ts`, `pages/UsersPage.ts`, `specs/users/`). A one-line edit to one ticket, plus new test data, two new pages, and a users test folder.
 - Why it was probably created: Probably created to work on a ticket for staff users and roles.
 - Verdict: **keep**. 5 files have changes that were never committed.
+
+## rx-e2e-wt/run-a and run-b (added 2026-12-17)
+
+Temporary checkouts for two backlog agents writing rx-e2e browser tests. Safe to remove once their session reports; their work is pushed to `main`.

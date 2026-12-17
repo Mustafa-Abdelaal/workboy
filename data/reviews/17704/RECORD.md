@@ -31,7 +31,7 @@ Status: open, fixed, disputed, won't fix or regressed (fixed earlier and back ag
 | F4 | Scope | DC3 | OrderRequestService.php | cancel/reject after submit | won't fix (author agreed in 114509) | 114492 | C1 reviewer | 941e68738 |
 | F5 | Major | TX9, J1 | SubmitOrderRequestService.php | failed hand-over lost | fixed (log not rethrow, 5 tries, sweep); never-deliverable loop is rami 115026 | 114493 | both reviewers | 941e68738 |
 | F6 | Major | DC7 | CreateTenantOrderService.php:111 | separate customers: other pharmacy's customer attached | fixed (pharmacy filter, phone uniqueness relaxed, doc + tests) | 114494 | C2 reviewer | 941e68738 |
-| F7 | Minor (was Major) | DC7 | CreateTenantOrderService.php:108-113 | no landlord customer link; match is phone + exact name; shared-customers tenants reuse another pharmacy's customer (owner to confirm vs ruling) | open (partly fixed: concurrency handled) | 114495 | C2 reviewer, deep check | 941e68738 |
+| F7 | Minor (was Major) | DC7 | CreateTenantOrderService.php:108-113 | no landlord customer link; match is phone + exact name; shared-customers tenants reuse another pharmacy's customer | won't fix on the reuse part: owner ruled 2026-12-17 it is intended (the link and exact-name match stay open); concurrency handled | 114495 | C2 reviewer, deep check | 941e68738 |
 | F8 | Major | DC2 | CreateTenantOrderService.php:101 | product replace never moves order_request_items (FK on masterfile_id, not id), so a replaced product fails delivery for good; now fails fast, then loops via sweep | open (partly fixed: withtrashed + fail fast) | 114496 | deep check | 941e68738 |
 | F9 | Minor | DC9 | CreateTenantOrderService.php:94 | CASH/VISA only on request DTO | fixed | 114498 | C1 + C2 | 941e68738 |
 | F10 | Minor | DC1 | CreateTenantOrderService.php:170 | is_chronic dropped | fixed (no test asserts it) | 114499 | deep check | 941e68738 |
@@ -94,3 +94,4 @@ Azure DevOps does not show thread ids, so each is listed with what its first com
 - 2026-12-08 · F2 responsible user: draft `user_id` nullable; the pharmacist who continues it becomes its user.
 - 2026-12-08 · F12 won't fix: pickup option approved, not posted.
 - 2026-12-08 · F13: source 4 = created from a landlord order request; never sent by POS clients, never changed; order request gets `tenant_id` and `tenant_invoice_id` on hand-over.
+- 2026-12-17 · F7 (PR 17323): a tenant with `separate_customers` off reuses an existing customer row even from another pharmacy, preferring the target pharmacy's own copy; with it on, only the order's pharmacy is matched (F6 still holds there). The test `test_shared_customers_reuses_a_match_from_another_pharmacy` is the intended behaviour.
