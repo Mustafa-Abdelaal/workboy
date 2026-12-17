@@ -1,0 +1,118 @@
+# Hook test run 2026-12-17T14:27Z, PHP 8.3.6, PHPStan - PHP Static Analysis Tool 2.4.0, PHPUnit 12.5.50 by Sebastian Bergmann and contributors.
+
+### 01 clean file, syntax check only
+exit 0, 78 ms, 0 characters on stderr (Claude sees them only when the exit is 2)
+
+### 02 edit of a non-PHP file
+exit 0, 42 ms, 0 characters on stderr (Claude sees them only when the exit is 2)
+
+### 03 missing semicolon
+exit 2, 85 ms, 337 characters on stderr (Claude sees them only when the exit is 2)
+    Syntax check (php -l) failed for app/Services/PriceCalculator.php. Fix this before you edit more files.
+    Errors parsing app/Services/PriceCalculator.php
+    PHP Parse error:  syntax error, unexpected token "}", expecting ";" in app/Services/PriceCalculator.php on line 13
+    Full output: .git/agent-checks/last-check-all.log
+
+### 04 clean file, syntax + PHPStan
+exit 0, 2922 ms, 0 characters on stderr (Claude sees them only when the exit is 2)
+
+### 05 wrong return type (string, not float)
+exit 2, 2357 ms, 306 characters on stderr (Claude sees them only when the exit is 2)
+    PHPStan failed for app/Services/PriceCalculator.php. Fix this before you edit more files.
+    app/Services/PriceCalculator.php:18:Method App\Services\PriceCalculator::total() should return float but returns string. [identifier=return.type]
+    Full output: .git/agent-checks/last-check-all.log
+
+### 06 PHP reached through a command prefix (stand-in for docker compose exec)
+exit 0, 2872 ms, 0 characters on stderr (Claude sees them only when the exit is 2)
+
+### 07 PHP not reachable, first edit
+exit 2, 59 ms, 194 characters on stderr (Claude sees them only when the exit is 2)
+    PHP checks are not running: could not start /nonexistent/docker: [Errno 2] No such file or directory: '/nonexistent/docker'. Your edits are unchecked until this is fixed; say so in your report.
+
+### 08 PHP not reachable, second edit (stays quiet)
+exit 1, 51 ms, 0 characters on stderr (Claude sees them only when the exit is 2)
+
+### 09 container not running
+exit 2, 47 ms, 136 characters on stderr (Claude sees them only when the exit is 2)
+    PHP checks are not running: service "laravel.test" is not running. Your edits are unchecked until this is fixed; say so in your report.
+
+### 10 container mounts another checkout
+exit 2, 122 ms, 118 characters on stderr (Claude sees them only when the exit is 2)
+    PHPStan skipped: the PHP container does not see this checkout's files (it mounts another folder). Syntax was checked.
+
+### 11 PHPStan alone, as a background hook would run it
+exit 2, 2918 ms, 310 characters on stderr (Claude sees them only when the exit is 2)
+    PHPStan failed for app/Services/PriceCalculator.php. Fix this before you edit more files.
+    app/Services/PriceCalculator.php:18:Method App\Services\PriceCalculator::total() should return float but returns string. [identifier=return.type]
+    Full output: .git/agent-checks/last-check-phpstan.log
+
+### 12 PHPStan through a workboy-style wrapper that prints a status line
+exit 2, 2834 ms, 310 characters on stderr (Claude sees them only when the exit is 2)
+    PHPStan failed for app/Services/PriceCalculator.php. Fix this before you edit more files.
+    app/Services/PriceCalculator.php:18:Method App\Services\PriceCalculator::total() should return float but returns string. [identifier=return.type]
+    Full output: .git/agent-checks/last-check-phpstan.log
+
+### 13 PHPStan itself broken (bad config), first edit
+exit 2, 933 ms, 839 characters on stderr (Claude sees them only when the exit is 2)
+    PHPStan did not finish, so PHP files are only syntax-checked. Not your code's fault; mention it in your report. Last lines:
+    In NeonCachedFileReader.php line 46:
+      Error while loading /tmp/tmp.0NSZZFPZVW.bad.neon: Unexpected end on line 2,  
+       column 1.                                                                   
+    analyse [-c|--configuration CONFIGURATION] [-l|--level LEVEL] [--no-progress] [--debug] [-a|--autoload-file AUTOLOAD-FILE] [--error-format ERROR-FORMAT] [-b|--generate-baseline [GENERATE-BASELINE]] [--allow-empty-baseline] [--memory-limit MEMORY-LIMIT] [--xdebug] [--tmp-file TMP-FILE] [--instead-of INSTEAD-OF] [--fix] [--fix-ignored] [--fix-round] [--fixed-files FIXED-FILES] [--watch] [--pro] [--fail-without-result-cache] [--] [<paths>...]
+    Full output: .git/agent-checks/last-check-phpstan.log
+
+### 14 PHPStan itself broken, second edit (stays quiet)
+exit 1, 976 ms, 0 characters on stderr (Claude sees them only when the exit is 2)
+
+### 15 older PHPStan error elsewhere in the file, unrelated edit (not reported)
+exit 0, 2246 ms, 0 characters on stderr (Claude sees them only when the exit is 2)
+
+### 16 new error on an edited line next to the older one (only the new one listed)
+exit 2, 2701 ms, 410 characters on stderr (Claude sees them only when the exit is 2)
+    PHPStan failed for app/Services/PriceCalculator.php. Fix this before you edit more files.
+    app/Services/PriceCalculator.php:12:Method App\Services\PriceCalculator::withVat() should return float but returns string. [identifier=return.type]
+    (1 more PHPStan errors on lines you did not change; see the log if your edit could have caused them.)
+    Full output: .git/agent-checks/last-check-all.log
+
+### 17 stop with nothing changed
+exit 0, 138 ms, 0 characters on stderr (Claude sees them only when the exit is 2)
+
+### 18 stop after a correct change (nearest tests pass)
+exit 0, 340 ms, 0 characters on stderr (Claude sees them only when the exit is 2)
+
+### 19 stop after a wrong VAT change
+exit 2, 338 ms, 541 characters on stderr (Claude sees them only when the exit is 2)
+    Nearest tests failed (2 files: tests/Unit/PriceCalculatorTest.php, tests/Feature/InvoiceTotalsTest.php). Fix them before you finish.
+    1) Tests\Unit\PriceCalculatorTest::test_with_vat
+    Failed asserting that 115.0 is identical to 114.0.
+    tests/Unit/PriceCalculatorTest.php:14
+    2) Tests\Feature\InvoiceTotalsTest::test_grand_total_includes_vat
+    Failed asserting that 115.0 is identical to 114.0.
+    tests/Feature/InvoiceTotalsTest.php:15
+    FAILURES!
+    Tests: 3, Assertions: 3, Failures: 2.
+    Full output: .git/agent-checks/last-tests.log
+
+### 20 stop again without changing anything (not re-run)
+exit 0, 225 ms, 0 characters on stderr (Claude sees them only when the exit is 2)
+
+### 21 test database same as main database
+exit 0, 206 ms, 117 characters on stderr (Claude sees them only when the exit is 2)
+    Nearest tests not run: .env.testing and .env name the same database (shop). Confirm an isolated test database first.
+
+### 22 no .env.testing
+exit 0, 218 ms, 113 characters on stderr (Claude sees them only when the exit is 2)
+    Nearest tests not run: .env.testing is missing or names no DB_DATABASE. Confirm an isolated test database first.
+
+### 23 bug in a class that only a feature test covers
+exit 2, 299 ms, 367 characters on stderr (Claude sees them only when the exit is 2)
+    Nearest tests failed (1 files: tests/Feature/InvoiceTotalsTest.php). Fix them before you finish.
+    1) Tests\Feature\InvoiceTotalsTest::test_grand_total_includes_vat
+    Failed asserting that 100.0 is identical to 114.0.
+    tests/Feature/InvoiceTotalsTest.php:15
+    FAILURES!
+    Tests: 1, Assertions: 1, Failures: 1.
+    Full output: .git/agent-checks/last-tests.log
+
+### 24 no test command configured
+exit 0, 39 ms, 0 characters on stderr (Claude sees them only when the exit is 2)

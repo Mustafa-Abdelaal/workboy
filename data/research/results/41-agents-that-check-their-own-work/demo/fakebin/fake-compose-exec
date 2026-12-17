@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stand-in for "docker compose exec -T -u sail laravel.test": runs the rest of the command here.
+exec "$@"

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stand-in for workboy's <run>/bin/phpstan: prints its status line, then runs PHPStan with
+# the flags the real wrapper adds itself.
+echo "phpstan: 2 worker process(es), memory limit 1536M, 9000 MB available"
+exec ${PHPSTAN:-vendor/bin/phpstan} analyse --memory-limit=1536M --no-progress "$@"

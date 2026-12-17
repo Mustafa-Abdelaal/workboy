@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stand-in for "docker compose exec" when the service is not running.
+echo 'service "laravel.test" is not running' >&2
+exit 1

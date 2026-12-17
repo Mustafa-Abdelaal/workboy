@@ -1,0 +1,37 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "Edit(*.php)",
+            "command": "PHP_CHECK_STEPS=lint PHP_CHECK_RUN='docker compose exec -T -u sail laravel.test' python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/php-edit-check.py",
+            "timeout": 60,
+            "statusMessage": "Checking PHP syntax"
+          },
+          {
+            "type": "command",
+            "if": "Edit(*.php)",
+            "command": "PHP_CHECK_STEPS=phpstan PHP_CHECK_RUN='docker compose exec -T -u sail laravel.test' python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/php-edit-check.py",
+            "asyncRewake": true,
+            "timeout": 300
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "PHP_CHECK_TEST_CMD='vendor/bin/sail artisan test --compact' python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/php-nearest-tests.py",
+            "timeout": 960,
+            "statusMessage": "Running the tests nearest to your changes"
+          }
+        ]
+      }
+    ]
+  }
+}
